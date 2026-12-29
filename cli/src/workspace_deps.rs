@@ -10,7 +10,7 @@ use serde::Deserialize;
 use stow_types::api::{ResolvedDependencyGraphDependency, ResolvedDependencyGraphEntry};
 use stow_types::env_name;
 use stow_types::error::Context;
-use stow_types::node_profile::NodeProfile;
+use stow_types::node_profile::{CargoUnitProfile, CompilerFlag, DeploymentTargets, NodeProfile};
 use stow_types::public_cache::UnitSide;
 
 use crate::cargo_cmd::MetadataArgs;
@@ -68,6 +68,9 @@ pub struct ExpandedDependencyGraph {
     /// (stow#588). Empty on rows decoded from a pre-588 cache.
     #[serde(default)]
     pub raw_unit_graph: Vec<u8>,
+    /// Additional inputs in effect when Cargo resolved the graph.
+    /// None means the arguments cannot be reproduced in a public build.
+    pub compiler_inputs: Option<ProjectInputs>,
     /// Per-package non-additive features detected from unpacked registry
     /// package directories when this graph was expanded (stow#1668).
     /// Stored directly so warm builds reading this graph never re-walk
@@ -141,7 +144,7 @@ impl ExpandedDependencyGraph {
                 graph.version
             ));
         }
-        unit_graph_task_units(&graph, target, host_triple)
+        unit_graph_task_units(&graph, target, host_triple, self.compiler_inputs.as_ref())
     }
 
     /// The compile profile cargo states for each node of this graph,
@@ -323,6 +326,40 @@ pub async fn resolve_exact_dependency_graph(
     rustc_version: &stow_types::identity::WireRustcVersion,
     env: &SessionEnv,
 ) -> stow_types::error::Result<ExpandedDependencyGraph> {
+    resolve_graph(
+        manifest_path,
+        action,
+        cargo_args,
+        target,
+        current_dir,
+        host_triple,
+        rustc_version,
+        env,
+        FeatureMatching::Exact,
+    )
+    .await
+}
+
+/// Only consumer-side substitution needs to read the package sources.
+/// A pinned build or miss report cannot choose a different feature set.
+#[derive(Clone, Copy)]
+pub enum FeatureMatching {
+    Exact,
+    Additive,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_graph(
+    manifest_path: &Path,
+    action: &str,
+    cargo_args: &[OsString],
+    target: Option<&str>,
+    current_dir: &Path,
+    host_triple: &str,
+    rustc_version: &stow_types::identity::WireRustcVersion,
+    env: &SessionEnv,
+    matching: FeatureMatching,
+) -> stow_types::error::Result<ExpandedDependencyGraph> {
     let (mut unit_graph, subcommand) =
         unit_graph_command(manifest_path, action, cargo_args, current_dir, env).await?;
     let unit_graph_output = env
@@ -335,6 +372,8 @@ pub async fn resolve_exact_dependency_graph(
         target,
         host_triple,
         rustc_version,
+        (current_dir, cargo_args, env),
+        matching,
     )
     .await
 }
@@ -424,11 +463,102 @@ fn clear_stow_rustc_wrappers(command: &mut Command, current_dir: &Path, env: &Se
     }
 }
 
-fn stow_wrappers_to_clear(current_dir: &Path, env: &SessionEnv) -> (bool, bool) {
+fn session_cargo_config(
+    current_dir: &Path,
+    env: &SessionEnv,
+) -> Result<cargo_config2::Config, cargo_config2::Error> {
     let options = cargo_config2::ResolveOptions::default()
         .cargo_home(env.cargo_home().map(Path::to_path_buf))
         .env(env.environ().iter().cloned());
-    match cargo_config2::Config::load_with_options(current_dir, options) {
+    cargo_config2::Config::load_with_options(current_dir, options)
+}
+
+/// Compiler inputs shared across one Cargo graph. Explicit target
+/// invocations suppress target flags on the host but still pass the
+/// deployment environment to every build script and rustc invocation.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProjectInputs {
+    flags: Option<Vec<CompilerFlag>>,
+    deployment: DeploymentTargets,
+}
+
+impl Default for ProjectInputs {
+    fn default() -> Self {
+        Self {
+            flags: Some(Vec::new()),
+            deployment: DeploymentTargets::EMPTY,
+        }
+    }
+}
+
+fn project_inputs(
+    current_dir: &Path,
+    cargo_args: &[OsString],
+    env: &SessionEnv,
+    target: &str,
+) -> stow_types::error::Result<Option<ProjectInputs>> {
+    // Cargo's CLI config layer is not evaluated by cargo-config2. An
+    // unmodelled override cannot silently turn into a stock compile.
+    for (_, doc) in crate::mold::config_arg_documents(current_dir, cargo_args) {
+        if doc.get("env").is_some_and(|env| {
+            DeploymentTargets::NAMES
+                .iter()
+                .any(|name| env.get(name).is_some())
+        }) {
+            return Ok(None);
+        }
+        let build = doc.get("build").and_then(|item| item.get("rustflags"));
+        let per_target = doc
+            .get("target")
+            .and_then(toml_edit::Item::as_table_like)
+            .into_iter()
+            .flat_map(|table| table.iter())
+            .filter_map(|(_, entry)| entry.get("rustflags"));
+        for value in build.into_iter().chain(per_target) {
+            if !crate::mold::strip_stow_linker_flags(crate::mold::rustflags_value(value)).is_empty()
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let mut cfg = session_cargo_config(current_dir, env)
+        .wrap_err("load Cargo compiler flag configuration")?;
+    // A cfg probe must not re-enter the daemon currently planning this unit.
+    for wrapper in [
+        &mut cfg.build.rustc_wrapper,
+        &mut cfg.build.rustc_workspace_wrapper,
+    ] {
+        if wrapper
+            .as_deref()
+            .and_then(Path::to_str)
+            .is_some_and(crate::commands::is_stow_owned_value)
+        {
+            *wrapper = None;
+        }
+    }
+    let flags = cfg
+        .rustflags(target)
+        .wrap_err("resolve Cargo rustflags")?
+        .map_or_default(|f| f.flags);
+    let deployment = DeploymentTargets::read(|key| {
+        let incoming = env.var_os(key);
+        let effective = match cfg.env.get(key) {
+            Some(value) if value.force || incoming.is_none() => Some(value.value.as_os_str()),
+            _ => incoming,
+        };
+        effective.map(|value| value.to_str().map(str::to_owned))
+    });
+    let Ok(deployment) = deployment else {
+        return Ok(None);
+    };
+    Ok(Some(ProjectInputs {
+        flags: CompilerFlag::parse(&crate::mold::strip_stow_linker_flags(flags)),
+        deployment,
+    }))
+}
+
+fn stow_wrappers_to_clear(current_dir: &Path, env: &SessionEnv) -> (bool, bool) {
+    match session_cargo_config(current_dir, env) {
         Ok(config) => (
             config
                 .build
@@ -475,6 +605,8 @@ async fn expand_unit_graph_output(
     target: Option<&str>,
     host_triple: &str,
     rustc_version: &stow_types::identity::WireRustcVersion,
+    (current_dir, cargo_args, env): (&Path, &[OsString], &SessionEnv),
+    matching: FeatureMatching,
 ) -> stow_types::error::Result<ExpandedDependencyGraph> {
     if !output.status.success() {
         return Err(stow_types::stow_error!(
@@ -484,12 +616,26 @@ async fn expand_unit_graph_output(
         ));
     }
     let stdout = output.stdout;
+    let (current_dir, cargo_args, env) =
+        (current_dir.to_path_buf(), cargo_args.to_vec(), env.clone());
     let target = target.map(str::to_owned);
     let host_triple = host_triple.to_owned();
     let rustc_version = rustc_version.clone();
     smol::unblock(move || {
-        let mut graph =
-            expanded_dependency_graph(&stdout, target.as_deref(), &host_triple, &rustc_version)?;
+        let inputs = project_inputs(
+            &current_dir,
+            &cargo_args,
+            &env,
+            target.as_deref().unwrap_or(&host_triple),
+        )?;
+        let mut graph = expand_with_flags(
+            &stdout,
+            target.as_deref(),
+            &host_triple,
+            &rustc_version,
+            inputs,
+            matching,
+        )?;
         graph.raw_unit_graph = stdout;
         Ok(graph)
     })
@@ -577,11 +723,17 @@ pub async fn resolve_exact_dependency_graph_stoppable(
         .await
         .wrap_err("spawn cargo --unit-graph")?;
     match run_stoppable_child(&mut child, slot).await? {
-        Some(output) => {
-            expand_unit_graph_output(output, subcommand, target, host_triple, rustc_version)
-                .await
-                .map(Some)
-        }
+        Some(output) => expand_unit_graph_output(
+            output,
+            subcommand,
+            target,
+            host_triple,
+            rustc_version,
+            (current_dir, cargo_args, env),
+            FeatureMatching::Exact,
+        )
+        .await
+        .map(Some),
         None => Ok(None),
     }
 }
@@ -651,6 +803,24 @@ pub fn expanded_dependency_graph(
     host_triple: &str,
     rustc_version: &stow_types::identity::WireRustcVersion,
 ) -> stow_types::error::Result<ExpandedDependencyGraph> {
+    expand_with_flags(
+        unit_graph_json,
+        target,
+        host_triple,
+        rustc_version,
+        Some(ProjectInputs::default()),
+        FeatureMatching::Additive,
+    )
+}
+
+fn expand_with_flags(
+    unit_graph_json: &[u8],
+    target: Option<&str>,
+    host_triple: &str,
+    rustc_version: &stow_types::identity::WireRustcVersion,
+    compiler_inputs: Option<ProjectInputs>,
+    matching: FeatureMatching,
+) -> stow_types::error::Result<ExpandedDependencyGraph> {
     let graph: UnitGraph<'_> =
         serde_json::from_slice(unit_graph_json).wrap_err("parse cargo --unit-graph JSON")?;
     if graph.version != 1 {
@@ -660,9 +830,17 @@ pub fn expanded_dependency_graph(
             rustc_version.as_str()
         ));
     }
-    let (entries, direct_dependencies, local_manifests) =
-        emit_expanded_graph(&graph, target, host_triple, rustc_version)?;
-    let non_additive_features = collect_non_additive_features(&graph);
+    let (entries, direct_dependencies, local_manifests) = emit_expanded_graph(
+        &graph,
+        target,
+        host_triple,
+        rustc_version,
+        compiler_inputs.as_ref(),
+    )?;
+    let non_additive_features = match matching {
+        FeatureMatching::Exact => Vec::new(),
+        FeatureMatching::Additive => collect_non_additive_features(&graph),
+    };
     Ok(ExpandedDependencyGraph {
         entries,
         direct_dependencies,
@@ -672,6 +850,7 @@ pub fn expanded_dependency_graph(
         // `task_units` fails on it rather than answering without the
         // raw graph.
         raw_unit_graph: Vec::new(),
+        compiler_inputs,
         non_additive_features,
     })
 }
@@ -1069,196 +1248,6 @@ struct Unit<'a> {
     dependencies: Vec<UnitDependency<'a>>,
 }
 
-/// `unit.profile` — the compile profile cargo states for the unit. The
-/// fields map onto [`stow_types::platform::Profile`] one to one; the
-/// whole resolved profile is kept, not a side heuristic, so the node a
-/// compile resolves to is right whatever profile either side builds at
-/// (stow#596).
-#[derive(Deserialize)]
-struct CargoUnitProfile<'a> {
-    /// `opt_level` spells exactly like rustc's `-C opt-level`
-    /// (`"0"`–`"3"`, `"s"`, `"z"`).
-    #[serde(borrow)]
-    opt_level: &'a str,
-    /// `debuginfo` is cargo's resolved `TomlDebugInfo` level — `0`, `1`,
-    /// `2`, `"line-directives-only"`, or `"line-tables-only"` (plus the
-    /// named aliases `"none"`, `"limited"`, `"full"`).
-    debuginfo: CargoDebugInfo,
-    debug_assertions: bool,
-    overflow_checks: bool,
-    /// `panic` spells like `-C panic` — `"unwind"` or `"abort"`.
-    #[serde(borrow)]
-    panic: &'a str,
-    strip: CargoStrip<'a>,
-}
-
-/// `unit.profile.debuginfo` — cargo's resolved debuginfo setting.
-///
-/// Cargo serializes `None`/`Limited`/`Full` as `0`/`1`/`2` and the two
-/// line-only variants as `"line-directives-only"` / `"line-tables-only"`.
-/// Named aliases (`"none"`, `"limited"`, `"full"`) are accepted too; any
-/// unknown string, out-of-range integer, or other JSON type fails fast.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CargoDebugInfo {
-    None,
-    LineDirectivesOnly,
-    LineTablesOnly,
-    Limited,
-    Full,
-}
-
-impl CargoDebugInfo {
-    /// Normalized numeric level matching `stow_types::rustc::parse_debuginfo_level`
-    /// so `UnitNodeTable` local-only profiles match `ParsedRustcArgs::profile()`.
-    const fn normalized_level(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::LineDirectivesOnly | Self::LineTablesOnly | Self::Limited => 1,
-            Self::Full => 2,
-        }
-    }
-
-    /// Whether this spelling carries a distinct `-C debuginfo=<name>`
-    /// extra-codegen entry (`stow_types::rustc::ParsedRustcArgs::extra_codegen_for`)
-    /// and therefore never belongs to a named public profile.
-    const fn is_line_only(self) -> bool {
-        matches!(self, Self::LineDirectivesOnly | Self::LineTablesOnly)
-    }
-}
-
-impl<'de> Deserialize<'de> for CargoDebugInfo {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = CargoDebugInfo;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(
-                    "debuginfo level 0, 1, 2, \"none\", \"line-directives-only\", \
-                     \"line-tables-only\", \"limited\", or \"full\"",
-                )
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    0 => Ok(CargoDebugInfo::None),
-                    1 => Ok(CargoDebugInfo::Limited),
-                    2 => Ok(CargoDebugInfo::Full),
-                    other => Err(E::invalid_value(
-                        serde::de::Unexpected::Unsigned(other),
-                        &self,
-                    )),
-                }
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    0 => Ok(CargoDebugInfo::None),
-                    1 => Ok(CargoDebugInfo::Limited),
-                    2 => Ok(CargoDebugInfo::Full),
-                    other => Err(E::invalid_value(
-                        serde::de::Unexpected::Signed(other),
-                        &self,
-                    )),
-                }
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    "none" => Ok(CargoDebugInfo::None),
-                    "line-directives-only" => Ok(CargoDebugInfo::LineDirectivesOnly),
-                    "line-tables-only" => Ok(CargoDebugInfo::LineTablesOnly),
-                    "limited" => Ok(CargoDebugInfo::Limited),
-                    "full" => Ok(CargoDebugInfo::Full),
-                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
-                }
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-/// `unit.profile.strip` — cargo's `{"resolved"|"deferred": <inner>}`.
-/// Deferred and resolved differ only in whether cargo may still adjust
-/// the value; the unit graph reports the final one either way.
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum CargoStrip<'a> {
-    Resolved(#[serde(borrow)] CargoStripInner<'a>),
-    Deferred(#[serde(borrow)] CargoStripInner<'a>),
-}
-
-/// The strip setting's value — `"None"` or `{"Named": "<level>"}`.
-#[derive(Deserialize)]
-enum CargoStripInner<'a> {
-    None,
-    #[serde(borrow)]
-    Named(&'a str),
-}
-
-impl CargoUnitProfile<'_> {
-    /// The named profile the unit's compile settings belong to — what was
-    /// compiled, whatever cargo calls the profile. `None` for settings no
-    /// named profile defines (including line-only debuginfo spellings, which
-    /// key into `extra_codegen` and are always local-only): the unit has no
-    /// public node.
-    ///
-    /// # Errors
-    /// A setting value outside the set cargo documents.
-    fn node_profile(&self, pkg_id: &str) -> stow_types::error::Result<Option<NodeProfile>> {
-        let normalized = self.normalized(pkg_id)?;
-        if self.debuginfo.is_line_only() {
-            return Ok(None);
-        }
-        Ok(NodeProfile::of(&normalized))
-    }
-
-    /// The unit's profile as the typed [`stow_types::platform::Profile`]
-    /// the invocation's parsed profile compares against.
-    fn normalized(&self, pkg_id: &str) -> stow_types::error::Result<stow_types::platform::Profile> {
-        use stow_types::platform::{PanicStrategy, Profile, StripLevel};
-        let bad = |field: &str, value: &str| {
-            stow_types::stow_error!(
-                "cargo --unit-graph unit `{pkg_id}` profile {field} `{value}` is not understood"
-            )
-        };
-        let inner = match &self.strip {
-            CargoStrip::Resolved(inner) | CargoStrip::Deferred(inner) => inner,
-        };
-        Ok(Profile {
-            opt_level: self.opt_level.to_owned(),
-            debuginfo: self.debuginfo.normalized_level(),
-            debug_assertions: self.debug_assertions,
-            overflow_checks: self.overflow_checks,
-            panic: match self.panic {
-                "unwind" => PanicStrategy::Unwind,
-                "abort" => PanicStrategy::Abort,
-                other => return Err(bad("panic", other)),
-            },
-            strip: match inner {
-                CargoStripInner::None => StripLevel::None,
-                CargoStripInner::Named("debuginfo") => StripLevel::Debuginfo,
-                CargoStripInner::Named("symbols") => StripLevel::Symbols,
-                CargoStripInner::Named(other) => return Err(bad("strip", other)),
-            },
-        })
-    }
-}
-
 #[derive(Deserialize)]
 struct UnitTarget<'a> {
     #[serde(borrow)]
@@ -1407,8 +1396,8 @@ impl UnitInfo<'_> {
     }
 
     /// The named profile of a node unit — the `unit_infos` gate.
-    const fn node_profile(&self) -> NodeProfile {
-        self.profile.expect("node units carry a profile")
+    fn node_profile(&self) -> NodeProfile {
+        self.profile.clone().expect("node units carry a profile")
     }
 }
 
@@ -1425,13 +1414,15 @@ fn demote_unminted(
     let lean: Vec<_> = task_units.iter().map(|(unit, _)| unit.clone()).collect();
     let mints = stow_types::unit_graph::minting_libs(&lean)?;
     for (unit, origin) in task_units {
-        if unit.key.kind == stow_types::unit_graph::TaskUnitKind::Lib
-            && unit.is_crates_io
-            && !mints.contains(&unit.key)
-        {
+        if unit.key.kind == stow_types::unit_graph::TaskUnitKind::Lib {
             let info = &mut infos[*origin as usize];
-            info.parsed = None;
-            info.profile = None;
+            if mints.contains(&unit.key) {
+                info.profile = Some(unit.profile.clone());
+                info.parsed = info.library.clone();
+            } else {
+                info.parsed = None;
+                info.profile = None;
+            }
         }
     }
     Ok(())
@@ -1446,11 +1437,6 @@ fn unit_infos<'a>(graph: &UnitGraph<'a>) -> stow_types::error::Result<Vec<UnitIn
             let node = crates_io
                 && unit.target.kind.iter().any(|kind| LIB_KINDS.contains(kind))
                 && COMPILE_MODES.contains(&unit.mode);
-            let profile = if node {
-                unit.profile.node_profile(unit.pkg_id)?
-            } else {
-                None
-            };
             let library = node
                 .then(|| {
                     let bad = |error: &dyn std::fmt::Display| {
@@ -1466,13 +1452,12 @@ fn unit_infos<'a>(graph: &UnitGraph<'a>) -> stow_types::error::Result<Vec<UnitIn
                     ))
                 })
                 .transpose()?;
-            let parsed = library.clone().filter(|_| profile.is_some());
             Ok(UnitInfo {
                 name,
                 version_str: version,
-                parsed,
+                parsed: None,
                 library,
-                profile,
+                profile: None,
             })
         })
         .collect()
@@ -1593,18 +1578,80 @@ fn unit_node_profiles_and_features(
     }
     Ok((profiles, features))
 }
-/// The named profile a task unit carries. Only a crates.io unit under a named
-/// profile mints a node, so only its profile is read; any other unit is a way
-/// through the graph.
+/// Cargo's run-custom-build profile describes the environment passed to
+/// the script, not its compiler settings. Follow the run edge to the
+/// executable that Cargo actually built for this library.
 fn task_unit_profile(
+    graph: &UnitGraph<'_>,
     unit: &Unit<'_>,
-    crates_io: bool,
+    host: bool,
+    native: bool,
+    host_triple: &str,
+    inputs: Option<&ProjectInputs>,
 ) -> stow_types::error::Result<Option<NodeProfile>> {
-    if crates_io {
-        unit.profile.node_profile(unit.pkg_id)
-    } else {
-        Ok(None)
+    let Some(inputs) = inputs else {
+        return Ok(None);
+    };
+    let settings = |u: &Unit<'_>| {
+        let flags = if !native && u.platform.is_none() {
+            Some([].as_slice())
+        } else {
+            inputs.flags.as_deref()
+        };
+        u.profile.settings(
+            u.pkg_id,
+            u.platform.unwrap_or(host_triple),
+            flags,
+            &inputs.deployment,
+        )
+    };
+    let Some(library) = settings(unit)? else {
+        return Ok(None);
+    };
+    let mut build_script = None;
+    for dep in &unit.dependencies {
+        let run = &graph.units[info_at_index(graph, dep.index)?];
+        if run.mode != "run-custom-build" || run.pkg_id != unit.pkg_id {
+            continue;
+        }
+        for edge in &run.dependencies {
+            let script = &graph.units[info_at_index(graph, edge.index)?];
+            if script.pkg_id == unit.pkg_id
+                && script.target.task_kind(script.mode)
+                    == Some(stow_types::unit_graph::TaskUnitKind::BuildScript)
+            {
+                let Some(compiled) = settings(script)? else {
+                    return Ok(None);
+                };
+                if build_script.replace(compiled).is_some() {
+                    return Err(stow_types::stow_error!(
+                        "ambiguous build script for {}",
+                        unit.pkg_id
+                    ));
+                }
+            }
+        }
+        if build_script.is_none() {
+            return Ok(None);
+        }
     }
+    let release = match unit.profile.name {
+        Some("dev" | "test") => false,
+        Some("release" | "bench") => true,
+        _ => NodeProfile::of(&library.profile).is_some_and(|profile| profile.is_release()),
+    };
+    NodeProfile::from_units(
+        release,
+        host,
+        if native {
+            stow_types::public_cache::UnitInvocation::Native
+        } else {
+            stow_types::public_cache::UnitInvocation::Target
+        },
+        library,
+        build_script,
+    )
+    .map(Some)
 }
 
 /// One `(crate, version, side)` key is one node with one named profile: a
@@ -1612,10 +1659,10 @@ fn task_unit_profile(
 /// represent.
 fn ensure_one_profile(
     entry: &ResolvedDependencyGraphEntry,
-    unit_profile: NodeProfile,
+    unit_profile: &NodeProfile,
     pkg_id: &str,
 ) -> stow_types::error::Result<()> {
-    if entry.profile == unit_profile {
+    if &entry.profile == unit_profile {
         return Ok(());
     }
     Err(stow_types::stow_error!(
@@ -1643,8 +1690,9 @@ fn unit_graph_task_units(
     graph: &UnitGraph<'_>,
     target: Option<&str>,
     host_triple: &str,
+    inputs: Option<&ProjectInputs>,
 ) -> stow_types::error::Result<Vec<(stow_types::unit_graph::TaskUnit, u32)>> {
-    use stow_types::unit_graph::{TaskUnit, TaskUnitDep, TaskUnitKey, TaskUnitKind, TaskUnitSide};
+    use stow_types::unit_graph::{TaskUnit, TaskUnitKey, TaskUnitKind, TaskUnitSide};
     let sides = unit_sides(graph, target)?;
     // Under the native spelling (`--target` not given) cargo dedups a
     // lib reachable at the same features from host-kinded and
@@ -1673,7 +1721,18 @@ fn unit_graph_task_units(
         }
         let (name, version, crates_io) = parse_pkg_id(unit.pkg_id);
         let platform = unit.platform.unwrap_or(host_triple).to_owned();
-        let profile = task_unit_profile(unit, crates_io)?;
+        let profile = if crates_io && kind == TaskUnitKind::Lib {
+            task_unit_profile(
+                graph,
+                unit,
+                sides[index] == HOST,
+                native,
+                host_triple,
+                inputs,
+            )?
+        } else {
+            Some(NodeProfile::Dev)
+        };
         let crate_types = unit.target.library_types(kind)?;
         let emit = |side: TaskUnitSide| TaskUnit {
             crate_types: crate_types.clone(),
@@ -1693,7 +1752,7 @@ fn unit_graph_task_units(
                 .map(|feature| (*feature).to_owned())
                 .collect(),
             is_crates_io: crates_io && profile.is_some(),
-            profile: profile.unwrap_or_default(),
+            profile: profile.clone().unwrap_or_default(),
             deps: Vec::new(),
         };
         // A build-script *compile* unit is host-side by construction;
@@ -1712,6 +1771,14 @@ fn unit_graph_task_units(
         };
         converted.push(emitted);
     }
+    wire_unit_dependencies(graph, &converted)
+}
+
+fn wire_unit_dependencies(
+    graph: &UnitGraph<'_>,
+    converted: &[Vec<stow_types::unit_graph::TaskUnit>],
+) -> stow_types::error::Result<Vec<(stow_types::unit_graph::TaskUnit, u32)>> {
+    use stow_types::unit_graph::{TaskUnit, TaskUnitDep, TaskUnitSide};
     let mut units = Vec::with_capacity(converted.iter().map(Vec::len).sum());
     for (index, unit) in graph.units.iter().enumerate() {
         if converted[index].is_empty() {
@@ -1799,7 +1866,7 @@ fn unit_dep_edges(
         for dependency in &unit.dependencies {
             let dep_index = dependency.index as usize;
             let dep = info_at(infos, dependency.index)?;
-            let Some(dep_profile) = dep.profile else {
+            let Some(dep_profile) = &dep.profile else {
                 continue;
             };
             for consumer_side in [HOST, TARGET] {
@@ -1820,7 +1887,7 @@ fn unit_dep_edges(
                         crate_name: crate_name.clone(),
                         version: version.clone(),
                         host_side: dep_side == HOST,
-                        profile: dep_profile,
+                        profile: dep_profile.clone(),
                     },
                 );
             }
@@ -1916,6 +1983,7 @@ fn emit_expanded_graph(
     target: Option<&str>,
     host_triple: &str,
     rustc_version: &stow_types::identity::WireRustcVersion,
+    inputs: Option<&ProjectInputs>,
 ) -> stow_types::error::Result<(
     Vec<ResolvedDependencyGraphEntry>,
     Vec<SelectedRegistryDependency>,
@@ -1923,7 +1991,7 @@ fn emit_expanded_graph(
 )> {
     let mut infos = unit_infos(graph)?;
     let sides = unit_sides(graph, target)?;
-    let task_units: Vec<_> = unit_graph_task_units(graph, target, host_triple)?;
+    let task_units: Vec<_> = unit_graph_task_units(graph, target, host_triple, inputs)?;
     demote_unminted(&mut infos, &task_units)?;
     let unit_edges = unit_dep_edges(graph, &infos, &sides)?;
 
@@ -1988,7 +2056,7 @@ fn emit_expanded_graph(
                     dependency_subgraph: stow_types::api::TaskSubgraph::default(),
                     explicit_spelling: stow_types::public_cache::ExplicitSpelling::KeysAsNative,
                 });
-            ensure_one_profile(entry, info.node_profile(), unit.pkg_id)?;
+            ensure_one_profile(entry, &info.node_profile(), unit.pkg_id)?;
             // One `(crate, version, side)` key is one node, and cargo's
             // resolver assigns it one feature set — a second, different
             // set landing on the same key is a unit-graph shape this
@@ -2199,14 +2267,14 @@ fn node_feature_index(
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert((
                     node.identity.features_json.features(),
-                    node.identity.profile,
+                    node.identity.profile.clone(),
                 ));
             }
             std::collections::btree_map::Entry::Occupied(slot)
                 if *slot.get()
                     == (
                         node.identity.features_json.features(),
-                        node.identity.profile,
+                        node.identity.profile.clone(),
                     ) => {}
             std::collections::btree_map::Entry::Occupied(slot) => {
                 return Err(stow_types::stow_error!(
@@ -2284,7 +2352,9 @@ pub fn observed_miss_graph(
         };
         let features = node.features.to_vec();
         let host_side = node.host_side;
-        let (_, profile) = node_features[&(node.crate_name, node.version, host_side)];
+        let profile = node_features[&(node.crate_name, node.version, host_side)]
+            .1
+            .clone();
         let Some((mut dependencies, dep_nodes)) =
             observed_dep_edges(observation, dep_identities, &node, &node_features)
         else {
@@ -2507,7 +2577,7 @@ fn observed_dep_edges(
     let mut dependencies = Vec::new();
     let mut dep_nodes = Vec::new();
     for (dep_name, dep_version, dep_side) in dep_identities.dependencies(observation, node)? {
-        let Some(&(dep_features, dep_profile)) =
+        let Some((dep_features, dep_profile)) =
             node_features.get(&(dep_name.as_str(), &dep_version, dep_side))
         else {
             tracing::warn!(
@@ -2524,13 +2594,13 @@ fn observed_dep_edges(
             dep_version.to_string(),
             dep_side,
             dep_features.to_vec(),
-            dep_profile,
+            dep_profile.clone(),
         ));
         dependencies.push(ResolvedDependencyGraphDependency {
+            profile: dep_profile.clone(),
             crate_name: dep_name,
             version: dep_version,
             host_side: dep_side,
-            profile: dep_profile,
         });
     }
     Some((dependencies, dep_nodes))
@@ -4195,7 +4265,7 @@ mod unit_graph_tests {
             &cargo_args,
             spelled_target.as_deref(),
             root,
-            "x86_64-unknown-linux-gnu",
+            &rustc_host_triple(),
             rustc_test(),
             &SessionEnv::of_this_process()
                 .expect("the test process's environment")
@@ -4455,7 +4525,7 @@ mod unit_graph_tests {
             .map(|entry| {
                 (
                     (entry.crate_name.as_str().to_owned(), entry.host_side),
-                    entry.profile,
+                    entry.profile.clone(),
                 )
             })
             .collect()
@@ -4486,27 +4556,41 @@ mod unit_graph_tests {
         );
     }
 
-    /// A custom profile with settings no named profile defines builds
-    /// without error and mints no target-side node: its units are served
-    /// from the local cache only.
     #[test]
-    fn a_custom_profile_with_other_settings_has_no_node() {
+    fn a_custom_profile_carries_the_effective_target_settings() {
         let root = fixture_with_profiles("\n[profile.tuned]\ninherits = \"dev\"\nopt-level = 1\n");
         let graph = resolve(root.path(), "build", &["--profile", "tuned"]);
-        assert!(
-            graph.entries.iter().all(|entry| entry.host_side),
-            "{:?}",
-            profiles_of(&graph)
+        let targets: Vec<_> = graph
+            .entries
+            .iter()
+            .filter(|entry| !entry.host_side)
+            .collect();
+        assert_ne!(
+            targets,
+            [] as [&stow_types::api::ResolvedDependencyGraphEntry; 0]
         );
+        for target in targets {
+            assert_eq!(
+                target
+                    .profile
+                    .effective()
+                    .unwrap()
+                    .library()
+                    .profile
+                    .opt_level,
+                "1"
+            );
+        }
     }
 
-    /// A package with a node on one side only — its tuned target unit is
-    /// under no named profile, its host unit under cargo's default
-    /// build-override — resolves a target compile to no node, never to the
-    /// host node's feature label, and the host compile to its own node.
+    /// A line-only debug mode is not equivalent to limited debug info.
+    /// Give the target a different opt-level so Cargo cannot merge its
+    /// unrepresentable leaf into the host side's otherwise stock tree.
     #[test]
     fn a_compile_of_a_side_without_a_node_gets_none() {
-        let root = fixture_with_profiles("\n[profile.tuned]\ninherits = \"dev\"\nopt-level = 1\n");
+        let root = fixture_with_profiles(
+            "\n[profile.tuned]\ninherits = \"dev\"\nopt-level = 1\ndebug = \"line-tables-only\"\n",
+        );
         let graph = resolve(root.path(), "build", &["--profile", "tuned"]);
         assert!(index(&graph.entries).contains_key(&("feat-a", true)));
         assert!(!index(&graph.entries).contains_key(&("feat-a", false)));
@@ -5126,7 +5210,14 @@ mod unit_graph_tests {
             ("x86_64-pc-windows-msvc", vec!["leaf"]),
             ("x86_64-unknown-linux-gnu", vec!["leaf", "mixed", "parent"]),
         ] {
-            let (entries, _, _) = emit_expanded_graph(&graph, None, target, rustc_test()).unwrap();
+            let (entries, _, _) = emit_expanded_graph(
+                &graph,
+                None,
+                target,
+                rustc_test(),
+                Some(&super::ProjectInputs::default()),
+            )
+            .unwrap();
             let mut names = entries
                 .iter()
                 .map(|e| e.crate_name.as_str())
@@ -5158,7 +5249,14 @@ mod unit_graph_tests {
         }"#;
         let graph: UnitGraph<'_> = serde_json::from_str(out_of_bounds).expect("parse");
         assert!(
-            emit_expanded_graph(&graph, None, "x86_64-unknown-linux-gnu", rustc_test()).is_err()
+            emit_expanded_graph(
+                &graph,
+                None,
+                "x86_64-unknown-linux-gnu",
+                rustc_test(),
+                Some(&super::ProjectInputs::default())
+            )
+            .is_err()
         );
     }
 
@@ -5346,6 +5444,7 @@ mod unit_graph_tests {
             Some("x86_64-unknown-linux-gnu"),
             "x86_64-unknown-linux-gnu",
             rustc_test(),
+            Some(&super::ProjectInputs::default()),
         )
         .expect("resolved target is present");
         assert_eq!(
@@ -5420,9 +5519,14 @@ mod unit_graph_tests {
             url::Url::from_file_path(&root).expect("root url").as_str(),
         );
         let graph: UnitGraph<'_> = serde_json::from_str(&json).expect("parse");
-        let (entries, direct, _) =
-            emit_expanded_graph(&graph, None, "x86_64-unknown-linux-gnu", rustc_test())
-                .expect("the graph projects");
+        let (entries, direct, _) = emit_expanded_graph(
+            &graph,
+            None,
+            "x86_64-unknown-linux-gnu",
+            rustc_test(),
+            Some(&super::ProjectInputs::default()),
+        )
+        .expect("the graph projects");
         assert_eq!(
             entries
                 .iter()
@@ -5567,59 +5671,44 @@ mod unit_graph_tests {
             )
         };
 
-        let dev_cases = [
-            ("0", 0, Some(NodeProfile::Dev)),
-            (r#""none""#, 0, Some(NodeProfile::Dev)),
-            ("1", 1, None),
-            (r#""limited""#, 1, None),
-            (r#""line-tables-only""#, 1, None),
-            (r#""line-directives-only""#, 1, None),
-            ("2", 2, Some(NodeProfile::Dev)),
-            (r#""full""#, 2, Some(NodeProfile::Dev)),
+        let levels = [
+            ("0", 0, Some(NodeProfile::Dev), Some(NodeProfile::Release)),
+            (
+                r#""none""#,
+                0,
+                Some(NodeProfile::Dev),
+                Some(NodeProfile::Release),
+            ),
+            ("1", 1, None, None),
+            (r#""limited""#, 1, None, None),
+            (r#""line-tables-only""#, 1, None, None),
+            (r#""line-directives-only""#, 1, None, None),
+            ("2", 2, Some(NodeProfile::Dev), None),
+            (r#""full""#, 2, Some(NodeProfile::Dev), None),
         ];
-        for (raw, expected_level, expected_node) in dev_cases {
-            let json = make_json("0", raw, true, "unwind", r#"{"deferred":"None"}"#);
-            let profile: CargoUnitProfile<'_> =
-                serde_json::from_str(&json).expect("parse CargoUnitProfile");
-            let normalized = profile.normalized("pkg@1.0.0").expect("normalized");
-            assert_eq!(normalized.debuginfo, expected_level, "dev debuginfo={raw}");
-            assert_eq!(
-                profile.node_profile("pkg@1.0.0").expect("node_profile"),
-                expected_node,
-                "dev node_profile for debuginfo={raw}"
-            );
-        }
-
-        let release_cases = [
-            ("0", 0, Some(NodeProfile::Release)),
-            (r#""none""#, 0, Some(NodeProfile::Release)),
-            ("1", 1, None),
-            (r#""limited""#, 1, None),
-            (r#""line-tables-only""#, 1, None),
-            (r#""line-directives-only""#, 1, None),
-            ("2", 2, None),
-            (r#""full""#, 2, None),
-        ];
-        for (raw, expected_level, expected_node) in release_cases {
-            let json = make_json(
-                "3",
-                raw,
-                false,
-                "unwind",
-                r#"{"resolved":{"Named":"debuginfo"}}"#,
-            );
-            let profile: CargoUnitProfile<'_> =
-                serde_json::from_str(&json).expect("parse CargoUnitProfile");
-            let normalized = profile.normalized("pkg@1.0.0").expect("normalized");
-            assert_eq!(
-                normalized.debuginfo, expected_level,
-                "release debuginfo={raw}"
-            );
-            assert_eq!(
-                profile.node_profile("pkg@1.0.0").expect("node_profile"),
-                expected_node,
-                "release node_profile for debuginfo={raw}"
-            );
+        for (raw, level, dev, release) in levels {
+            for (opt, checks, strip, expected) in [
+                ("0", true, r#"{"deferred":"None"}"#, dev),
+                ("3", false, r#"{"resolved":{"Named":"debuginfo"}}"#, release),
+            ] {
+                let json = make_json(opt, raw, checks, "unwind", strip);
+                let profile: CargoUnitProfile<'_> = serde_json::from_str(&json).unwrap();
+                let normalized = profile.normalized("pkg@1.0.0").unwrap();
+                assert_eq!(normalized.debuginfo, level, "opt={opt}, debuginfo={raw}");
+                let settings = profile
+                    .settings(
+                        "pkg@1.0.0",
+                        "x86_64-unknown-linux-gnu",
+                        Some(&[]),
+                        &super::DeploymentTargets::EMPTY,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    settings.and_then(|s| NodeProfile::of(&s.profile)),
+                    expected,
+                    "opt={opt}, debuginfo={raw}"
+                );
+            }
         }
 
         // Line-only debuginfo must still validate other profile fields and fail fast.
@@ -5632,7 +5721,16 @@ mod unit_graph_tests {
         );
         let bad_panic: CargoUnitProfile<'_> =
             serde_json::from_str(&bad_panic_json).expect("parse bad_panic");
-        assert!(bad_panic.node_profile("pkg@1.0.0").is_err());
+        assert!(
+            bad_panic
+                .settings(
+                    "pkg@1.0.0",
+                    "x86_64-unknown-linux-gnu",
+                    Some(&[]),
+                    &super::DeploymentTargets::EMPTY
+                )
+                .is_err()
+        );
         let bad_strip_json = make_json(
             "0",
             r#""line-directives-only""#,
@@ -5642,7 +5740,16 @@ mod unit_graph_tests {
         );
         let bad_strip: CargoUnitProfile<'_> =
             serde_json::from_str(&bad_strip_json).expect("parse bad_strip");
-        assert!(bad_strip.node_profile("pkg@1.0.0").is_err());
+        assert!(
+            bad_strip
+                .settings(
+                    "pkg@1.0.0",
+                    "x86_64-unknown-linux-gnu",
+                    Some(&[]),
+                    &super::DeploymentTargets::EMPTY
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -5774,7 +5881,7 @@ mod unit_graph_tests {
             assert_eq!(
                 entries
                     .get(&("host-macro", true))
-                    .map(|entry| entry.profile),
+                    .map(|entry| entry.profile.clone()),
                 Some(NodeProfile::Dev),
                 "host unit with debuginfo=0 must remain a Named Dev node under {spelling}"
             );
@@ -5849,7 +5956,7 @@ mod unit_graph_tests {
                 assert_eq!(
                     entries
                         .get(&("unix-host-dep", true))
-                        .map(|entry| entry.profile),
+                        .map(|entry| entry.profile.clone()),
                     Some(NodeProfile::Dev),
                     "{action} ({spelling}): independent host dep must remain a Named Dev node"
                 );
@@ -5907,6 +6014,53 @@ mod unit_graph_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn configured_deployment_follows_cargo_environment_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".cargo");
+        std::fs::create_dir(&dir).unwrap();
+        let target = "aarch64-apple-darwin";
+        let key = "MACOSX_DEPLOYMENT_TARGET";
+        let env = SessionEnv::new(
+            vec![(OsString::from("CARGO_HOME"), cargo_home.path().into())],
+            root.path().to_owned(),
+        );
+        let config = |force| {
+            let text = toml::to_string(
+                &serde_json::json!({"env": { (key): { "value": "12.0", "force":force } } }),
+            )
+            .unwrap();
+            std::fs::write(dir.join("config.toml"), text).unwrap();
+        };
+        let effective = |env: &SessionEnv| {
+            let inputs = super::project_inputs(root.path(), &[], env, target)
+                .unwrap()
+                .unwrap();
+            inputs
+                .deployment
+                .iter()
+                .find(|(k, _)| *k == key)
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        config(false);
+        assert_eq!(effective(&env), "12.0");
+        let user = env.with_var(key, "13.1");
+        assert_eq!(effective(&user), "13.1");
+        config(true);
+        assert_eq!(effective(&user), "12.0");
+        let args = [
+            OsString::from("--config"),
+            OsString::from("env.MACOSX_DEPLOYMENT_TARGET='14.0'"),
+        ];
+        assert!(
+            super::project_inputs(root.path(), &args, &user, target)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 /// stow#667: the gated run's stop path — the drain's cargo child is

@@ -7,15 +7,9 @@
 //! `[profile.dev]` — or every dependency through
 //! `[profile.dev.package."*"]` — is not disqualified: its lookups carry the
 //! tuned profile and hit whenever the pool holds artifacts built under it,
-//! which is what project-source seeding produces. The knobs the public
-//! identity cannot share are the ones that key into extra-codegen and make
-//! every unit local-only (stow#1006): `lto` (cargo then compiles every
-//! dependency with `-C linker-plugin-lto`), `codegen-units` (cargo passes
-//! `-C codegen-units` only when the profile sets it, whatever the value)
-//! and `split-debuginfo` other than cargo's dev default for a target the
-//! build compiles for. The build then disables the public half and keeps
-//! only its local cache instead of paying analysis and remote-fetch
-//! overhead for zero hits.
+//! which is what project-source seeding produces. Codegen units and split
+//! debuginfo belong to the individual node. Only workspace-wide LTO
+//! disqualifies every dependency before Cargo resolves those nodes.
 
 use std::ffi::OsString;
 
@@ -72,10 +66,8 @@ fn uses_default_dev(action: &str, args: &[OsString]) -> bool {
 /// Inspect the workspace root manifest's `[profile.dev]` (including the
 /// wildcard package override) and report the first setting that makes
 /// every dependency unit ineligible, or `None` when the cache can apply.
-/// `targets` are the triples the build compiles units for.
 pub async fn dev_profile_divergence(
     project: &crate::cargo_cmd::ProjectFacts,
-    targets: &[&str],
 ) -> stow_types::error::Result<Option<ProfileDivergence>> {
     let translated;
     let args = if project.action == "nextest" {
@@ -110,7 +102,7 @@ pub async fn dev_profile_divergence(
         return Ok(None);
     };
 
-    if let Some(divergence) = table_divergence(dev, "profile.dev", targets) {
+    if let Some(divergence) = table_divergence(dev, "profile.dev") {
         return Ok(Some(divergence));
     }
     // Only the wildcard override reaches every dependency. A named-package
@@ -122,21 +114,17 @@ pub async fn dev_profile_divergence(
         .and_then(toml::Value::as_table)
         .and_then(|packages| packages.get("*"))
         .and_then(toml::Value::as_table)
-        && let Some(divergence) = table_divergence(wildcard, "profile.dev.package.\"*\"", targets)
+        && let Some(divergence) = table_divergence(wildcard, "profile.dev.package.\"*\"")
     {
         return Ok(Some(divergence));
     }
     Ok(None)
 }
 
-/// `lto = false` and `lto = "off"` are cargo's dev default; anything else
-/// turns on linker-plugin LTO for every dependency. Any `codegen-units`
-/// makes cargo pass the flag, which keys; `split-debuginfo` keys unless it
-/// is cargo's dev default for every target in `targets`.
+/// Only reject settings that require linker-plugin LTO across all units.
 fn table_divergence(
     table: &toml::map::Map<String, toml::Value>,
     section: &str,
-    targets: &[&str],
 ) -> Option<ProfileDivergence> {
     let diverges = |key: &str| ProfileDivergence {
         section: section.to_owned(),
@@ -146,16 +134,6 @@ fn table_divergence(
         && !(lto.as_bool() == Some(false) || lto.as_str() == Some("off"))
     {
         return Some(diverges("lto"));
-    }
-    if table.contains_key("codegen-units") {
-        return Some(diverges("codegen-units"));
-    }
-    if let Some(split) = table.get("split-debuginfo")
-        && !targets.iter().all(|target| {
-            split.as_str() == Some(stow_types::rustc::cargo_default_split_debuginfo(target))
-        })
-    {
-        return Some(diverges("split-debuginfo"));
     }
     None
 }
@@ -191,10 +169,6 @@ mod tests {
         assert!(applies("build", &["-Fserde", "-p", "printer"]));
     }
 
-    const LINUX: &str = "x86_64-unknown-linux-gnu";
-    const APPLE: &str = "aarch64-apple-darwin";
-    const MSVC: &str = "x86_64-pc-windows-msvc";
-
     fn table(source: &str) -> toml::map::Map<String, toml::Value> {
         toml::from_str::<toml::Value>(source)
             .unwrap()
@@ -217,56 +191,30 @@ mod tests {
             lto = false
             "#,
         );
-        assert!(table_divergence(&dev, "profile.dev", &[LINUX]).is_none());
+        assert!(table_divergence(&dev, "profile.dev").is_none());
         let dev = table(r#"lto = "off""#);
-        assert!(table_divergence(&dev, "profile.dev", &[LINUX]).is_none());
+        assert!(table_divergence(&dev, "profile.dev").is_none());
     }
 
     #[test]
     fn lto_diverges() {
         for source in ["lto = true", r#"lto = "fat""#, r#"lto = "thin""#] {
             let dev = table(source);
-            let divergence = table_divergence(&dev, "profile.dev", &[LINUX]).expect("divergent");
+            let divergence = table_divergence(&dev, "profile.dev").expect("divergent");
             assert_eq!(divergence.key, "lto");
         }
     }
 
     #[test]
-    fn codegen_units_diverge_whatever_the_value() {
-        for value in ["1", "16", "256"] {
-            let dev = table(&format!("codegen-units = {value}"));
-            let divergence = table_divergence(&dev, "profile.dev", &[LINUX]).expect("divergent");
-            assert_eq!(divergence.key, "codegen-units");
-        }
-    }
-
-    #[test]
-    fn split_debuginfo_is_judged_against_every_compiled_target() {
-        let judged = |value: &str, targets: &[&str]| {
-            let dev = table(&format!(r#"split-debuginfo = "{value}""#));
-            table_divergence(&dev, "profile.dev", targets).map(|found| found.key)
-        };
-        assert_eq!(judged("off", &[LINUX]), None);
-        assert_eq!(judged("unpacked", &[APPLE]), None);
-        assert_eq!(judged("packed", &[MSVC]), None);
-        for (value, target) in [
-            ("packed", LINUX),
-            ("unpacked", LINUX),
-            ("packed", APPLE),
-            ("off", APPLE),
-            ("off", MSVC),
+    fn per_unit_codegen_inputs_reach_the_graph() {
+        for source in [
+            "codegen-units=16",
+            "split-debuginfo='off'",
+            "split-debuginfo='packed'",
+            "split-debuginfo='unpacked'",
         ] {
-            assert_eq!(
-                judged(value, &[target]).as_deref(),
-                Some("split-debuginfo"),
-                "{value} on {target}"
-            );
+            assert!(table_divergence(&table(source), "profile.dev").is_none());
         }
-        // A `--target` build also compiles host units.
-        assert_eq!(
-            judged("unpacked", &[APPLE, LINUX]).as_deref(),
-            Some("split-debuginfo")
-        );
     }
 
     #[test]
@@ -279,7 +227,7 @@ mod tests {
         )
         .unwrap();
         let dev = manifest["profile"]["dev"].as_table().unwrap();
-        assert!(table_divergence(dev, "profile.dev", &[LINUX]).is_none());
+        assert!(table_divergence(dev, "profile.dev").is_none());
         let wildcard = dev
             .get("package")
             .and_then(toml::Value::as_table)

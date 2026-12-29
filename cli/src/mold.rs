@@ -48,7 +48,7 @@ const MOLD_VERSION: &str = "2.42.1";
 
 /// The `-C` link option selecting mold through the compiler driver —
 /// `rustc` passes `link-arg` values through to the driver's command line.
-const FUSE_LD_MOLD: &str = "link-arg=-fuse-ld=mold";
+use stow_types::rustc::MOLD_LINK_ARG as FUSE_LD_MOLD;
 
 /// The `target` table `stow setup` writes the selection into: every Linux
 /// triple matches `target_os = "linux"` (Android triples do not), so one

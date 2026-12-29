@@ -1292,11 +1292,15 @@ enum UnparseableInvocation {
 fn classify_invocation(
     args: &[OsString],
     cwd: Option<&Path>,
-    cargo_bin_name: bool,
+    invocation_env: &daemon::wrapper::InvocationEnv,
 ) -> Result<rustc_args::ParsedRustcArgs, UnparseableInvocation> {
     match rustc_args::ParsedRustcArgs::parse_in(args, cwd) {
         Ok(mut parsed) => {
-            parsed.cargo_bin_name = cargo_bin_name;
+            parsed.cargo_bin_name = invocation_env.cargo_bin_name;
+            parsed.deployment = stow_types::node_profile::DeploymentTargets::read(|name| {
+                invocation_env.lookup_var(name)
+            })
+            .map_err(|error| UnparseableInvocation::Passthrough(error.to_string()))?;
             Ok(parsed)
         }
         Err(error) if error.contains("missing --crate-name") => {
@@ -2230,6 +2234,7 @@ pub(crate) fn classify_with_invocation_env(
     source: Result<UnitSource, stow_types::rustc::UncachedReason>,
     invocation_env: &daemon::wrapper::InvocationEnv,
     target: &str,
+    settings: Option<&stow_types::node_profile::UnitSettings>,
 ) -> UnitClass {
     // Apply the same eligibility rules to a bare name and a JSON path.
     let target = invocation_env
@@ -2238,7 +2243,7 @@ pub(crate) fn classify_with_invocation_env(
         .and_then(|spec| spec.spec_path.as_deref())
         .and_then(Path::to_str)
         .unwrap_or(target);
-    match parsed.unit_class(source, invocation_env.primary_package, target) {
+    match parsed.unit_class_for_settings(source, invocation_env.primary_package, target, settings) {
         UnitClass::Keyed {
             source,
             extra_codegen,
@@ -2246,7 +2251,8 @@ pub(crate) fn classify_with_invocation_env(
         } => UnitClass::Keyed {
             source,
             extra_codegen,
-            local_only: local_only || invocation_env.has_non_canonical_platform_env(),
+            local_only: local_only
+                || invocation_env.has_non_canonical_platform_env(&parsed.deployment),
         },
         uncached @ UnitClass::Uncached(_) => uncached,
     }
@@ -2260,7 +2266,36 @@ pub(crate) fn classify_for_build(
     invocation_env: &daemon::wrapper::InvocationEnv,
     target: &str,
 ) -> UnitClass {
-    let class = classify_with_invocation_env(parsed, source, invocation_env, target);
+    let settings = match (&source, ctx.unit_nodes()) {
+        (Ok(source @ UnitSource::CratesIo { package, version }), Some(table)) => {
+            let preference = unit_preference(ctx, parsed, source, target);
+            let script = parsed.is_build_script();
+            let mut settings = table
+                .package(package)
+                .iter()
+                .filter(|node| {
+                    node.version.to_string() == *version
+                        && node
+                            .features
+                            .iter()
+                            .all(|key| parsed.features.contains(key))
+                        && (script
+                            || preference
+                                .side
+                                .is_none_or(|side| node.host_side == (side == UnitSide::Host)))
+                })
+                .filter_map(|node| {
+                    let profile = node.node_profile.as_ref()?.effective()?;
+                    (profile.invocation() == preference.invocation)
+                        .then(|| profile.unit(script))
+                        .flatten()
+                });
+            let first = settings.next();
+            first.filter(|first| settings.all(|other| other == *first))
+        }
+        _ => None,
+    };
+    let class = classify_with_invocation_env(parsed, source, invocation_env, target, settings);
     if let UnitClass::Keyed { source, .. } = &class
         && requires_local_compile(ctx, parsed, source, target)
     {
@@ -2821,9 +2856,8 @@ fn requires_local_compile(
     if parsed.is_build_script() {
         return false;
     }
-    table.nodes.iter().any(|key| {
+    table.package(package).iter().any(|key| {
         key.requires_local
-            && key.crate_name.as_str() == package
             && key.version.to_string() == *version
             && unit_preference(ctx, parsed, source, target)
                 .side
@@ -2850,8 +2884,14 @@ fn unit_preference(
         Some(UnitSide::Host)
     } else if let (Some(nodes), UnitSource::CratesIo { package, version }) = (table, source)
         && let Ok(unit) = unit_node::UnitEvidence::from_invocation(package, version, parsed)
-        && let Ok(unit_node::ResolvedUnitNode::Named(node)) =
-            unit_node::resolve_unit_node(nodes.coordinates(), false, &unit)
+        && let Ok(unit_node::ResolvedUnitNode::Named(node)) = unit_node::resolve_unit_node(
+            nodes
+                .package(package)
+                .iter()
+                .map(unit_node::UnitNode::coordinates),
+            false,
+            &unit,
+        )
     {
         Some(if node.host_side {
             UnitSide::Host
@@ -4426,6 +4466,16 @@ pub(crate) async fn compute_local_fingerprint(
     // before compile and lookup (`stow#1881`).
     for name in daemon::wrapper::RUSTC_PLATFORM_ENV_VARS
         .into_iter()
+        // Preserve existing local fingerprints when the extra deployment
+        // variables are absent. An explicit value, including empty, is input.
+        .chain(
+            stow_types::node_profile::DeploymentTargets::NAMES
+                .into_iter()
+                .filter(|name| {
+                    !daemon::wrapper::RUSTC_PLATFORM_ENV_VARS.contains(name)
+                        && invocation_env.lookup_var(name).is_some()
+                }),
+        )
         .chain(stow_types::rustc::FINGERPRINTED_PORTABLE_ENV_VARS)
     {
         hash_len_str(&mut hasher, name);
@@ -4508,7 +4558,7 @@ async fn is_unnamed_profile_local_only(
     if !table
         .nodes
         .iter()
-        .any(|node| !node.named && node.crate_name.as_str() == crate_name)
+        .any(|node| node.node_profile.is_none() && node.crate_name.as_str() == crate_name)
     {
         return false;
     }
@@ -5679,16 +5729,6 @@ async fn try_remote_semantic_serve(
 ) -> RemoteServe {
     if !slice.matches_toolchain(env.env_base.toolchain.full_version()) {
         return RemoteServe::Bypass;
-    }
-    // Published nodes are built without a consumer's cfgs, extra codegen or
-    // `embed-metadata`, so none can answer a request that carries them; the
-    // download-and-reject round trip is skipped (stow#1047).
-    if !semantic_request.consumer.is_publishable_shape() {
-        tracing::debug!(
-            crate_name = %parsed.crate_name,
-            "request carries cfgs, extra codegen or embed-metadata no published node has; compiling locally"
-        );
-        return RemoteServe::Miss;
     }
     let Ok(requested_version) = semver::Version::parse(&semantic_request.version) else {
         tracing::debug!(
@@ -6862,18 +6902,17 @@ async fn remote_slice_covers_unit(
             let allowed_supersets = ctx
                 .prefetch_candidates()
                 .and_then(|candidates| candidates.get(&canonical_crate_name(&semantic.crate_name)));
-            semantic.consumer.is_publishable_shape()
-                && resolve::find_semantic_artifact(
-                    slice
-                        .semantic_rows(&semantic.crate_name, &version)
-                        .filter(|row| slice.preferred_instance(row, env.unit)),
-                    semantic,
-                    allowed_supersets,
-                    env.host_glibc,
-                )
-                .ok()
-                .flatten()
-                .is_some()
+            resolve::find_semantic_artifact(
+                slice
+                    .semantic_rows(&semantic.crate_name, &version)
+                    .filter(|row| slice.preferred_instance(row, env.unit)),
+                semantic,
+                allowed_supersets,
+                env.host_glibc,
+            )
+            .ok()
+            .flatten()
+            .is_some()
         })
 }
 
@@ -11439,7 +11478,7 @@ mod tests {
         let invocation = classify_invocation(
             &args(&["--crate-name", "itoa", "-Z", "embed-metadata=banana"]),
             None,
-            false,
+            &crate::daemon::wrapper::InvocationEnv::default(),
         );
 
         assert!(
@@ -11451,7 +11490,11 @@ mod tests {
     #[test]
     fn crate_name_less_probe_stays_a_quiet_passthrough() {
         assert!(matches!(
-            classify_invocation(&args(&["-vV"]), None, false),
+            classify_invocation(
+                &args(&["-vV"]),
+                None,
+                &crate::daemon::wrapper::InvocationEnv::default()
+            ),
             Err(UnparseableInvocation::Probe(_))
         ));
     }
@@ -11468,11 +11511,24 @@ mod tests {
             "--out-dir",
             "/tmp/out",
         ]);
-        let script = classify_invocation(&argv, None, false).expect("parse custom build script");
+        let script = classify_invocation(
+            &argv,
+            None,
+            &crate::daemon::wrapper::InvocationEnv::default(),
+        )
+        .expect("parse custom build script");
         assert!(script.is_build_script());
         assert!(script.is_restorable_artifact());
 
-        let bin = classify_invocation(&argv, None, true).expect("parse bin target");
+        let bin = classify_invocation(
+            &argv,
+            None,
+            &crate::daemon::wrapper::InvocationEnv {
+                cargo_bin_name: true,
+                ..Default::default()
+            },
+        )
+        .expect("parse bin target");
         assert!(!bin.is_build_script());
         assert!(!bin.is_restorable_artifact());
     }
@@ -14860,7 +14916,7 @@ mod tests {
                     panic: stow_types::platform::PanicStrategy::Unwind,
                     strip: stow_types::platform::StripLevel::None,
                 }),
-                named: false,
+                node_profile: None,
             }],
         };
         super::BuildContext {
@@ -15261,6 +15317,7 @@ mod tests {
                 Ok(source.clone()),
                 &clean,
                 "aarch64-apple-darwin",
+                None,
             )
             .source_local_only()
         );
@@ -15274,6 +15331,7 @@ mod tests {
                 Ok(source.clone()),
                 &empty,
                 "aarch64-apple-darwin",
+                None,
             )
             .source_local_only()
         );
@@ -15295,11 +15353,78 @@ mod tests {
                     Ok(source.clone()),
                     &env,
                     "aarch64-apple-darwin",
+                    None,
                 )
                 .source_local_only(),
                 "{name}={value} must route unit to LocalOnly"
             );
         }
+    }
+
+    #[test]
+    fn configured_deployment_needs_the_compiler_environment_and_the_same_graph() {
+        let argv = args(&[
+            "--crate-name",
+            "itoa",
+            "--crate-type",
+            "lib",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/tmp/out",
+        ]);
+        let original = crate::daemon::wrapper::InvocationEnv::default()
+            .with_var("MACOSX_DEPLOYMENT_TARGET", "12.0");
+        let parsed = classify_invocation(&argv, None, &original).unwrap();
+        assert!(!parsed.deployment.is_empty());
+        let source = super::UnitSource::CratesIo {
+            package: "itoa".to_owned(),
+            version: "1.0.15".to_owned(),
+        };
+        let settings = stow_types::node_profile::UnitSettings {
+            profile: parsed.profile().unwrap(),
+            codegen_units: None,
+            split_debuginfo: None,
+            rustflags: Vec::new(),
+            deployment: parsed.deployment,
+        };
+        let local =
+            |env: &crate::daemon::wrapper::InvocationEnv,
+             settings: Option<&stow_types::node_profile::UnitSettings>| {
+                let actual = classify_invocation(&argv, None, env).unwrap();
+                super::classify_with_invocation_env(
+                    &actual,
+                    Ok(source.clone()),
+                    env,
+                    "aarch64-apple-darwin",
+                    settings,
+                )
+                .source_local_only()
+            };
+        assert!(!local(&original, Some(&settings)));
+        assert!(local(&original, None));
+        assert!(local(
+            &crate::daemon::wrapper::InvocationEnv::default(),
+            Some(&settings)
+        ));
+        assert!(local(
+            &original
+                .clone()
+                .with_var("MACOSX_DEPLOYMENT_TARGET", "12.1"),
+            Some(&settings)
+        ));
+        assert!(local(
+            &original.clone().with_var("SDKROOT", "/sdk"),
+            Some(&settings)
+        ));
+        assert!(
+            classify_invocation(
+                &argv,
+                None,
+                &original.with_non_utf8_var("MACOSX_DEPLOYMENT_TARGET")
+            )
+            .is_err()
+        );
     }
 
     fn demo_registry_parsed(
@@ -15345,7 +15470,7 @@ mod tests {
             .as_mut()
             .unwrap();
         table.consumer_spelled_target = true;
-        table.nodes[0].named = true;
+        table.nodes[0].node_profile = Some(stow_types::node_profile::NodeProfile::Dev);
         table.nodes[0].requires_local = true;
         let classify = |parsed: &ParsedRustcArgs, version: &str| {
             super::classify_for_build(
@@ -15958,7 +16083,7 @@ mod tests {
                 host_side: false,
                 features: vec!["default".to_owned()],
                 profile: Some(syn_profile),
-                named: true,
+                node_profile: Some(stow_types::node_profile::NodeProfile::Dev),
             }],
         };
         let mut candidates = std::collections::BTreeMap::new();
@@ -16155,7 +16280,7 @@ mod tests {
                 host_side: false,
                 features: vec!["default".to_owned()],
                 profile: Some(tl_profile),
-                named: true,
+                node_profile: Some(stow_types::node_profile::NodeProfile::Dev),
             }],
         };
         let mut tl_candidates = std::collections::BTreeMap::new();
@@ -17581,8 +17706,11 @@ mod tests {
         )
         .await;
 
-        // All 5 rustc-consumed platform env vars MUST distinguish unset vs empty vs values vs non-UTF-8.
-        for var in crate::daemon::wrapper::RUSTC_PLATFORM_ENV_VARS {
+        // Platform inputs must distinguish unset, empty, text and non-UTF-8 values.
+        for var in crate::daemon::wrapper::RUSTC_PLATFORM_ENV_VARS
+            .into_iter()
+            .chain(stow_types::node_profile::DeploymentTargets::NAMES)
+        {
             let mut states = std::collections::BTreeSet::new();
             for env in [
                 base_env.clone(),

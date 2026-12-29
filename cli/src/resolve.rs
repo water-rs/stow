@@ -645,7 +645,7 @@ fn expanded_dependency_identities(
                 target: TargetTriple::parse(if entry.host_side { host_triple } else { target })?,
                 rustc_version: rustc_version_typed.clone(),
                 host_side: entry.host_side,
-                profile: entry.profile,
+                profile: entry.profile.clone(),
             })
         })
         .collect::<stow_types::error::Result<Vec<_>>>()?;
@@ -1986,6 +1986,11 @@ fn semantic_identity_match_preparsed(
         || row.artifact_kind != request.kind
         || row.crate_types != request.crate_types
         || row.profile != request.profile
+        || !request.consumer.matches_node(
+            &row.node_profile,
+            row.emit.iter().any(|mode| mode == "link"),
+            row.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript,
+        )
         || row.dependency_c_metadata_json.raw() != request.dependency_c_metadata_json
     {
         return false;

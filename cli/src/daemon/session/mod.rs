@@ -878,8 +878,7 @@ impl<O: Origin> Session<O> {
         let driver = invocation.driver().clone();
         let rustc_args = invocation.rustc_args();
         let cwd = invocation_env.cwd().ok().flatten();
-        let classified =
-            classify_invocation(rustc_args, cwd.as_deref(), invocation_env.cargo_bin_name);
+        let classified = classify_invocation(rustc_args, cwd.as_deref(), &invocation_env);
         if !self.resolution_done.has_completed() && describes_compile_unit(&classified) {
             self.resolution_done.complete();
         }

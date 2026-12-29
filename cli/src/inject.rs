@@ -1,5 +1,6 @@
 #[cfg(unix)]
 pub mod closure;
+mod debug_files;
 
 use std::collections::BTreeSet;
 use stow_types::bundle::ArtifactBundleFile;
@@ -74,6 +75,11 @@ pub async fn write_artifacts_with_tracked_files_gated(
     for file in requested_outputs(parsed, bundle) {
         let output_path = expected_output_path(parsed, out_dir, file, host)?;
         if materialized_outputs.insert(output_path.clone()) {
+            if file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
+                && parsed.can_restore_debug_files(host)
+            {
+                debug_files::restore(parsed, bundle, file, &output_path).await?;
+            }
             write_artifact_file(&output_path, file, bundle, exec_write_gate).await?;
         }
     }
@@ -1267,6 +1273,7 @@ pub mod tests {
             unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
+            deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
             virtual_path_remaps: Vec::new(),
