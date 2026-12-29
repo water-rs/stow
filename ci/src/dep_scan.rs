@@ -9,6 +9,7 @@ use sha2::Digest as _;
 use stow_types::api::BuildTaskPayload;
 use stow_types::artifact::{ArtifactKind, NativeArtifacts, RustCrateType};
 use stow_types::platform::Profile;
+use stow_types::rustc::{ProcMacroDebug, macro_files::MacroFiles};
 use stow_types::unit_graph::{TaskUnitKind, TaskUnitSide};
 
 use crate::task::{BuildWorkspace, BuiltWorkspace};
@@ -224,10 +225,8 @@ pub async fn scan_artifacts(
         .count();
 
     let selected = select_captured_artifacts(&package_index, captured_artifacts, &host_target)?;
-    // Merges whose rlib digests differed are not settled yet: the
-    // archives must agree on what rustc wrote before the merged halves
-    // can be treated as one unit's captures.
-    verify_rlib_pairs_agree(&selected.rlib_pairs).await?;
+    // Settle every deferred comparison before a merged capture can enter a plan.
+    verify_output_pairs_agree(&selected.output_pairs).await?;
     let plan_eligible_captures = restorable_captures - selected.absorbed_duplicates;
     let repeat = selected.repeat;
     let metadata_repeat = selected.metadata_repeat;
@@ -445,7 +444,7 @@ async fn verify_output_digests<'a>(
 /// Read one recorded output's file and require its sha256 to equal
 /// `recorded`, the digest the wrapper froze at rustc exit — the check
 /// [`verify_output_digests`] runs per output, lifted so
-/// [`verify_rlib_pairs_agree`] applies the same rule to the merged-away
+/// [`verify_output_pairs_agree`] applies the same rule to the merged-away
 /// halves no record still owns. Returns the verified bytes.
 async fn read_verified_output(
     source_path: &Path,
@@ -484,35 +483,43 @@ async fn read_verified_output(
     Ok(bytes)
 }
 
-/// How many rlib pairs' files the member-agreement check reads at once.
-/// A pair only exists when a merged capture's rlib digests differed —
-/// rare beside the merges that prove identical at record level — and
-/// each task is two file reads.
-const RLIB_PAIR_CONCURRENCY: usize = 8;
+/// Bound the number of large output pairs held in memory while comparing captures.
+const OUTPUT_PAIR_CONCURRENCY: usize = 8;
 
-/// Settle what selection deferred: every rlib pair whose recorded
-/// digests differed between two captures merged as one unit. Each file
-/// must still match its recorded digest — a rewritten file fails with
-/// the same error [`verify_output_digests`] produces — and the archives
-/// must agree on every member, including bundled native objects.
-async fn verify_rlib_pairs_agree(pairs: &[RlibPair]) -> stow_types::error::Result<()> {
+async fn verify_output_pairs_agree(pairs: &[OutputPair]) -> stow_types::error::Result<()> {
     let mut checks = futures_util::stream::iter(pairs)
-        .map(verify_rlib_pair)
-        .buffer_unordered(RLIB_PAIR_CONCURRENCY);
+        .map(verify_output_pair)
+        .buffer_unordered(OUTPUT_PAIR_CONCURRENCY);
     while let Some(outcome) = checks.next().await {
         outcome?;
     }
     Ok(())
 }
 
-/// One pair: re-verify both files against their recorded digests, then
-/// compare the archives member by member.
-async fn verify_rlib_pair(pair: &RlibPair) -> stow_types::error::Result<()> {
-    let (left, right) = futures_util::future::try_join(
+/// Hash both snapshots, including files from the capture the plan drops.
+/// MSVC may emit different type indices and temporary module names in
+/// PDBs for byte-identical DLLs. Each PDB must identify that exact DLL.
+async fn verify_output_pair(pair: &OutputPair) -> stow_types::error::Result<()> {
+    let outputs = futures_util::future::try_join(
         read_verified_output(&pair.left_path, &pair.left_sha256, &pair.crate_name),
         read_verified_output(&pair.right_path, &pair.right_sha256, &pair.crate_name),
-    )
-    .await?;
+    );
+    let (left, right) = match &pair.check {
+        PairCheck::Archive => outputs.await?,
+        PairCheck::Msvc(images) => {
+            let ((left, right), (first, second)) = futures_util::future::try_join(
+                outputs,
+                futures_util::future::try_join(
+                    images.left.read(&pair.crate_name),
+                    images.right.read(&pair.crate_name),
+                ),
+            )
+            .await?;
+            images.left.files.verify(&images.host, &first, &left)?;
+            images.right.files.verify(&images.host, &second, &right)?;
+            return Ok(());
+        }
+    };
     crate::rlib_members::same_members(&left, &right).map_err(|disagreement| {
         stow_types::stow_error!(
             "dep_scan captured two different restorable artifacts for {} — rlib {} and rlib {} disagree: {} — a duplicate identity means a forged or colliding record",
@@ -531,8 +538,8 @@ async fn verify_rlib_pair(pair: &RlibPair) -> stow_types::error::Result<()> {
 ///
 /// Returns the selected artifacts, the count of restorable records that
 /// merged into an earlier one as captures of the same unit in another
-/// phase, and the rlib output pairs whose digests differed at those
-/// merges — still owed to [`verify_rlib_pairs_agree`].
+/// phase, and the output pairs whose digests differed at those
+/// merges — still owed to [`verify_output_pairs_agree`].
 fn select_captured_artifacts(
     package_index: &PackageIndex,
     captured_artifacts: &[CapturedRustcArtifact],
@@ -543,7 +550,7 @@ fn select_captured_artifacts(
     let mut repeat = None;
     let mut metadata_repeat = None;
     let mut absorbed_duplicates = 0usize;
-    let mut rlib_pairs = Vec::new();
+    let mut output_pairs = Vec::new();
     for captured in captured_artifacts {
         // Observed units (build-script compiles, binaries, probes) exist so a
         // forged record collides with them; they carry no artifacts to plan.
@@ -607,7 +614,7 @@ fn select_captured_artifacts(
             }
             Selection::Merged(pairs) => {
                 absorbed_duplicates += 1;
-                rlib_pairs.extend(pairs);
+                output_pairs.extend(pairs);
             }
         }
     }
@@ -616,13 +623,13 @@ fn select_captured_artifacts(
         metadata_repeat,
         artifacts: selected.into_values().collect(),
         absorbed_duplicates,
-        rlib_pairs,
+        output_pairs,
     })
 }
 
 /// The output of [`select_captured_artifacts`]: the artifacts the upload
 /// plan may carry, how many restorable records merged into an earlier
-/// one as captures of the same unit in another phase, and the rlib
+/// one as captures of the same unit in another phase, and the output
 /// pairs those merges left pending.
 #[derive(Debug)]
 struct SelectedCaptures {
@@ -630,15 +637,39 @@ struct SelectedCaptures {
     repeat: Option<RepeatedInput>,
     artifacts: Vec<SelectedCapturedArtifact>,
     absorbed_duplicates: usize,
-    /// Rlib pairs that still require comparison after verifying their digests.
-    rlib_pairs: Vec<RlibPair>,
+    /// Pairs that still require comparison after verifying their digests.
+    output_pairs: Vec<OutputPair>,
 }
 
-/// One pair of rlib outputs — one file per capture — whose recorded
-/// digests differed between two records merged as the same unit.
-/// [`verify_rlib_pairs_agree`] checks all archive members.
 #[derive(Debug)]
-struct RlibPair {
+enum PairCheck {
+    Archive,
+    Msvc(Box<MacroImages>),
+}
+
+#[derive(Debug)]
+struct MacroImages {
+    host: String,
+    left: MacroImage,
+    right: MacroImage,
+}
+
+#[derive(Debug)]
+struct MacroImage {
+    path: PathBuf,
+    files: MacroFiles,
+}
+
+impl MacroImage {
+    async fn read(&self, name: &str) -> stow_types::error::Result<Vec<u8>> {
+        read_verified_output(&self.path, &self.files.image.sha256, name).await
+    }
+}
+
+/// Snapshots from two captures of the same unit with different digests.
+#[derive(Debug)]
+struct OutputPair {
+    check: PairCheck,
     /// The crate both records claim, for errors.
     crate_name: String,
     /// The earlier record's file to read — the snapshot when the
@@ -661,9 +692,8 @@ enum Selection {
     /// No record held the key — the candidate was selected as-is.
     Selected,
     /// The candidate is another capture of the unit already selected
-    /// under the key; the carried rlib pairs' digests differed and the
-    /// member-level check still has to prove them the same unit's.
-    Merged(Vec<RlibPair>),
+    /// under the key; the carried pairs still need verification.
+    Merged(Vec<OutputPair>),
 }
 
 /// Insert `candidate` under `key`, or absorb it into the record already
@@ -748,7 +778,7 @@ fn select_captured_artifact(
 /// same files modulo the directory they were written to and, for the
 /// alias, modulo the name cargo asked for. Anything else is a collision.
 ///
-/// An rlib digest difference defers the decision to [`verify_rlib_pairs_agree`].
+/// Archive and PDB comparisons may be deferred to [`verify_output_pairs_agree`].
 /// Both files must still match their capture digests.
 fn same_captured_unit(
     left: &CapturedRustcArtifact,
@@ -796,7 +826,7 @@ fn same_captured_unit(
     if let Some(peer) = metadata_conflict(left, right) {
         return Ok(Selection::Metadata(Box::new(peer)));
     }
-    captured_outputs_match(left, right).map(Selection::Merged)
+    captured_outputs_match(left, right, host_target).map(Selection::Merged)
 }
 
 /// The scan merges repeats only after comparing inputs and outputs.
@@ -945,45 +975,107 @@ fn paired_outputs<'a>(
 /// stable-named outputs — the alias cargo originally asked for is
 /// compared by kind and digest alone, since its name is cargo's
 /// per-invocation unit hash rather than the unit's (stow#692).
-/// Linked programs and libraries must match by digest. Output directories
-/// can differ without making different bytes interchangeable. Only rlibs
-/// get a second comparison, by archive member. Snapshot paths are per
-/// capture and do not identify an output.
-///
-/// Returns the reason when records are different units by what they
-/// carry, else one [`RlibPair`] per rlib output pair whose recorded
-/// digests differ — empty when every digest matched.
+/// Linked programs must match by digest. Archives can also match by
+/// member, and two MSVC debug databases can identify the same program.
+/// Only the first capture enters the plan, with all its original hashes.
 fn captured_outputs_match(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
-) -> Result<Vec<RlibPair>, &'static str> {
-    let mut rlib_pairs = Vec::new();
+    host: &str,
+) -> Result<Vec<OutputPair>, &'static str> {
+    let mut pending = Vec::new();
     for (output, peer) in paired_outputs(left, right)? {
-        match output.kind {
-            // Archive packaging may differ while every member agrees.
-            CapturedRustcOutputKind::Rlib if output.sha256 != peer.sha256 => {
-                rlib_pairs.push(RlibPair {
-                    crate_name: left.crate_name.clone(),
-                    left_path: output
-                        .snapshot_path
-                        .clone()
-                        .unwrap_or_else(|| output.path.clone()),
-                    left_sha256: output.sha256.clone(),
-                    right_path: peer
-                        .snapshot_path
-                        .clone()
-                        .unwrap_or_else(|| peer.path.clone()),
-                    right_sha256: peer.sha256.clone(),
-                });
+        if output.sha256 == peer.sha256 {
+            continue;
+        }
+        let check = match output.kind {
+            CapturedRustcOutputKind::Rlib => PairCheck::Archive,
+            CapturedRustcOutputKind::ProcMacroDebug(ProcMacroDebug::MsvcPdb) => {
+                PairCheck::Msvc(Box::new(macro_images(left, right, host)?))
             }
-            CapturedRustcOutputKind::Rmeta if output.sha256 != peer.sha256 => {
+            CapturedRustcOutputKind::Rmeta => {
                 return Err("same compiler inputs produced different Rust metadata");
             }
-            _ if output.sha256 != peer.sha256 => return Err("output digests differ"),
-            _ => {}
-        }
+            _ => return Err("output digests differ"),
+        };
+        pending.push(OutputPair {
+            check,
+            crate_name: left.crate_name.clone(),
+            left_path: frozen_path(output),
+            left_sha256: output.sha256.clone(),
+            right_path: frozen_path(peer),
+            right_sha256: peer.sha256.clone(),
+        });
     }
-    Ok(rlib_pairs)
+    Ok(pending)
+}
+
+fn frozen_path(output: &CapturedRustcOutput) -> PathBuf {
+    output
+        .snapshot_path
+        .as_ref()
+        .unwrap_or(&output.path)
+        .clone()
+}
+
+/// The stable names have already been paired. Do not accept a Cargo
+/// alias as either half of a debug-file binding.
+fn macro_images(
+    left: &CapturedRustcArtifact,
+    right: &CapturedRustcArtifact,
+    host: &str,
+) -> Result<MacroImages, &'static str> {
+    use CapturedRustcOutputKind::{DynamicLibrary, ProcMacroDebug as DebugFile};
+    use stow_types::bundle::{ArtifactBundleFile, STOW_PROC_MACRO_MEDIA_TYPE};
+
+    let format = ProcMacroDebug::MsvcPdb;
+    if ProcMacroDebug::for_host(host) != Some(format) {
+        return Err("wrong host for MSVC debug output");
+    }
+    let resolve = |row: &CapturedRustcArtifact| {
+        if row.crate_types != ["proc-macro"] || row.target.as_deref().unwrap_or(host) != host {
+            return Err("MSVC debug output requires a host proc macro");
+        }
+        let mut image = None;
+        let mut files = Vec::new();
+        for output in &row.outputs {
+            let media = match output.kind {
+                DynamicLibrary if stable_output_name(row, output).is_some() => {
+                    image = Some(frozen_path(output));
+                    STOW_PROC_MACRO_MEDIA_TYPE
+                }
+                DebugFile(debug) => debug.media_type(),
+                _ => continue,
+            };
+            let name = stable_output_name(row, output)
+                .and_then(OsStr::to_str)
+                .ok_or("missing stable macro file name")?;
+            files.push(ArtifactBundleFile {
+                file_name: name.to_owned(),
+                sha256: output.sha256.clone(),
+                media_type: media.to_owned(),
+            });
+        }
+        let files = MacroFiles::required(Some(format), &files)
+            .map_err(|_| "invalid macro debug files")?
+            .ok_or("missing macro debug files")?;
+        Ok(MacroImage {
+            path: image.ok_or("missing linked macro image")?,
+            files,
+        })
+    };
+    let left = resolve(left)?;
+    let right = resolve(right)?;
+    if left.files.image != right.files.image
+        || left.files.debug.file_name != right.files.debug.file_name
+    {
+        return Err("macro image or debug file name differs");
+    }
+    Ok(MacroImages {
+        host: host.to_owned(),
+        left,
+        right,
+    })
 }
 
 /// An output's file name when it is the unit's own stable name, `None`
@@ -2329,7 +2421,7 @@ mod tests {
     use stow_types::unit_graph::{TaskUnitKind, TaskUnitSide};
 
     use super::{
-        ConsumedCapture, IndexedPackage, ResolvedArtifact, RlibPair, SelectedCapturedArtifact,
+        ConsumedCapture, IndexedPackage, OutputPair, ResolvedArtifact, SelectedCapturedArtifact,
         Selection, output_owner_index, reject_unflagged_proc_macro_extern, resolve_artifact,
         select_captured_artifact, select_captured_artifacts,
     };
@@ -2419,13 +2511,13 @@ mod tests {
             let mut right = left.clone();
             right.outputs[0].path = PathBuf::from("build/probe");
             assert!(
-                super::captured_outputs_match(&left, &right)
+                super::captured_outputs_match(&left, &right, "aarch64-apple-darwin")
                     .unwrap()
                     .is_empty()
             );
             right.outputs[0].sha256 = "cd".repeat(32);
             assert!(matches!(
-                super::captured_outputs_match(&left, &right),
+                super::captured_outputs_match(&left, &right, "aarch64-apple-darwin"),
                 Err("output digests differ")
             ));
         }
@@ -2523,6 +2615,109 @@ mod tests {
             native_archives: std::collections::BTreeMap::new(),
             env_deps: Vec::new(),
             cargo_bin_name: None,
+        }
+    }
+
+    fn pdb_capture(dir: &Path, dll: &str, pdb: &str) -> CapturedRustcArtifact {
+        let mut row = dylib_capture("derive-0123456789abcdef.dll", dir.to_str().unwrap(), dll);
+        row.crate_name = "derive".into();
+        row.c_metadata = "0123456789abcdef".into();
+        row.extra_filename = "-0123456789abcdef".into();
+        row.target = None;
+        let path = dir.join(&row.outputs[0].path);
+        row.outputs[0].path = path.clone();
+        row.outputs.push(CapturedRustcOutput {
+            kind: CapturedRustcOutputKind::ProcMacroDebug(super::ProcMacroDebug::MsvcPdb),
+            path: path.with_extension("pdb"),
+            snapshot_path: None,
+            sha256: pdb.to_owned(),
+        });
+        row
+    }
+
+    #[test]
+    fn only_a_unique_stable_pdb_for_the_same_msvc_macro_can_defer_comparison() {
+        let host = "x86_64-pc-windows-msvc";
+        let first = pdb_capture(Path::new("native"), &"01".repeat(32), &"02".repeat(32));
+        let other = pdb_capture(Path::new("explicit"), &"01".repeat(32), &"03".repeat(32));
+        let compare = |a: &CapturedRustcArtifact, b: &CapturedRustcArtifact| {
+            super::captured_outputs_match(a, b, host)
+        };
+        let pairs = compare(&first, &other).unwrap();
+        assert!(matches!(&pairs[..], [pair] if matches!(pair.check, super::PairCheck::Msvc(_))));
+        assert!(super::captured_outputs_match(&first, &other, "aarch64-apple-darwin").is_err());
+        let mut changed = other.clone();
+        changed.outputs[0].sha256 = "ff".repeat(32);
+        assert!(compare(&first, &changed).is_err());
+        let invalid: [fn(&mut CapturedRustcArtifact); 8] = [
+            |row| row.crate_types = vec!["dylib".into()],
+            |row| row.target = Some("aarch64-pc-windows-msvc".into()),
+            |row| {
+                row.outputs.remove(0);
+            },
+            |row| row.outputs.push(row.outputs[0].clone()),
+            |row| row.outputs.push(row.outputs[1].clone()),
+            |row| row.outputs[1].path = "alias.pdb".into(),
+            |row| row.outputs[1].path = "wrong-0123456789abcdef.pdb".into(),
+            |row| {
+                row.outputs[1].kind =
+                    CapturedRustcOutputKind::ProcMacroDebug(super::ProcMacroDebug::AppleObjects);
+            },
+        ];
+        for change in invalid {
+            let (mut a, mut b) = (first.clone(), other.clone());
+            change(&mut a);
+            change(&mut b);
+            assert!(compare(&a, &b).is_err());
+        }
+    }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn msvc_proc_macro_checks_each_database_against_the_same_image() {
+        use crate::capture::tests::link_msvc_macro;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("derive.rs");
+        std::fs::write(&source, "extern crate proc_macro; #[proc_macro] pub fn id(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }").unwrap();
+        let host = "x86_64-pc-windows-msvc";
+        let mut previous: Option<Vec<u8>> = None;
+        for debug in [1, 2] {
+            let native = root.path().join(format!("native-{debug}"));
+            let explicit = root.path().join(format!("explicit-{debug}"));
+            let snapshot = root.path().join(format!("snapshot-{debug}"));
+            let (pair, image, pdb) = link_msvc_macro(&native, &source, host, debug);
+            std::fs::rename(&native, &snapshot).unwrap();
+            let mut first = pdb_capture(&native, &pair.image.sha256, &pair.debug.sha256);
+            for file in &mut first.outputs {
+                file.snapshot_path = Some(snapshot.join(file.path.file_name().unwrap()));
+            }
+            for dir in [&native, &explicit] {
+                let (peer, _, _) = link_msvc_macro(dir, &source, host, debug);
+                assert_eq!(pair.image, peer.image);
+                let other = pdb_capture(dir, &peer.image.sha256, &peer.debug.sha256);
+                let Selection::Merged(checks) =
+                    super::same_captured_unit(&first, &other, host).unwrap()
+                else {
+                    panic!("matching images must merge");
+                };
+                assert_eq!(checks.len(), usize::from(pair.debug != peer.debug));
+                smol::block_on(super::verify_output_pairs_agree(&checks)).unwrap();
+                if !checks.is_empty() {
+                    for file in other.outputs.iter().chain(&first.outputs) {
+                        let path = super::frozen_path(file);
+                        let bytes = std::fs::read(&path).unwrap();
+                        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+                        let error =
+                            smol::block_on(super::verify_output_pairs_agree(&checks)).unwrap_err();
+                        assert!(error.to_string().contains("changed after rustc exited"));
+                        std::fs::write(&path, bytes).unwrap();
+                    }
+                }
+            }
+            if let Some(previous) = previous.as_deref() {
+                assert!(pair.verify(host, &image, previous).is_err());
+            }
+            previous = Some(pdb);
         }
     }
 
@@ -3067,7 +3262,7 @@ mod tests {
         assert!(selected.artifacts[0].shared_invocations);
         assert_eq!(selected.artifacts.len(), 1);
         assert_eq!(selected.absorbed_duplicates, 1);
-        assert!(selected.rlib_pairs.is_empty());
+        assert!(selected.output_pairs.is_empty());
         assert!(selected.artifacts[0].dependency_aliases.iter().any(|path| {
             path.file_name()
                 .is_some_and(|name| name == "libpsm-a40c71aa8d26bf90.rlib")
@@ -4449,7 +4644,7 @@ mod tests {
         });
     }
 
-    /// An [`RlibPair`] over real files: each side's recorded sha256 is
+    /// An [`OutputPair`] over real files: each side's recorded sha256 is
     /// the digest of its bytes, as the wrapper recorded it.
     fn rlib_pair(
         crate_name: &str,
@@ -4457,8 +4652,9 @@ mod tests {
         left_bytes: &[u8],
         right: &Path,
         right_bytes: &[u8],
-    ) -> RlibPair {
-        RlibPair {
+    ) -> OutputPair {
+        OutputPair {
+            check: super::PairCheck::Archive,
             crate_name: crate_name.to_owned(),
             left_path: left.to_path_buf(),
             left_sha256: hex::encode(sha2::Sha256::digest(left_bytes)),
@@ -4486,7 +4682,7 @@ mod tests {
             std::fs::write(&left, &left_bytes).expect("write left rlib");
             std::fs::write(&right, &right_bytes).expect("write right rlib");
 
-            super::verify_rlib_pairs_agree(&[rlib_pair(
+            super::verify_output_pairs_agree(&[rlib_pair(
                 "psm",
                 &left,
                 &left_bytes,
@@ -4517,7 +4713,7 @@ mod tests {
             std::fs::write(&left, &left_bytes).expect("write left rlib");
             std::fs::write(&right, &right_bytes).expect("write right rlib");
 
-            let error = super::verify_rlib_pairs_agree(&[rlib_pair(
+            let error = super::verify_output_pairs_agree(&[rlib_pair(
                 "psm",
                 &left,
                 &left_bytes,
@@ -4549,7 +4745,7 @@ mod tests {
             std::fs::write(&left, &left_bytes).expect("write left rlib");
             std::fs::write(&right, b"rewritten after capture").expect("write right rlib");
 
-            let error = super::verify_rlib_pairs_agree(&[rlib_pair(
+            let error = super::verify_output_pairs_agree(&[rlib_pair(
                 "psm",
                 &left,
                 &left_bytes,

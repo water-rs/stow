@@ -1,3 +1,5 @@
+mod macro_debug;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -244,7 +246,7 @@ async fn rustc_status(
     args: &[std::ffi::OsString],
 ) -> stow_types::error::Result<std::process::ExitStatus> {
     #[cfg(feature = "mock-compile")]
-    if let Some(stderr) = crate::mock_compile::compile(args)? {
+    if let Some(stderr) = crate::mock_compile::compile(rustc, args).await? {
         let mut handle = std::io::stderr().lock();
         handle
             .write_all(&stderr)
@@ -266,7 +268,7 @@ async fn rustc_output(
     args: &[std::ffi::OsString],
 ) -> stow_types::error::Result<async_process::Output> {
     #[cfg(feature = "mock-compile")]
-    if let Some(stderr) = crate::mock_compile::compile(args)? {
+    if let Some(stderr) = crate::mock_compile::compile(rustc, args).await? {
         return Ok(async_process::Output {
             status: std::process::ExitStatus::default(),
             stdout: Vec::new(),
@@ -1309,12 +1311,9 @@ async fn build_capture_record(
     let out_dir = parsed.out_dir.clone().ok_or_else(|| {
         stow_types::stow_error!("cacheable rustc invocation is missing --out-dir")
     })?;
-    let outputs = snapshot_outputs(
-        capture_dir,
-        parsed,
-        collect_outputs(parsed, original_alias_source, host)?,
-    )
-    .await?;
+    let products = collect_outputs(parsed, original_alias_source, host)?;
+    let outputs = macro_debug::collect(parsed, host, products).await?;
+    let outputs = snapshot_outputs(capture_dir, parsed, outputs).await?;
     if outputs.is_empty() {
         return Err(stow_types::stow_error!(
             "cacheable rustc invocation produced no restorable outputs for {}",
@@ -1606,18 +1605,25 @@ fn collect_output_path(
     if !seen_paths.insert(path.clone()) {
         return Ok(());
     }
+    outputs.push(capture_output(path, kind)?);
+    Ok(())
+}
+
+fn capture_output(
+    path: PathBuf,
+    kind: CapturedRustcOutputKind,
+) -> stow_types::error::Result<CapturedRustcOutput> {
     // Hash the bytes rustc just wrote, before anything else in the build can
     // touch them. The scan re-hashes the file it plans against this digest.
     let mut file = stow_types::native_capture::open_regular_nofollow(&path)?;
     let sha256 = stow_types::native_capture::hash_file(&mut file)
         .wrap_err_with(|| format!("read captured rustc output {}", path.display()))?;
-    outputs.push(CapturedRustcOutput {
+    Ok(CapturedRustcOutput {
         kind,
         path,
         snapshot_path: None,
         sha256,
-    });
-    Ok(())
+    })
 }
 
 async fn snapshot_outputs(
@@ -1878,7 +1884,7 @@ impl heel::IpcCommand for StowCaptureCommand {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -2388,29 +2394,132 @@ mod tests {
         assert!(requests_repro(&unit, "aarch64-pc-windows-msvc"));
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(windows, target_env = "msvc"),
+        feature = "mock-compile"
+    ))]
+    fn macro_pair(
+        unit: &ParsedRustcArgs,
+        host: &str,
+    ) -> (stow_types::rustc::macro_files::MacroFiles, Vec<u8>, Vec<u8>) {
+        use stow_types::bundle::{ArtifactBundleFile, STOW_PROC_MACRO_MEDIA_TYPE};
+        use stow_types::rustc::macro_files::MacroFiles;
+        let initial = collect_outputs(unit, None, host).unwrap();
+        let outputs = smol::block_on(super::macro_debug::collect(unit, host, initial)).unwrap();
+        let files: Vec<_> = outputs
+            .iter()
+            .map(|o| ArtifactBundleFile {
+                file_name: o.path.file_name().unwrap().to_str().unwrap().into(),
+                sha256: o.sha256.clone(),
+                media_type: match o.kind {
+                    CapturedRustcOutputKind::DynamicLibrary => STOW_PROC_MACRO_MEDIA_TYPE,
+                    CapturedRustcOutputKind::ProcMacroDebug(debug) => debug.media_type(),
+                    other => panic!("unexpected {other:?}"),
+                }
+                .into(),
+            })
+            .collect();
+        let pair = MacroFiles::required(unit.proc_macro_debug(host), &files)
+            .unwrap()
+            .unwrap();
+        let dir = unit.out_dir.as_ref().unwrap();
+        let image = std::fs::read(dir.join(&pair.image.file_name)).unwrap();
+        let debug = std::fs::read(dir.join(&pair.debug.file_name)).unwrap();
+        let restored = pair.verify(host, &image, &debug).unwrap();
+        assert!(!restored.is_empty());
+        for (name, data) in restored {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), data);
+        }
+        assert!(
+            pair.verify(host, &image, &debug[..debug.len() / 2])
+                .is_err()
+        );
+        (pair, image, debug)
+    }
+
+    #[cfg(feature = "mock-compile")]
+    mod mock_compile {
+        use super::{BTreeSet, macro_pair, parsed_proc_macro, tempdir};
+
+        fn round_trip(host: &str) {
+            let root = tempdir().unwrap();
+            let link = |phase: &str| {
+                let mut unit =
+                    parsed_proc_macro("derive", root.path().join(phase), "-0123456789abcdef");
+                unit.target = None;
+                unit.emit = BTreeSet::from(["link".into()]);
+                unit.extra_codegen.push(format!(
+                    "-C split-debuginfo={}",
+                    stow_types::rustc::cargo_default_split_debuginfo(host)
+                ));
+                crate::mock_compile::emit("rustc".as_ref(), &unit, host).unwrap();
+                let (pair, image, _) = macro_pair(&unit, host);
+                if host.ends_with("-apple-darwin") {
+                    use crate::object_arch::{gnu_archive, macho_object_with_platform};
+                    let names = stow_types::rustc::macro_files::apple_objects(
+                        &pair.image.file_name,
+                        &image,
+                    )
+                    .unwrap();
+                    let name = names.first().unwrap();
+                    for tag in [
+                        object::macho::PLATFORM_IOS,
+                        object::macho::PLATFORM_IOSSIMULATOR,
+                    ] {
+                        let foreign =
+                            macho_object_with_platform(object::Architecture::Aarch64, tag);
+                        let archive = gnu_archive(&[(name, &foreign)]);
+                        let err = pair.verify(host, &image, &archive).unwrap_err();
+                        assert!(err.to_string().contains("iOS"), "{err}");
+                    }
+                }
+                (pair.image, pair.debug)
+            };
+            assert_eq!(link("native"), link("target"));
+        }
+
+        #[test]
+        fn mock_macro_debug_objects_round_trip() {
+            round_trip("aarch64-apple-darwin");
+        }
+
+        #[cfg(any(target_os = "linux", windows))]
+        #[test]
+        fn mock_macro_debug_database_round_trips() {
+            round_trip("x86_64-pc-windows-msvc");
+        }
+    }
+
     #[cfg(all(windows, target_env = "msvc"))]
-    #[test]
-    fn msvc_proc_macro_links_identical_dlls_across_unit_directories() {
-        let root = tempdir().unwrap();
-        let source = root.path().join("derive.rs");
-        std::fs::write(&source, "extern crate proc_macro; #[proc_macro] pub fn id(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }").unwrap();
-        let link = |name: &str| {
-            let out = root.path().join(name);
-            std::fs::create_dir(&out).unwrap();
-            let unit = parsed_proc_macro("derive", out.clone(), "");
-            let mut args = Vec::new();
-            super::prepare_output_args(&mut args, &unit, "x86_64-pc-windows-msvc").unwrap();
-            let status = std::process::Command::new("rustc")
-                .args(["--crate-type=proc-macro", "-Cdebuginfo=1", "--out-dir"])
-                .arg(&out)
-                .args(args)
-                .arg(&source)
-                .status()
-                .unwrap();
-            assert!(status.success());
-            stow_types::registry::sha256_digest(&std::fs::read(out.join("derive.dll")).unwrap())
-        };
-        assert_eq!(link("native"), link("explicit"));
+    pub(crate) fn link_msvc_macro(
+        out: &std::path::Path,
+        source: &std::path::Path,
+        host: &str,
+        debug: u8,
+    ) -> (stow_types::rustc::macro_files::MacroFiles, Vec<u8>, Vec<u8>) {
+        std::fs::create_dir(out).unwrap();
+        let mut unit = parsed_proc_macro("derive", out.to_owned(), "-0123456789abcdef");
+        unit.target = None;
+        unit.debuginfo = Some(debug.to_string());
+        unit.emit.insert("link".to_owned());
+        let mut args = Vec::new();
+        super::prepare_output_args(&mut args, &unit, host).unwrap();
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--crate-type=proc-macro",
+                "-Cmetadata=0123456789abcdef",
+                "-Cextra-filename=-0123456789abcdef",
+            ])
+            .arg(format!("-Cdebuginfo={debug}"))
+            .arg("--out-dir")
+            .arg(out)
+            .args(args)
+            .arg(source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        macro_pair(&unit, host)
     }
 
     #[test]
@@ -2562,6 +2671,59 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn link_darwin_macro(
+        dir: &std::path::Path,
+        source: &std::path::Path,
+        target: &str,
+        mut flags: Vec<std::ffi::OsString>,
+    ) -> [PathBuf; 2] {
+        let mut unit = parsed_proc_macro("plugin", dir.to_path_buf(), "-0123456789abcdef");
+        unit.emit = BTreeSet::from(["link".into()]);
+        unit.extra_codegen = vec![
+            "-C split-debuginfo=unpacked".into(),
+            "-C codegen-units=16".into(),
+        ];
+        unit.target = None;
+        flags[0] = "-Cextra-filename=-0123456789abcdef".into();
+        flags.extend([
+            "-Cmetadata=0123456789abcdef".into(),
+            "-Ccodegen-units=16".into(),
+        ]);
+
+        let macro_key = stow_types::registry::sha256_digest(b"macro");
+        smol::block_on(super::darwin_host_link(
+            &mut flags, &mut unit, target, dir, &macro_key,
+        ))
+        .unwrap();
+        super::prepare_output_args(&mut flags, &unit, target).unwrap();
+        compile_darwin_fixture(source, "proc-macro", &flags);
+        let (pair, dylib, archive) = macro_pair(&unit, target);
+        let mut objects: Vec<_> = pair
+            .verify(target, &dylib, &archive)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(objects.len() > 1);
+        let pack = |members: &[(String, &[u8])]| {
+            let members: Vec<_> = members
+                .iter()
+                .map(|(name, data)| (name.as_str(), *data))
+                .collect();
+            crate::object_arch::gnu_archive(&members)
+        };
+        assert!(pair.verify(target, &dylib, &pack(&objects[1..])).is_err());
+        objects.push(objects[0].clone());
+        assert!(pair.verify(target, &dylib, &pack(&objects)).is_err());
+        objects.remove(0);
+        objects[0].0.insert_str(0, "../");
+        assert!(pair.verify(target, &dylib, &pack(&objects)).is_err());
+        [
+            dir.join(pair.image.file_name),
+            dir.join(pair.debug.file_name),
+        ]
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn darwin_link_does_not_record_the_phase_root() {
         let temp = tempdir().unwrap();
@@ -2583,8 +2745,6 @@ mod tests {
         let link = |phase: &str, hash: &str, joined: bool| {
             let dir = root.join(phase);
             std::fs::create_dir(&dir).unwrap();
-            let mut unit = parsed_proc_macro("plugin", dir.clone(), "-1234");
-            unit.target = None;
             let target = "aarch64-apple-darwin";
             let output = |path: &std::path::Path| {
                 vec![
@@ -2602,13 +2762,7 @@ mod tests {
             ];
             let mut script_args = flags.clone();
             flags.extend(output(&dir));
-            let macro_key = stow_types::registry::sha256_digest(b"macro");
-            smol::block_on(super::darwin_host_link(
-                &mut flags, &mut unit, target, &dir, &macro_key,
-            ))
-            .unwrap();
-            super::prepare_output_args(&mut flags, &unit, target).unwrap();
-            compile_darwin_fixture(&source, "proc-macro", &flags);
+            let [dylib, debug] = link_darwin_macro(&dir, &source, target, flags);
             let cargo_dir = dir.join("debug/build/unit").join(hash).join("out");
             std::fs::create_dir_all(&cargo_dir).unwrap();
             let mut build = parsed_lib("build_script_build", cargo_dir.clone(), "-1234");
@@ -2643,7 +2797,7 @@ mod tests {
                 parsed.output_linked_image_path(target).unwrap().unwrap()
             };
             check_script_aliases(&build, &original, target, &key, &dir);
-            [image(&unit), image(&original)].map(|file| {
+            [dylib, image(&original), debug].map(|file| {
                 let bytes = std::fs::read(file).unwrap();
                 for prefix in [dir.as_os_str().as_encoded_bytes(), hash.as_bytes()] {
                     assert!(!bytes.windows(prefix.len()).any(|w| w == prefix));

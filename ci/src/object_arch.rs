@@ -11,57 +11,16 @@
 use object::macho;
 use object::read::archive::ArchiveFile;
 use object::read::coff::ImportFile;
-use object::read::macho::{
-    FatArch, LoadCommandVariant, MachHeader, MachOFatFile32, MachOFatFile64, MachOFile,
-};
+use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use object::{Architecture, FileKind, Object as _};
-
-/// The Apple Mach-O platform a unit's Mach-O objects must carry when they
-/// record a platform load command (`LC_BUILD_VERSION` or `LC_VERSION_MIN_*`).
-///
-/// `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`
-/// all share `Architecture::Aarch64`, so CPU architecture alone cannot tell
-/// a host macOS object compiled by a fallback `cc` from an iOS device or
-/// simulator object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MachOPlatform {
-    MacOs,
-    Ios,
-    IosSimulator,
-}
-
-impl std::fmt::Display for MachOPlatform {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MacOs => f.write_str("macOS"),
-            Self::Ios => f.write_str("iOS"),
-            Self::IosSimulator => f.write_str("iOS simulator"),
-        }
-    }
-}
-
-/// The platform a Mach-O object's load commands actually named.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FoundMachOPlatform {
-    Known(MachOPlatform),
-    Other(u32),
-}
-
-impl std::fmt::Display for FoundMachOPlatform {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Known(platform) => platform.fmt(f),
-            Self::Other(raw) => write!(f, "Mach-O platform {raw:#x}"),
-        }
-    }
-}
+use stow_types::rustc::apple::verify_platform;
 
 /// The machine a unit's objects must be for, plus the expected Apple Mach-O
 /// platform when the triple names one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedArch {
     architecture: Architecture,
-    macho_platform: Option<MachOPlatform>,
+    macho_platform: Option<macho::Platform>,
 }
 
 impl ExpectedArch {
@@ -98,19 +57,19 @@ impl ExpectedArch {
     pub fn of_host() -> stow_types::error::Result<Self> {
         let mut expected = Self::of_triple(std::env::consts::ARCH)?;
         if cfg!(target_os = "macos") {
-            expected.macho_platform = Some(MachOPlatform::MacOs);
+            expected.macho_platform = Some(macho::PLATFORM_MACOS);
         }
         Ok(expected)
     }
 }
 
-fn macho_platform_of_triple(triple: &str) -> Option<MachOPlatform> {
+fn macho_platform_of_triple(triple: &str) -> Option<macho::Platform> {
     if triple.ends_with("-apple-darwin") {
-        Some(MachOPlatform::MacOs)
+        Some(macho::PLATFORM_MACOS)
     } else if triple.ends_with("-apple-ios") {
-        Some(MachOPlatform::Ios)
+        Some(macho::PLATFORM_IOS)
     } else if triple.ends_with("-apple-ios-sim") {
-        Some(MachOPlatform::IosSimulator)
+        Some(macho::PLATFORM_IOSSIMULATOR)
     } else {
         None
     }
@@ -176,10 +135,10 @@ fn check_one(bytes: &[u8], what: &str, expected: ExpectedArch) -> stow_types::er
             if let Some(expected_platform) = expected.macho_platform {
                 match &file {
                     object::File::MachO32(macho) => {
-                        check_macho_platform(macho, what, expected_platform)?;
+                        verify_platform(macho, what, expected_platform)?;
                     }
                     object::File::MachO64(macho) => {
-                        check_macho_platform(macho, what, expected_platform)?;
+                        verify_platform(macho, what, expected_platform)?;
                     }
                     _ => {}
                 }
@@ -220,55 +179,6 @@ fn check_fat<Fat: FatArch>(
     Err(last_error.expect("at least one matching slice was checked"))
 }
 
-/// Check a Mach-O object's platform load command (`LC_BUILD_VERSION` or
-/// `LC_VERSION_MIN_*`) against `expected` when the object carries one.
-/// Objects without a platform load command (for example, bare assembly
-/// objects) pass on architecture alone.
-fn check_macho_platform<Mach: MachHeader>(
-    file: &MachOFile<'_, Mach>,
-    what: &str,
-    expected: MachOPlatform,
-) -> stow_types::error::Result<()> {
-    let endian = file.endian();
-    let mut commands = file
-        .macho_load_commands()
-        .map_err(|error| unparsable(what, &error))?;
-    while let Some(command) = commands.next().map_err(|error| unparsable(what, &error))? {
-        let found = match command
-            .variant()
-            .map_err(|error| unparsable(what, &error))?
-        {
-            LoadCommandVariant::BuildVersion(build_version, _) => {
-                match build_version.platform.get(endian) {
-                    macho::PLATFORM_MACOS => Some(FoundMachOPlatform::Known(MachOPlatform::MacOs)),
-                    macho::PLATFORM_IOS => Some(FoundMachOPlatform::Known(MachOPlatform::Ios)),
-                    macho::PLATFORM_IOSSIMULATOR => {
-                        Some(FoundMachOPlatform::Known(MachOPlatform::IosSimulator))
-                    }
-                    other => Some(FoundMachOPlatform::Other(other.0)),
-                }
-            }
-            LoadCommandVariant::VersionMin(version_min) => match version_min.cmd.get(endian) {
-                macho::LC_VERSION_MIN_MACOSX => {
-                    Some(FoundMachOPlatform::Known(MachOPlatform::MacOs))
-                }
-                macho::LC_VERSION_MIN_IPHONEOS => {
-                    Some(FoundMachOPlatform::Known(MachOPlatform::Ios))
-                }
-                other => Some(FoundMachOPlatform::Other(other.0)),
-            },
-            _ => None,
-        };
-        if let Some(found) = found {
-            if found != FoundMachOPlatform::Known(expected) {
-                return Err(wrong_macho_platform(what, found, expected));
-            }
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
 /// `bytes` named a known object kind but did not parse — as loud a
 /// failure as a wrong machine, since neither should ship.
 fn unparsable(what: &str, error: &object::read::Error) -> stow_types::error::Error {
@@ -281,19 +191,6 @@ fn wrong_machine(what: &str, found: &str, expected: ExpectedArch) -> stow_types:
         "{what} is built for {found}, but this unit's objects must be for {:?}: \
          a compiler for another machine produced it",
         expected.architecture
-    )
-}
-
-/// Refusal when a Mach-O object matches the CPU architecture but was built
-/// for a different Apple platform (for example, host macOS on an iOS task).
-fn wrong_macho_platform(
-    what: &str,
-    found: FoundMachOPlatform,
-    expected: MachOPlatform,
-) -> stow_types::error::Error {
-    stow_types::stow_error!(
-        "{what} is built for {found}, but this unit's Mach-O objects must be for {expected}: \
-         a compiler for another Apple platform produced it"
     )
 }
 
@@ -355,8 +252,8 @@ pub fn fat_macho(slices: &[(macho::CpuType, &[u8])]) -> Vec<u8> {
     out
 }
 
-#[cfg(any(test, feature = "mock-compile"))]
-fn archive(members: &[(&str, &[u8])], thin: bool) -> Vec<u8> {
+/// Archive the supplied objects in the given order with deterministic headers.
+pub fn archive(members: &[(&str, &[u8])], thin: bool) -> stow_types::error::Result<Vec<u8>> {
     use ar_archive_writer::{
         ArchiveKind, DEFAULT_OBJECT_READER, NewArchiveMember, write_archive_to_stream,
     };
@@ -367,21 +264,24 @@ fn archive(members: &[(&str, &[u8])], thin: bool) -> Vec<u8> {
         })
         .collect();
     let mut bytes = std::io::Cursor::new(Vec::new());
-    write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, thin, None)
-        .expect("write fixture archive");
-    bytes.into_inner()
+    write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, thin, None)?;
+    Ok(bytes.into_inner())
 }
 
 #[cfg(test)]
 pub fn gnu_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
-    archive(members, false)
+    archive(members, false).unwrap()
 }
 
 #[cfg(feature = "mock-compile")]
 impl ExpectedArch {
+    pub(crate) const fn architecture(self) -> Architecture {
+        self.architecture
+    }
+
     /// An unpacked Rust library carries one object per codegen unit and
     /// on Linux a matching DWARF member. Use the runner's object format.
-    pub fn mock_debug_archive(self, unit: &str) -> Vec<u8> {
+    pub fn mock_debug_archive(self, unit: &str) -> stow_types::error::Result<Vec<u8>> {
         let object = format!("{unit}.o");
         self.macho_platform.map_or_else(
             || {
@@ -392,12 +292,7 @@ impl ExpectedArch {
                 )
             },
             |platform| {
-                let tag = match platform {
-                    MachOPlatform::MacOs => macho::PLATFORM_MACOS,
-                    MachOPlatform::Ios => macho::PLATFORM_IOS,
-                    MachOPlatform::IosSimulator => macho::PLATFORM_IOSSIMULATOR,
-                };
-                let bytes = macho_object_with_platform(self.architecture, tag);
+                let bytes = macho_object_with_platform(self.architecture, platform);
                 archive(&[(&object, &bytes)], false)
             },
         )
@@ -550,7 +445,7 @@ mod tests {
 
     #[test]
     fn a_thin_archive_is_refused() {
-        let thin = super::archive(&[("external.o", b"")], true);
+        let thin = super::archive(&[("external.o", b"")], true).unwrap();
         let expected = ExpectedArch::of_triple("aarch64-unknown-linux-gnu").unwrap();
         let error = check(&thin, "libthin.a", expected)
             .expect_err("a thin archive referencing external files must be refused");

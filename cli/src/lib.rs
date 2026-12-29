@@ -9589,6 +9589,12 @@ async fn detect_and_classify_local_build(
     raw_target: &str,
     pre_discovered: Option<&dep_info::DiscoveredInputs>,
 ) -> stow_types::error::Result<Option<(UnitSource, bool, Option<dep_info::DiscoveredInputs>)>> {
+    // Passthrough links use Cargo's own install name and debug paths.
+    // Only the public builder links a verified, relocatable pair. Never
+    // publish a bare local image under a key that also needs debug files.
+    if parsed.proc_macro_debug(raw_target).is_some() {
+        return Ok(None);
+    }
     let manifest_dir = invocation_env
         .manifest_dir()
         .map_err(stow_types::error::Error::msg)?;

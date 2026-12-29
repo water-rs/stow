@@ -467,6 +467,36 @@ async fn read_verified_blob(
     Ok(bytes)
 }
 
+fn macro_files(
+    artifact: &PlannedArtifact,
+) -> stow_types::error::Result<Option<stow_types::rustc::macro_files::MacroFiles>> {
+    use stow_types::public_cache::{UnitKind, UnitShape, UnitSide};
+    let expected = |shape: UnitShape| {
+        if shape.kind != UnitKind::Linked {
+            return None;
+        }
+        artifact
+            .node_profile
+            .library_settings(shape.side == UnitSide::Host, shape.invocation)
+            .proc_macro_debug(artifact.target.as_str(), &artifact.crate_types)
+    };
+    let required = expected(artifact.unit_shape);
+    if artifact.shared_invocations
+        && artifact
+            .unit_shape
+            .invocation_shapes(true)
+            .any(|shape| expected(shape) != required)
+    {
+        return Err(stow_types::stow_error!(
+            "shared proc-macro invocations have different debug outputs"
+        ));
+    }
+    stow_types::rustc::macro_files::MacroFiles::required(
+        required,
+        artifact.outputs.iter().map(|o| &o.bundle_file),
+    )
+}
+
 /// Read a build output directory back. Every planned output path must be a
 /// single `blobs/<sha256>` component pair, the blob's bytes must hash to
 /// both that name and the digest the plan records for it, and every object
@@ -490,6 +520,9 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         } else {
             Some(ExpectedArch::of_triple(artifact.target.as_str())?)
         };
+        let files = macro_files(artifact)?;
+        let mut image = Vec::new();
+        let mut companion = Vec::new();
         for output in &mut artifact.outputs {
             let bytes = read_verified_blob(dir, &artifact.oci_reference, output).await?;
             // Enforce the machine check on the trusted publish side as well as
@@ -527,6 +560,16 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
                     path_sha256,
                 }));
             }
+            if let Some(pair) = &files {
+                if output.bundle_file == pair.image {
+                    image = bytes;
+                } else if output.bundle_file == pair.debug {
+                    companion = bytes;
+                }
+            }
+        }
+        if let Some(pair) = files {
+            pair.verify(artifact.target.as_str(), &image, &companion)?;
         }
     }
 
@@ -686,6 +729,52 @@ mod tests {
     }
 
     const TEST_RUSTC_FULL: &str = "rustc 1.91.1 (04b871bb4 2026-01-01)";
+
+    #[test]
+    fn macro_companion_follows_the_dispatched_profile_and_spelling() {
+        use stow_types::node_profile::NodeProfile;
+        use stow_types::public_cache::{UnitInvocation, UnitKind, UnitSide};
+        for (target, image) in [
+            ("aarch64-apple-darwin", "libdemo-0123456789abcdef.dylib"),
+            ("x86_64-pc-windows-msvc", "demo-0123456789abcdef.dll"),
+        ] {
+            let mut row = planned(image.into(), b"image");
+            row.kind = ArtifactKind::ProcMacro;
+            row.crate_types = vec![RustCrateType::ProcMacro];
+            row.outputs[0].bundle_file.file_name = image.into();
+            row.outputs[0].bundle_file.media_type =
+                stow_types::bundle::STOW_PROC_MACRO_MEDIA_TYPE.into();
+            row.unit_shape.side = UnitSide::Host;
+            row.target = TargetTriple::parse(target).unwrap();
+            assert!(super::macro_files(&row).unwrap().is_none());
+            row.shared_invocations = true;
+            assert!(super::macro_files(&row).is_err());
+            row.shared_invocations = false;
+            row.unit_shape.invocation = UnitInvocation::Target;
+            assert!(super::macro_files(&row).is_err());
+            let format = stow_types::rustc::ProcMacroDebug::for_host(target).unwrap();
+            let mut companion = row.outputs[0].clone();
+            companion.bundle_file.file_name =
+                stow_types::rustc::macro_files::companion_name(format, image).unwrap();
+            companion.bundle_file.media_type = format.media_type().into();
+            row.outputs.push(companion);
+            assert!(super::macro_files(&row).unwrap().is_some());
+            row.unit_shape.invocation = UnitInvocation::Native;
+            assert!(super::macro_files(&row).is_err());
+            let mut settings = NodeProfile::Dev
+                .library_settings(true, UnitInvocation::Native)
+                .into_owned();
+            settings.profile.debuginfo = 1;
+            row.node_profile =
+                NodeProfile::from_units(false, true, UnitInvocation::Native, settings, None)
+                    .unwrap();
+            assert!(super::macro_files(&row).unwrap().is_some());
+            row.unit_shape.kind = UnitKind::Unlinked;
+            assert!(super::macro_files(&row).is_err());
+            row.outputs.clear();
+            assert!(super::macro_files(&row).unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn default_apple_debug_libraries_must_supply_their_codegen_objects() {

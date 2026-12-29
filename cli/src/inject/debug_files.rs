@@ -14,6 +14,74 @@ use stow_types::stow_error;
 use super::{CachedArtifactBundle, Served, serve_output, stamp_materialized_mtime};
 use crate::artifact_cache::ArtifactProvenance;
 
+fn read_verified(path: &Path, digest: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stow_types::native_capture::open_regular_nofollow(path)?
+        .read_to_end(&mut bytes)
+        .wrap_err_with(|| format!("read {}", path.display()))?;
+    if hex::encode(Sha256::digest(&bytes)) != digest {
+        return Err(stow_error!(
+            "digest mismatch before serving debug files from {}",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) async fn restore_macro(
+    parsed: &ParsedRustcArgs,
+    bundle: &CachedArtifactBundle,
+    files: stow_types::rustc::macro_files::MacroFiles,
+    host: &str,
+) -> Result<()> {
+    let image = bundle.output_source_path(&files.image);
+    let debug = bundle.output_source_path(&files.debug);
+    let destination = super::expected_output_path(
+        parsed,
+        parsed
+            .out_dir
+            .as_deref()
+            .ok_or_else(|| stow_error!("missing macro output directory"))?,
+        &files.image,
+        host,
+    )?;
+    let target = parsed.target.as_deref().unwrap_or(host).to_owned();
+    let stable = super::parsed_with_stable_identity(
+        parsed,
+        &bundle.c_metadata,
+        &format!("-{}", bundle.c_metadata),
+    );
+    let expected = stable
+        .output_dynamic_library_path(host)
+        .map_err(stow_types::error::Error::msg)?
+        .ok_or_else(|| stow_error!("missing macro output path"))?;
+    if expected.file_name() != Some(std::ffi::OsStr::new(&files.image.file_name)) {
+        return Err(stow_error!(
+            "unexpected macro image {}",
+            files.image.file_name
+        ));
+    }
+    smol::unblock(move || {
+        let image = read_verified(&image, &files.image.sha256)?;
+        let debug = read_verified(&debug, &files.debug.sha256)?;
+        let mut outputs = files.verify(&target, &image, &debug)?;
+        let out = destination
+            .parent()
+            .ok_or_else(|| stow_error!("missing debug output directory"))?;
+        if files.debug.media_type == stow_types::bundle::STOW_PROC_MACRO_PDB_MEDIA_TYPE {
+            // CodeView refers to the stable name. Cargo expects its own alias.
+            let pdb = destination.with_extension("pdb");
+            let alias = pdb
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| stow_error!("invalid Cargo PDB name"))?;
+            outputs.insert(alias.to_owned(), &debug);
+        }
+        write_files(out, outputs)
+    })
+    .await
+}
+
 pub(super) async fn restore(
     parsed: &ParsedRustcArgs,
     bundle: &CachedArtifactBundle,
@@ -40,13 +108,7 @@ pub(super) async fn restore(
     let sha256 = file.sha256.clone();
     let crate_name = parsed.crate_name.clone();
     smol::unblock(move || {
-        let bytes =
-            std::fs::read(&source).wrap_err_with(|| format!("read {}", source.display()))?;
-        if hex::encode(Sha256::digest(&bytes)) != sha256 {
-            return Err(stow_error!(
-                "rlib digest mismatch before serving debug files for {filename}"
-            ));
-        }
+        let bytes = read_verified(&source, &sha256)?;
         if !filename.starts_with(&format!("lib{crate_name}-")) {
             return Err(stow_error!(
                 "rlib name {filename} disagrees with crate {crate_name}"
@@ -69,6 +131,13 @@ fn materialize(
         ArtifactProvenance::Remote => debug_files::unpacked(filename, bytes, target)?,
         ArtifactProvenance::Local => debug_files::unpacked_local(filename, bytes, target)?,
     };
+    write_files(out, files)
+}
+
+fn write_files<'a>(
+    out: &Path,
+    files: impl IntoIterator<Item = (impl AsRef<Path>, &'a [u8])>,
+) -> Result<()> {
     for (name, contents) in files {
         let path = out.join(name);
         let served = serve_output(

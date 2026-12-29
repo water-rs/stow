@@ -68,7 +68,7 @@ hex.workspace = true
 tar = "0.4"
 flate2.workspace = true
 zstd = { version = "0.14", default-features = false }
-stow-types = { workspace = true, features = ["source-analysis"] }
+stow-types = { workspace = true, features = ["source-analysis", "proc-macro-debug"] }
 stow-shim = { workspace = true, features = ["zstd"] }
 stow-oci.workspace = true
 # Same `default-features = false` selection as stow-oci: `rustls-tls` pins

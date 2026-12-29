@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -101,7 +100,7 @@ pub async fn build_upload_plan(
             plan.rustc_version.clone(),
         );
         if let Some(existing) = plans_by_compile_key.get_mut(&dedup_key) {
-            reconcile_duplicate_plan(existing, plan)?;
+            reconcile_duplicate_plan(existing, &plan)?;
         } else {
             plans_by_compile_key.insert(dedup_key, plan);
         }
@@ -271,34 +270,29 @@ fn dependency_compile_keys_json(
 
 fn reconcile_duplicate_plan(
     existing: &mut PlannedArtifact,
-    candidate: PlannedArtifact,
+    candidate: &PlannedArtifact,
 ) -> stow_types::error::Result<()> {
-    ensure_duplicate_plan_identity(existing, &candidate)?;
+    ensure_duplicate_plan_identity(existing, candidate)?;
 
-    let shared_invocations = existing.shared_invocations
-        || candidate.shared_invocations
-        || existing.unit_shape.invocation != candidate.unit_shape.invocation;
-    match plan_preference(existing).cmp(&plan_preference(&candidate)) {
-        Ordering::Less => {
-            *existing = candidate;
-            existing.shared_invocations = shared_invocations;
-            Ok(())
-        }
-        Ordering::Greater => {
-            existing.shared_invocations = shared_invocations;
-            Ok(())
-        }
-        Ordering::Equal if plans_share_outputs(existing, &candidate) => {
-            existing.shared_invocations = shared_invocations;
-            Ok(())
-        }
-        Ordering::Equal => Err(stow_types::stow_error!(
-            "duplicate upload plan artifact {} {} {} remained ambiguous after stable exact identity normalization",
+    // Source paths are local to a phase. Only the signed file set can
+    // establish whether both invocations may share the same bundle.
+    if existing.artifact_size != candidate.artifact_size
+        || !existing
+            .outputs
+            .iter()
+            .map(|o| &o.bundle_file)
+            .eq(candidate.outputs.iter().map(|o| &o.bundle_file))
+    {
+        return Err(stow_types::stow_error!(
+            "duplicate upload plan artifact {} {} {} has different bundled outputs",
             existing.crate_name,
             existing.target,
             existing.c_metadata
-        )),
+        ));
     }
+    existing.shared_invocations |= candidate.shared_invocations
+        || existing.unit_shape.invocation != candidate.unit_shape.invocation;
+    Ok(())
 }
 
 fn ensure_duplicate_plan_identity(
@@ -306,6 +300,8 @@ fn ensure_duplicate_plan_identity(
     candidate: &PlannedArtifact,
 ) -> stow_types::error::Result<()> {
     if existing.compile_key != candidate.compile_key
+        || existing.node_profile != candidate.node_profile
+        || existing.dependency_task_ids != candidate.dependency_task_ids
         || existing.crate_name != candidate.crate_name
         || existing.crate_version != candidate.crate_version
         || existing.c_metadata != candidate.c_metadata
@@ -335,47 +331,6 @@ fn ensure_duplicate_plan_identity(
     Ok(())
 }
 
-fn plan_preference(plan: &PlannedArtifact) -> (usize, usize) {
-    (
-        stable_filename_matches(plan),
-        requested_target_output_matches(plan),
-    )
-}
-
-fn stable_filename_matches(plan: &PlannedArtifact) -> usize {
-    plan.outputs
-        .iter()
-        .filter(|output| output.bundle_file.file_name.contains(&plan.extra_filename))
-        .count()
-}
-
-fn requested_target_output_matches(plan: &PlannedArtifact) -> usize {
-    let needle = format!("/{}/", plan.target);
-    plan.outputs
-        .iter()
-        .filter(|output| output.path.to_string_lossy().contains(&needle))
-        .count()
-}
-
-fn plans_share_outputs(left: &PlannedArtifact, right: &PlannedArtifact) -> bool {
-    left.artifact_size == right.artifact_size
-        && left.outputs.len() == right.outputs.len()
-        && left
-            .outputs
-            .iter()
-            .zip(&right.outputs)
-            .all(|(left_output, right_output)| {
-                bundle_files_match(&left_output.bundle_file, &right_output.bundle_file)
-                    && left_output.path == right_output.path
-            })
-}
-
-fn bundle_files_match(left: &ArtifactBundleFile, right: &ArtifactBundleFile) -> bool {
-    left.file_name == right.file_name
-        && left.media_type == right.media_type
-        && left.sha256 == right.sha256
-}
-
 /// The machine this artifact's objects must be for, when it has any to
 /// check: the builder's own for a host-side unit, the artifact's target
 /// for a target-side one.
@@ -386,6 +341,10 @@ fn expected_object_arch(
         return Ok(None);
     }
     Ok(Some(match artifact.unit_shape.side {
+        #[cfg(feature = "mock-compile")]
+        UnitSide::Host if crate::mock_compile::enabled() => {
+            ExpectedArch::of_triple(crate::mock_compile::runner_host(&artifact.target)?)?
+        }
         UnitSide::Host => ExpectedArch::of_host()?,
         UnitSide::Target => ExpectedArch::of_triple(&artifact.target)?,
     }))
@@ -453,6 +412,7 @@ const fn output_media_type(
     artifact_kind: &ArtifactKind,
 ) -> &'static str {
     match output_kind {
+        ParsedFileKind::ProcMacroDebug(format) => format.media_type(),
         ParsedFileKind::Rlib => STOW_RLIB_MEDIA_TYPE,
         ParsedFileKind::Cdylib => stow_types::bundle::STOW_CDYLIB_MEDIA_TYPE,
         ParsedFileKind::Staticlib => stow_types::bundle::STOW_STATICLIB_MEDIA_TYPE,
@@ -747,7 +707,21 @@ pub mod tests {
         assert_eq!(plans.len(), 1);
         let mut explicit = plans[0].clone();
         explicit.unit_shape.invocation = stow_types::public_cache::UnitInvocation::Target;
-        super::reconcile_duplicate_plan(&mut plans[0], explicit).expect("merge shape coverage");
+        explicit.outputs[0].path = std::path::PathBuf::from(format!(
+            "build/{}/debug/deps/{}",
+            explicit.target, explicit.outputs[0].bundle_file.file_name
+        ));
+        let mut changed = explicit.clone();
+        changed.outputs[0].bundle_file.sha256 = "00".repeat(32);
+        for (mut first, second) in [
+            (plans[0].clone(), changed.clone()),
+            (changed, plans[0].clone()),
+        ] {
+            let error = super::reconcile_duplicate_plan(&mut first, &second).unwrap_err();
+            assert!(error.to_string().contains("different bundled outputs"));
+            assert!(!first.shared_invocations);
+        }
+        super::reconcile_duplicate_plan(&mut plans[0], &explicit).expect("merge shape coverage");
         assert!(plans[0].shared_invocations);
         assert_eq!(
             plans[0]

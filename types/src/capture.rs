@@ -179,6 +179,8 @@ pub enum CapturedRustcOutputKind {
     Cdylib,
     /// A static C-ABI archive.
     Staticlib,
+    /// A procedural macro's debug companion.
+    ProcMacroDebug(crate::rustc::ProcMacroDebug),
     /// A build script's executable.
     Executable,
 }
