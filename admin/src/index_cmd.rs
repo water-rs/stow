@@ -897,13 +897,20 @@ impl PullContext {
     /// pinned identity is fatal: the alternative, silently dropping it,
     /// would export a slice that quietly misses crates.
     async fn records(&self, tag: &str) -> stow_types::error::Result<BuildRecords> {
+        Ok(self.signed_records(tag).await?.records)
+    }
+
+    async fn signed_records(
+        &self,
+        tag: &str,
+    ) -> stow_types::error::Result<stow_oci::PulledRecords> {
         let pulled = stow_oci::pull_listed_records_by_tag(&self.session, tag).await?;
         pulled.verify(
             &self.trust,
             &self.repository.reference(tag),
             &stow_oci::verify::ReleaseIdentity::new(TrustedWorkflow::BUILD),
         )?;
-        Ok(pulled.records)
+        Ok(pulled)
     }
 }
 
