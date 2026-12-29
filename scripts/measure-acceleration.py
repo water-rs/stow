@@ -84,6 +84,39 @@ def die(message):
     sys.exit(f"measure-acceleration: {message}")
 
 
+def daemon_log_position(env):
+    """Each arm owns its daemon. Warm samples share the preceding arm's log."""
+    if "STOW_DAEMON_DIR" not in env:
+        return None
+    path = pathlib.Path(env["STOW_DAEMON_DIR"]) / "daemon.log"
+    return path, path.stat() if path.exists() else None
+
+
+def hit_sources(position, served):
+    """Count served units, not speculative downloads, outside the timed build."""
+    path, before = position
+    counts = {"local": 0, "local semantic": 0, "downloaded": 0}
+    for segment in (path.with_name("daemon.log.1"), path):
+        if not segment.exists():
+            continue
+        stat = segment.stat()
+        offset = 0
+        if before is not None:
+            if not os.path.samestat(stat, before):
+                continue
+            offset = before.st_size
+            before = None
+        with segment.open("rb") as log:
+            log.seek(offset)
+            for line in log:
+                match = re.search(rb"stow_cli: served rustc invocation from (.+?) stow artifact cache ", line)
+                if match:
+                    counts[match[1].decode("ascii")] += 1
+    if before is not None or sum(counts.values()) != served:
+        die(f"incomplete daemon hit accounting for {path}: {counts}, expected {served}")
+    return counts
+
+
 def enter_cgroup():
     """Move this process into its own cgroup; every child inherits it."""
     subprocess.run(["sudo", "mkdir", "-p", str(CGROUP)], check=True)
@@ -358,6 +391,7 @@ class Lab:
         name = f"{arm}-{kind}-r{round_number}-{index}"
         stdout_path = self.logs / f"{name}.stdout"
         stderr_path = self.logs / f"{name}.stderr"
+        log_position = daemon_log_position(env)
         user_before, system_before = cpu_usec()
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             # The exit is waited for with a blocking wait under a timer, not
@@ -411,6 +445,8 @@ class Lab:
             "cacheable": int(served[2]) if served else None,
             "fuse_mounted": fuse_mounted,
         }
+        if log_position is not None and served and exit_code == 0:
+            row["hit_sources"] = hit_sources(log_position, row["served"])
         self.samples.write(json.dumps(row) + "\n")
         self.samples.flush()
         self.rows.append(row)
