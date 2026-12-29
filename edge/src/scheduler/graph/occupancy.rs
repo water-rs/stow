@@ -614,6 +614,37 @@ mod tests {
     use super::{Node, ResidentCounts, State, btree_bytes, resident_bytes};
 
     #[test]
+    fn admission_prices_the_same_slots_as_the_resident_tables() {
+        use super::super::index::IxTable;
+
+        let table = |entries| {
+            let mut index = IxTable::default();
+            index.clear_for(entries);
+            index.heap_bytes()
+        };
+        // Stay within one arena chunk and the same bitset byte.
+        let base = ResidentCounts {
+            nodes: 9,
+            strings: 9,
+            ..ResidentCounts::default()
+        };
+        let more_nodes = ResidentCounts { nodes: 14, ..base };
+        let more_strings = ResidentCounts {
+            strings: 14,
+            ..base
+        };
+        let extra = table(14) - table(9);
+        assert_eq!(
+            resident_bytes(&more_nodes) - resident_bytes(&base),
+            2 * extra
+        );
+        assert_eq!(
+            resident_bytes(&more_strings) - resident_bytes(&base),
+            extra + 5 * size_of::<u32>()
+        );
+    }
+
+    #[test]
     fn btree_estimate_grows_with_entries_and_vanishes_when_empty() {
         assert_eq!(btree_bytes(0, 16), 0);
         assert!(btree_bytes(7, 16) > 7 * 16, "nodes carry spare slots");
@@ -625,7 +656,7 @@ mod tests {
     /// the hard 85 MB wake ceiling (`DEFAULT_SMALL_MEMORY_LINE`) on every merge.
     #[test]
     fn production_wave_544k_nodes_stays_within_memory_bounds() {
-        assert_eq!(size_of::<Node>(), 48);
+        assert_eq!(size_of::<Node>(), 44);
         assert_eq!(size_of::<State>(), 24);
         assert_eq!(size_of::<Node>(), GRAPH_NODE_BYTES);
         assert_eq!(size_of::<State>(), GRAPH_STATE_BYTES);

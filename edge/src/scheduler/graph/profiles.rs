@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use stow_types::node_profile::{CompilerFlag, EffectiveProfile, NodeProfile};
 
-use super::{Arena, Interner, Node, QueueError, occupancy::map_bytes};
+use super::{Arena, Interner, Node, QueueError, index::PackedId, occupancy::map_bytes};
 
 #[derive(Debug, Default)]
 pub(super) struct Profiles {
@@ -58,7 +58,7 @@ impl Profiles {
 
     pub(super) fn insert(&mut self, ix: u32, profile: &NodeProfile, intern: &mut Interner) {
         if let Some(text) = encode(profile) {
-            let id = intern.intern(&text);
+            let id = intern.intern(&text).get();
             self.by_node.insert(ix, id);
             self.by_string.entry(id).or_insert_with(|| {
                 self.decoded_bytes +=
@@ -94,8 +94,8 @@ impl Profiles {
                             "node {ix} references missing profile string {id}"
                         )));
                     }
-                    let value: NodeProfile =
-                        serde_json::from_str(intern.at(id)).map_err(|err| {
+                    let value: NodeProfile = serde_json::from_str(intern.at(PackedId::new(id)?))
+                        .map_err(|err| {
                             QueueError::Invariant(format!("decode node {ix} profile: {err}"))
                         })?;
                     let settings = value.effective().ok_or_else(|| {
@@ -124,18 +124,18 @@ impl Profiles {
             .collect();
     }
 
-    pub(super) fn mark_strings(&self, remap: &mut [u32]) {
+    pub(super) fn mark_strings(&self, remap: &mut [PackedId]) {
         for &id in self.by_node.values() {
-            remap[id as usize] = 0;
+            remap[id as usize] = PackedId::default();
         }
     }
 
-    pub(super) fn remap_strings(&mut self, remap: &[u32]) {
+    pub(super) fn remap_strings(&mut self, remap: &[PackedId]) {
         let mut kept = BTreeMap::new();
         self.decoded_bytes = 0;
         for id in self.by_node.values_mut() {
             let old = *id;
-            *id = remap[old as usize];
+            *id = remap[old as usize].get();
             kept.entry(*id).or_insert_with(|| {
                 let profile = &self.by_string[&old];
                 self.decoded_bytes +=

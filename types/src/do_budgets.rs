@@ -331,7 +331,7 @@ pub const MEMORY_ALERT_LINE: u64 = DEFAULT_SMALL_MEMORY_LINE * 80 / 100;
 
 /// Size of one scheduler graph `Node` record in bytes, pinned by unit
 /// test in `stow-edge`.
-pub const GRAPH_NODE_BYTES: usize = 48;
+pub const GRAPH_NODE_BYTES: usize = 44;
 /// Size of one scheduler graph `State` record in bytes, pinned by unit
 /// test in `stow-edge`.
 pub const GRAPH_STATE_BYTES: usize = 24;
@@ -394,7 +394,8 @@ impl ResidentCounts {
         const fn table(entries: u64) -> u64 {
             let cap = (entries * 8).div_ceil(7);
             let cap = if cap < 8 { 8 } else { cap };
-            cap * 4
+            // Every probe slot holds one three-byte resident index.
+            cap * 3
         }
         let ptr = pointer_bytes as u64;
         arena(self.nodes, GRAPH_NODE_BYTES as u64)

@@ -42,8 +42,8 @@ use orx_split_vec::PinnedVec;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::index::hash_of;
-use super::node::{Extra, Flags, NO_STATE, Node, State, Status};
+use super::index::{PackedId, hash_of};
+use super::node::{Coverage, Extra, Flags, NO_STATE, Node, State, Status};
 use super::{
     AttemptOutcome, FeedSession, Graph, IdKey, PublishedRow, RequestRecord, ResidentCounts,
     SliceId, StagedSlice,
@@ -501,13 +501,20 @@ fn write_node(
     demand: i64,
 ) -> Result<(), QueueError> {
     buf.extend_from_slice(&node.key);
-    buf.extend_from_slice(&node.crate_name.to_le_bytes());
-    buf.extend_from_slice(&node.version.to_le_bytes());
-    buf.extend_from_slice(&node.features.to_le_bytes());
+    buf.extend_from_slice(&node.crate_name.get().to_le_bytes());
+    buf.extend_from_slice(&node.version.get().to_le_bytes());
+    buf.extend_from_slice(&node.features.get().to_le_bytes());
     buf.extend_from_slice(&node.edges_len.to_le_bytes());
     buf.push(node.target);
     buf.push(node.rustc);
-    buf.push(node.status as u8 | if node.local_build { LOCAL_BUILD } else { 0 });
+    buf.push(
+        node.status as u8
+            | if node.coverage.local() {
+                LOCAL_BUILD
+            } else {
+                0
+            },
+    );
     buf.push(node.flags.0);
     if let Some(profile) = profile {
         buf.extend_from_slice(&profile.to_le_bytes());
@@ -1211,9 +1218,9 @@ impl SnapshotLoader {
 
     fn load_node(graph: &mut Graph, bytes: &mut Bytes<'_>) -> Result<(), QueueError> {
         let key: IdKey = bytes.take()?;
-        let crate_name = bytes.u32()?;
-        let version = bytes.u32()?;
-        let features = bytes.u32()?;
+        let crate_name = PackedId::new(bytes.u32()?)?;
+        let version = PackedId::new(bytes.u32()?)?;
+        let features = PackedId::new(bytes.u32()?)?;
         let edges_len = bytes.u16()?;
         let target = bytes.u8()?;
         let rustc = bytes.u8()?;
@@ -1263,8 +1270,7 @@ impl SnapshotLoader {
             edges_start: 0,
             refs: 0,
             edges_len,
-            incomplete: false,
-            local_build,
+            coverage: Coverage::new(local_build),
             target,
             rustc,
             status,
