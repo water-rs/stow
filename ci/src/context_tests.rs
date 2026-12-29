@@ -836,8 +836,25 @@ async fn verify(
     workspace: &BuildWorkspace,
 ) -> stow_types::error::Result<BTreeMap<String, crate::dep_scan::PhaseOwnUnit>> {
     task::fetch_workspace_dependencies(cargo_home, task, workspace).await?;
+    // The release gate tunes its own build. Neither that profile nor a
+    // runner override may change the default or configured task we verify.
+    let mut runner: Vec<_> = std::env::vars_os().collect();
+    runner.extend(
+        [
+            ("CARGO_PROFILE_DEV_DEBUG", "0"),
+            ("CARGO_PROFILE_DEV_CODEGEN_UNITS", "7"),
+            ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "1"),
+            ("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_DEBUG", "2"),
+            ("CARGO_BUILD_TARGET", "invalid-runner-target"),
+            ("CARGO_ENCODED_RUSTFLAGS", "--cfg=runner_only"),
+            ("RUSTC_WRAPPER", "invalid-runner-wrapper"),
+            ("MACOSX_DEPLOYMENT_TARGET", "11.0"),
+        ]
+        .map(|(key, value)| (key.into(), value.into())),
+    );
     let graphs =
-        task::phase_unit_graphs(cargo_home, task, workspace, CargoSubcommand::Build).await?;
+        task::phase_unit_graphs_in(cargo_home, task, workspace, CargoSubcommand::Build, runner)
+            .await?;
     task::verify_dependency_context(task, &graphs)?;
     // The run dir only names each phase's target dir; nothing is read
     // from it.
