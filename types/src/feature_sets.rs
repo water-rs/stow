@@ -46,6 +46,7 @@ pub fn contains_additively(
     requested: &[String],
     non_additive: &crate::non_additive::FeatureEvidence,
 ) -> bool {
+    let active = requested;
     let mut requested = requested.iter().peekable();
     for member in candidate {
         match requested.peek() {
@@ -55,13 +56,13 @@ pub fn contains_additively(
                     requested.next();
                 }
                 std::cmp::Ordering::Greater => {
-                    if non_additive.rejects(member.as_str()) {
+                    if non_additive.rejects(member.as_str(), active) {
                         return false;
                     }
                 }
             },
             None => {
-                if non_additive.rejects(member.as_str()) {
+                if non_additive.rejects(member.as_str(), active) {
                     return false;
                 }
             }
