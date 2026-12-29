@@ -243,7 +243,12 @@ async fn build_one(
     let verified = task::probe_run_toolchain(task).await?;
     async_fs::create_dir_all(output_dir).await?;
     let built = match task::build(task).await? {
-        Ok(built) => built,
+        Ok(task::Projection::Build(built)) => built,
+        Ok(task::Projection::Local(crate_types)) => {
+            return stage::LinkedOutputs::new(task, verified.full_version, crate_types)
+                .write(output_dir)
+                .await;
+        }
         Err(candidate) => {
             async_fs::write(
                 output_dir.join("failure-candidate.json"),
@@ -755,6 +760,17 @@ enum Publication {
     Local(stow_types::records::BuildRecords),
 }
 
+impl Publication {
+    fn local(proof: stow_types::eligibility::GeneratedConflict, provisional: bool) -> Self {
+        Self::Local(stow_types::records::BuildRecords {
+            rustc_full_version: Some(proof.rustc_full_version.clone()),
+            local_build: Some(proof),
+            provisional,
+            ..Default::default()
+        })
+    }
+}
+
 /// Every check the trusted stage makes before anything is pushed: the
 /// build output re-read with its digests re-derived, the plan bound to
 /// the dispatched task and to a dependency closure resolved here, and
@@ -777,6 +793,15 @@ async fn validated_build_output<
 ) -> stow_types::error::Result<Publication> {
     let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
+    let closure = match closure::resolve(task, cargo_home).await? {
+        task::Projection::Build(closure) => closure,
+        task::Projection::Local(crate_types) => {
+            let proof = stage::LinkedOutputs::new(task, verified.full_version, crate_types)
+                .verify(input_dir)
+                .await?;
+            return Ok(Publication::local(proof, provisional));
+        }
+    };
     let mut output = stage::read_build_output(input_dir).await?;
     if output.rustc_full_version != verified.full_version {
         return Err(stow_types::stow_error!(
@@ -785,7 +810,6 @@ async fn validated_build_output<
             verified.full_version
         ));
     }
-    let closure = closure::resolve(task, cargo_home).await?;
     // Every cache-consumption claim is only as good as the signed index
     // vouching for it — the publisher pulls the slices itself rather than
     // trusting the untrusted job's copy. The publisher's own phase graph
@@ -863,12 +887,7 @@ async fn validated_build_output<
         None => output.output_evidence(task, &verified.full_version, &inputs)?,
     };
     if let Some(proof) = observation {
-        return Ok(Publication::Local(stow_types::records::BuildRecords {
-            local_build: Some(proof),
-            rustc_full_version: Some(verified.full_version),
-            provisional,
-            ..Default::default()
-        }));
+        return Ok(Publication::local(proof, provisional));
     }
     let retained = repair::retain(&mut output.plan, &inputs, candidates, siblings)?;
     Ok(Publication::Outputs(output, repairs, retained))

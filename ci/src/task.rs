@@ -553,6 +553,21 @@ impl PhaseUnitGraph {
         self.graph.task_units(self.target.as_deref(), host_triple)
     }
 
+    fn verified_units(
+        &self,
+        host_triple: &str,
+    ) -> stow_types::error::Result<Vec<stow_types::unit_graph::TaskUnit>> {
+        // Explicit targets never share host units. A check-mode target
+        // and build-mode host cannot share either. The sharing predicate
+        // describes build-mode pairs under native spelling only (stow#723).
+        if self.target.is_some() || self.phase == CargoSubcommand::Check {
+            return self.task_units(host_triple);
+        }
+        let with_origins = self.task_units_with_origins(host_triple)?;
+        assert_native_sharing_verdicts(&with_origins)?;
+        Ok(with_origins.into_iter().map(|(unit, _)| unit).collect())
+    }
+
     /// [`task_units`] annotated with the cargo unit each task unit was
     /// projected from — twins re-split out of one both-reachable cargo
     /// unit share the origin, which is cargo's native host/target
@@ -774,6 +789,14 @@ fn consumption_scripts(
     Ok(scripts.into_iter().collect())
 }
 
+/// Only a graph that actually mints the task can proceed to compilation.
+/// A linked-output exclusion is handed to an independent publisher.
+#[must_use]
+pub enum Projection<T> {
+    Build(T),
+    Local(Vec<stow_types::artifact::RustCrateType>),
+}
+
 /// The compiled dependency-context gate (stow#588): every phase×invocation
 /// unit graph must resolve the task's own node to the same `task_id` the
 /// dispatch claims — the wrapper's pins reproduce the transitive feature
@@ -793,67 +816,28 @@ fn consumption_scripts(
 pub fn verify_dependency_context(
     task: &BuildTaskPayload,
     unit_graphs: &[PhaseUnitGraph],
-) -> stow_types::error::Result<Vec<PhaseUnitGraph>> {
+) -> stow_types::error::Result<Projection<Vec<PhaseUnitGraph>>> {
+    if unit_graphs.is_empty() {
+        return Err(stow_types::stow_error!(
+            "no unit graphs for {}",
+            task.task_id
+        ));
+    }
     let mut replays = Vec::new();
+    let mut excluded = None;
     let expected = task.verified_dependency_graph()?;
     let host_triple = runner_host_triple(task)?;
-    for unit_graph in unit_graphs {
-        let units = if unit_graph.target.is_none() && unit_graph.phase != CargoSubcommand::Check {
-            // stow#723: under the native spelling cargo itself decides
-            // whether a same-feature host/target twin pair merges — a
-            // pair re-split out of one cargo unit shared, a pair
-            // projected from two units stayed apart. That verdict must
-            // equal the `self_twin_edges` predicate the task ids were
-            // minted on; a divergence is a probe field this builder does
-            // not model (rustflags, links overrides, is_std) deciding
-            // differently, and any id minted past it mislabels the
-            // cache. Under an explicit `--target` spelling cargo never
-            // shares, and in the check phase a target-side lib is a
-            // check-mode unit while a host-side lib is build-mode — the
-            // probe and the interned unit both carry the mode
-            // (`traverse_and_share`), so no pair can merge there and the
-            // predicate, which answers for build-mode pairs, does not
-            // apply. The ids still agree: the predicate reads only the
-            // projected dependency structure, which both phases share.
-            let with_origins =
-                unit_graph
-                    .task_units_with_origins(host_triple)
-                    .map_err(|error| {
-                        stow_types::stow_error!(
-                            "task {} {} ({}): {} {} unit graph does not convert: {error}",
-                            task.crate_name.as_str(),
-                            task.version,
-                            task.target,
-                            unit_graph.phase.as_str(),
-                            unit_graph.invocation.spelling(),
-                        )
-                    })?;
-            assert_native_sharing_verdicts(&with_origins).map_err(|error| {
-                stow_types::stow_error!(
-                    "task {} {} ({}): {} {} unit graph: {error}",
-                    task.crate_name.as_str(),
-                    task.version,
-                    task.target,
-                    unit_graph.phase.as_str(),
-                    unit_graph.invocation.spelling(),
-                )
-            })?;
-            with_origins
-                .into_iter()
-                .map(|(unit, _)| unit)
-                .collect::<Vec<_>>()
-        } else {
-            unit_graph.task_units(host_triple).map_err(|error| {
-                stow_types::stow_error!(
-                    "task {} {} ({}): {} {} unit graph does not convert: {error}",
-                    task.crate_name.as_str(),
-                    task.version,
-                    task.target,
-                    unit_graph.phase.as_str(),
-                    unit_graph.invocation.spelling(),
-                )
-            })?
-        };
+    for (phase_index, unit_graph) in unit_graphs.iter().enumerate() {
+        let units = unit_graph.verified_units(host_triple).map_err(|error| {
+            stow_types::stow_error!(
+                "task {} {} ({}): {} {} unit graph does not convert: {error}",
+                task.crate_name.as_str(),
+                task.version,
+                task.target,
+                unit_graph.phase.as_str(),
+                unit_graph.invocation.spelling(),
+            )
+        })?;
         let actual = stow_types::unit_graph::resolved_task_graph(&units, &task.rustc_version)
             .map_err(|error| {
                 stow_types::stow_error!(
@@ -872,6 +856,24 @@ pub fn verify_dependency_context(
             .enumerate()
             .filter(|(_, node)| node.identity == identity)
             .collect::<Vec<_>>();
+        if found.is_empty()
+            && let Some(kinds) = stow_types::unit_graph::excluded_root_outputs(&units, task)?
+        {
+            if phase_index != 0 && excluded.as_ref() != Some(&kinds) {
+                return Err(stow_types::stow_error!(
+                    "inconsistent output requirements for {}",
+                    task.task_id
+                ));
+            }
+            excluded = Some(kinds);
+            continue;
+        }
+        if excluded.is_some() {
+            return Err(stow_types::stow_error!(
+                "inconsistent output eligibility for {}",
+                task.task_id
+            ));
+        }
         if found.is_empty() {
             return Err(stow_types::stow_error!(
                 "task {} {} ({}): {} {} unit graph has no node with the task identity \
@@ -906,7 +908,36 @@ pub fn verify_dependency_context(
             unit_graph.invocation.spelling(),
         ));
     }
-    Ok(replays)
+    if let Some(kinds) = excluded {
+        require_linked_phases(task, unit_graphs)?;
+        return Ok(Projection::Local(kinds));
+    }
+    Ok(Projection::Build(replays))
+}
+
+// A check-only invocation cannot attest to a missing linked output.
+// Script-only checks and metadata replays are not library builds.
+fn require_linked_phases(
+    task: &BuildTaskPayload,
+    graphs: &[PhaseUnitGraph],
+) -> stow_types::error::Result<()> {
+    for &invocation in phase_invocations(task) {
+        for &phase in cargo_phases(CargoSubcommand::Build) {
+            let count = graphs
+                .iter()
+                .filter(|g| g.invocation == invocation && g.phase == phase && !g.metadata_replay)
+                .count();
+            if count != 1 {
+                return Err(stow_types::stow_error!(
+                    "expected one {} {} graph for {}, got {count}",
+                    phase.as_str(),
+                    invocation.spelling(),
+                    task.task_id
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// stow#723: cargo's own sharing verdict on every same-feature
@@ -1146,7 +1177,8 @@ impl CompilationMode for CleanCompilation<'_> {
 
 pub async fn build(
     task: &BuildTaskPayload,
-) -> stow_types::error::Result<Result<BuiltWorkspace, crate::failure::FailureCandidate>> {
+) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, crate::failure::FailureCandidate>>
+{
     compile_task(task, &CachedCompilation).await
 }
 
@@ -1224,7 +1256,8 @@ async fn capture_phases(
 async fn compile_task(
     task: &BuildTaskPayload,
     mode: &impl CompilationMode,
-) -> stow_types::error::Result<Result<BuiltWorkspace, crate::failure::FailureCandidate>> {
+) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, crate::failure::FailureCandidate>>
+{
     // Resolve and verify the run toolchain once per task — a name whose
     // rustc reports a different release than the pinned `rustc_version`
     // is refused here, before any phase runs cargo.
@@ -1240,7 +1273,10 @@ async fn compile_task(
     // not just the cache path.
     let mut unit_graphs =
         phase_unit_graphs(&cargo_home, task, &workspace, cargo_subcommand).await?;
-    let replays = verify_dependency_context(task, &unit_graphs)?;
+    let replays = match verify_dependency_context(task, &unit_graphs)? {
+        Projection::Build(replays) => replays,
+        Projection::Local(kinds) => return Ok(Ok(Projection::Local(kinds))),
+    };
     let consume::Consumption {
         store_dir,
         local_programs,
@@ -1322,14 +1358,14 @@ async fn compile_task(
         "cargo phases finished"
     );
 
-    Ok(Ok(BuiltWorkspace {
+    Ok(Ok(Projection::Build(BuiltWorkspace {
         staged,
         local_programs,
         workspace,
         run_dir,
         captures,
         unit_graphs,
-    }))
+    })))
 }
 
 /// The rustup *name* the phases run `cargo` under — a different fact
@@ -1783,7 +1819,7 @@ async fn run_phase(
 /// `--target` one compile the same host crate at different unit shapes
 /// (`-C debuginfo` applied or not), and consumers on each invocation
 /// key on their own.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CargoInvocation {
     /// Decide from the task's target triple — `--target` only for a
     /// cross build, the spelling a non-host-side task always uses.

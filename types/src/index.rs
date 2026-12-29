@@ -168,7 +168,7 @@ pub struct RepairInputs {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutputs {
     /// Verified local-only tasks, separate from servable rows and repair gaps.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(flatten, with = "evidence_tables")]
     pub local_builds: std::collections::BTreeMap<String, crate::eligibility::GeneratedConflict>,
     /// The host script keys published by each task in this slice.
     pub scripts: TaskBundles,
@@ -176,6 +176,60 @@ pub struct TaskOutputs {
     pub missing: TaskBundles,
     /// Keep the graph across a full fold, even when no older slice is readable.
     pub repairs: std::collections::BTreeMap<String, RepairInputs>,
+}
+
+// Keep pre-compilation facts in their own table. A reader that only
+// understands file evidence must still be able to decode unrelated rows.
+// The two tables share one namespace everywhere else, including pruning.
+mod evidence_tables {
+    use crate::eligibility::{GeneratedConflict, Observation};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(bound(deserialize = "K: Deserialize<'de>, V: Deserialize<'de>"))]
+    struct Tables<K: Ord, V> {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        local_builds: BTreeMap<K, V>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        linked_outputs: BTreeMap<K, V>,
+    }
+
+    const fn linked(proof: &GeneratedConflict) -> bool {
+        matches!(proof.observation, Observation::LinkedOutputs { .. })
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        proofs: &BTreeMap<String, GeneratedConflict>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let (linked_outputs, local_builds) = proofs.iter().partition(|(_, proof)| linked(proof));
+        Tables {
+            local_builds,
+            linked_outputs,
+        }
+        .serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, GeneratedConflict>, D::Error> {
+        let Tables {
+            mut local_builds,
+            linked_outputs,
+        } = Tables::<String, GeneratedConflict>::deserialize(d)?;
+        if local_builds.values().any(linked) {
+            return Err(serde::de::Error::custom("linked outputs in file evidence"));
+        }
+        for (id, proof) in linked_outputs {
+            if !linked(&proof) || local_builds.insert(id, proof).is_some() {
+                return Err(serde::de::Error::custom(
+                    "invalid or duplicate linked outputs",
+                ));
+            }
+        }
+        Ok(local_builds)
+    }
 }
 
 impl TaskOutputs {
@@ -1077,15 +1131,11 @@ mod tests {
         assert_eq!(decode(&slice).unwrap(), slice);
     }
 
-    #[test]
-    fn decode_rejects_a_local_task_and_direct_consumers_but_keeps_scripts_and_siblings() {
-        let mut slice = index(vec![row("aaaa")]);
-        let full = "rustc 1.91.1 (04b871bb4 2026-01-01)";
-        slice.header.rustc_full_version = Some(full.into());
+    fn first_task(slice: &ArtifactIndex) -> crate::api::BuildTaskPayload {
         let owner = &slice.rows[0];
         let id = slice.row_task_id(owner).unwrap();
-        let task = crate::api::BuildTaskPayload {
-            task_id: id.clone(),
+        crate::api::BuildTaskPayload {
+            task_id: id,
             attempt: 1,
             crate_name: owner.crate_name.clone(),
             version: owner.version.clone(),
@@ -1097,7 +1147,72 @@ mod tests {
             profile: owner.node_profile.clone(),
             explicit_spelling: crate::public_cache::ExplicitSpelling::default(),
             dependency_subgraph: crate::api::TaskSubgraph::default(),
+        }
+    }
+
+    #[test]
+    fn linked_outputs_are_distinct_from_file_evidence_and_share_its_coverage_checks() {
+        use crate::artifact::RustCrateType::{Cdylib, Rlib};
+        use crate::eligibility::{GeneratedConflict, Observation};
+        use crate::public_cache::UnitInvocation;
+
+        let mut slice = index(vec![row("aaaa")]);
+        let full = "rustc 1.91.1 (04b871bb4 2026-01-01)";
+        slice.header.rustc_full_version = Some(full.into());
+        slice.header.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
+        let task = first_task(&slice);
+        let bind = |kinds, path| {
+            GeneratedConflict::from_observation(
+                &task,
+                full,
+                UnitInvocation::Native,
+                std::collections::BTreeSet::new(),
+                path,
+                Observation::LinkedOutputs { crate_types: kinds },
+            )
         };
+        for kinds in [vec![], vec![Rlib], vec![Rlib, Cdylib], vec![Cdylib, Cdylib]] {
+            assert!(bind(kinds, None).is_err());
+        }
+        assert!(bind(vec![Cdylib, Rlib], Some("c".repeat(64))).is_err());
+        let proof = bind(vec![Cdylib, Rlib], None).unwrap();
+        slice
+            .outputs
+            .local_builds
+            .insert(task.task_id.clone(), proof);
+        let decode =
+            |slice: &ArtifactIndex| ArtifactIndex::decode(&encode_for_test(slice).unwrap());
+        assert!(matches!(decode(&slice),Err(IndexDecodeError::Evidence(id)) if id==task.task_id));
+        slice.rows[0].features_json = FeaturesJson::default();
+        let empty = index(vec![]).outputs;
+        let mut wire = serde_json::to_value(&slice.outputs).unwrap();
+        assert!(wire.get("local_builds").is_none());
+        assert_eq!(
+            wire["linked_outputs"][&task.task_id]["node"]["crate_name"],
+            task.crate_name.as_str()
+        );
+        assert_ne!(
+            content_sha256(&slice).unwrap(),
+            content_sha256(&ArtifactIndex {
+                outputs: empty,
+                ..slice.clone()
+            })
+            .unwrap()
+        );
+        assert_eq!(decode(&slice).unwrap(), slice);
+        wire["local_builds"] = wire["linked_outputs"].clone();
+        assert!(serde_json::from_value::<super::TaskOutputs>(wire).is_err());
+        slice.rows[0].dependency_task_ids.push(task.task_id);
+        assert!(matches!(decode(&slice), Err(IndexDecodeError::Evidence(_))));
+    }
+
+    #[test]
+    fn decode_rejects_a_local_task_and_direct_consumers_but_keeps_scripts_and_siblings() {
+        let mut slice = index(vec![row("aaaa")]);
+        let full = "rustc 1.91.1 (04b871bb4 2026-01-01)";
+        slice.header.rustc_full_version = Some(full.into());
+        let task = first_task(&slice);
+        let id = task.task_id.clone();
         let proof = crate::eligibility::GeneratedConflict::observed(
             &task,
             full,

@@ -209,6 +209,74 @@ pub fn minting_libs(units: &[TaskUnit]) -> Result<BTreeSet<TaskUnitKey>> {
     Ok(index.mints.into_iter().cloned().collect())
 }
 
+// Host program claims have their own signed evidence. Ordinary libraries
+// must restore every output of the linked unit together.
+pub(crate) fn restorable_library_outputs(
+    kinds: &[crate::artifact::RustCrateType],
+    target: &str,
+    profile: &NodeProfile,
+) -> bool {
+    crate::rustc::public_library_outputs(
+        kinds.iter().map(crate::artifact::RustCrateType::as_str),
+        target,
+        true,
+    ) && (kinds == [crate::artifact::RustCrateType::ProcMacro]
+        || profile
+            .effective()
+            .is_none_or(|p| p.library().missing_sidecar(target, kinds).is_none()))
+}
+
+/// The outputs of a previously dispatched root excluded by the current
+/// projection. Never mint a node for a consumer of an excluded library.
+/// Only the root's own output check may account for its absence.
+///
+/// # Errors
+/// Reject ambiguous units, inconsistent edges and changed task graphs.
+pub fn excluded_root_outputs(
+    units: &[TaskUnit],
+    task: &crate::api::BuildTaskPayload,
+) -> Result<Option<Vec<crate::artifact::RustCrateType>>> {
+    let mut index = UnitIndex::new(units)?;
+    let identity = task.task_node_identity();
+    let mut selected = None;
+    for unit in units
+        .iter()
+        .filter(|u| u.is_crates_io && u.key.kind == TaskUnitKind::Lib)
+    {
+        if task_identity(&task_node(unit)?, &task.rustc_version)? == identity
+            && selected.replace(unit).is_some()
+        {
+            return Err(stow_error!("ambiguous root for {}", task.task_id));
+        }
+    }
+    let Some(root) = selected else {
+        return Ok(None);
+    };
+    if root.crate_types.is_empty()
+        || restorable_library_outputs(&root.crate_types, &root.key.platform, &root.profile)
+        || index.raw_deps(root)?.iter().any(|dep| !index.mints(dep))
+    {
+        return Ok(None);
+    }
+    // Reconstruct only this task, using the normal shadow edges, sharing
+    // predicate and dependency digest. No node escapes into admissions.
+    index.mints.insert(&root.key);
+    let graph = resolve_edges(units, &task.rustc_version, indexed_graph(units, &index)?)?;
+    if !graph.nodes().iter().enumerate().any(|(i, node)| {
+        node.identity == identity
+            && node.explicit_spelling == task.explicit_spelling
+            && graph.task_id(i) == Some(&task.task_id)
+    }) {
+        return Err(stow_error!(
+            "excluded root has a different dependency context for {}",
+            task.task_id
+        ));
+    }
+    let mut kinds = root.crate_types.clone();
+    kinds.sort();
+    Ok(Some(kinds))
+}
+
 /// The lib units and build-script compile units of one resolve, indexed
 /// for the lookups `task_graph` and the sharing predicate share —
 /// built once per unit set, not per unit.
@@ -277,20 +345,11 @@ impl<'u> UnitIndex<'u> {
                 if children_done {
                     visiting.remove(&current.key);
                     let mints = current.is_crates_io
-                        && crate::rustc::public_library_outputs(
-                            current
-                                .crate_types
-                                .iter()
-                                .map(crate::artifact::RustCrateType::as_str),
+                        && restorable_library_outputs(
+                            &current.crate_types,
                             &current.key.platform,
-                            true,
+                            &current.profile,
                         )
-                        // A host program can complete with a signed local
-                        // program claim. A library needs every linked output.
-                        && (current.crate_types.as_slice() == [crate::artifact::RustCrateType::ProcMacro]
-                            || current.profile.effective().is_none_or(|profile| {
-                                profile.library().missing_sidecar(&current.key.platform, &current.crate_types).is_none()
-                            }))
                         && deps.iter().all(|dep| verdicts.get(&dep.key) == Some(&true));
                     verdicts.insert(&current.key, mints);
                     continue;

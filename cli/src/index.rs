@@ -1994,7 +1994,7 @@ mod tests {
             compiler,
             stow_types::public_cache::UnitInvocation::Native,
             std::collections::BTreeSet::new(),
-            "d".repeat(64),
+            Some("d".repeat(64)),
             Observation::Embedded {
                 output_sha256: "e".repeat(64),
                 compile_key: "2".repeat(64),
