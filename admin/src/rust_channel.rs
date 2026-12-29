@@ -10,6 +10,7 @@ use stow_types::identity::{
     parse_channel_rustc_version,
 };
 use stow_types::stow_error;
+use stow_types::transient::{Backoff, is_transient_status, retry_after_hint};
 use zenwave::{Client as _, ResponseExt as _};
 
 /// Manifest endpoint for the stable channel.
@@ -26,20 +27,60 @@ const RELEASE_NOTES_URL: &str =
 
 /// `GET url` → the response body.
 pub async fn get_text(url: &str) -> stow_types::error::Result<String> {
-    let mut client = zenwave::client().follow_redirect();
-    let response = client
-        .get(url)
-        .map_err(|error| stow_error!("GET {url}: {error}"))?
+    read_text(url, crate::REQUEST_TIMEOUT).await
+}
+
+/// One deadline covers the connection, redirects, body and all backoff.
+/// Only an interrupted transfer can retry after a successful status.
+/// Decode complete documents once, outside the retry loop.
+async fn read_text(url: &str, timeout: std::time::Duration) -> stow_types::error::Result<String> {
+    let request = async {
+        let mut budget = Backoff::new();
+        loop {
+            let mut client = zenwave::client();
+            let request = client
+                .get(url)
+                .map_err(|error| stow_error!("GET {url}: {error}"))?;
+            let (message, hint) = match request.await {
+                Ok(response) if response.status() == zenwave::StatusCode::OK => {
+                    match response.into_bytes().await {
+                        Ok(bytes) => {
+                            return String::from_utf8(bytes.to_vec())
+                                .map_err(|error| stow_error!("decode {url}: {error}"));
+                        }
+                        Err(error) => (error.to_string(), None),
+                    }
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    if !is_transient_status(status.as_u16()) {
+                        return Err(stow_error!("GET {url}: HTTP {status}"));
+                    }
+                    (status.to_string(), retry_after_hint(response.headers()))
+                }
+                Err(error) => {
+                    let retry = match &error {
+                        zenwave::Error::Http { status, .. } => is_transient_status(status.as_u16()),
+                        zenwave::Error::Io(_) => true,
+                        _ => error.is_network_error() || error.is_timeout(),
+                    };
+                    if !retry {
+                        return Err(stow_error!("GET {url}: {error}"));
+                    }
+                    let hint = error.response().and_then(|r| retry_after_hint(r.headers()));
+                    (error.to_string(), hint)
+                }
+            };
+            let Some(wait) = budget.next_wait(hint) else {
+                return Err(stow_error!("GET {url}: {message}"));
+            };
+            tracing::warn!(%url, error = %message, ?wait, "retrying interrupted download");
+            tokio::time::sleep(wait).await;
+        }
+    };
+    tokio::time::timeout(timeout, request)
         .await
-        .map_err(|error| stow_error!("GET {url}: {error}"))?;
-    response
-        .error_for_status()
-        .await
-        .map_err(|error| stow_error!("GET {url}: {error}"))?
-        .into_string()
-        .await
-        .map(|body| body.to_string())
-        .map_err(|error| stow_error!("read {url}: {error}"))
+        .map_err(|_| stow_error!("GET {url} exceeded {timeout:?}"))?
 }
 
 /// `GET channel-rust-stable.toml` → the stable rustc version.
@@ -126,7 +167,92 @@ fn parse_stable_releases(text: &str) -> stow_types::error::Result<Vec<WireRustcV
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stable_releases;
+    use super::{get_text, parse_stable_releases, read_text};
+    use crate::test_server::{Loopback, Step};
+    use std::time::Duration;
+
+    fn reply(status: u16, body: &'static str) -> Step {
+        Step::Respond {
+            status,
+            body,
+            retry_after: None,
+        }
+    }
+
+    fn interrupted() -> Step {
+        Step::Stall {
+            status: 200,
+            body: "static.rust-lang.org/",
+            content_length: 128,
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_channel_download_resumes_with_a_whole_new_document() {
+        let server = Loopback::start(vec![
+            Step::Drop,
+            interrupted(),
+            reply(503, "busy"),
+            reply(200, SAMPLE),
+        ])
+        .await;
+        assert_eq!(get_text(&server.url).await.unwrap(), SAMPLE);
+        assert_eq!(server.join().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn status_and_transport_errors_spend_one_budget() {
+        let server = Loopback::start(vec![
+            reply(429, "limited"),
+            Step::Drop,
+            reply(408, "timeout"),
+            reply(502, "unavailable"),
+            reply(200, SAMPLE),
+        ])
+        .await;
+        let error = get_text(&server.url).await.unwrap_err();
+        assert!(error.to_string().contains("502"), "{error}");
+        assert_eq!(server.join().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn permanent_status_or_invalid_manifest_never_retries() {
+        for status in [200, 206, 404] {
+            let server =
+                Loopback::start(vec![reply(status, "bad manifest"), reply(200, SAMPLE)]).await;
+            let result = get_text(&server.url).await;
+            if status == 200 {
+                assert!(parse_stable_releases(&result.unwrap()).is_err());
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&status.to_string())
+                );
+            }
+            assert_eq!(server.join().await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_body_and_retry_after_share_the_download_deadline() {
+        for step in [
+            interrupted(),
+            Step::Respond {
+                status: 429,
+                retry_after: Some(5),
+                body: "busy",
+            },
+        ] {
+            let server = Loopback::start(vec![step, reply(200, SAMPLE)]).await;
+            let error = read_text(&server.url, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("exceeded"), "{error}");
+            assert_eq!(server.join().await.len(), 1);
+        }
+    }
 
     const SAMPLE: &str = "\
 static.rust-lang.org/dist/2016-03-08/channel-rust-nightly.toml
