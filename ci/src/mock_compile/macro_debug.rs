@@ -155,6 +155,9 @@ fn link_dll(path: &Path, name: &str, unit: &str, rustc: &OsStr, target: &str) ->
             "/debug",
             "/Brepro",
             "/pdbaltpath:%_PDB%",
+            // lld records cwd and expands relative object and PDB names
+            // against it. Use the same virtual root in every mock phase.
+            "/pdbsourcepath:/",
         ])
         .arg(format!("/machine:{machine}"))
         .arg(format!("/out:{name}"))
