@@ -858,7 +858,7 @@ impl ArtifactIndex {
     /// # Errors
     ///
     /// [`IndexDecodeError::Decompress`], [`IndexDecodeError::Deserialize`],
-    /// [`IndexDecodeError::Format`], or
+    /// [`IndexDecodeError::Format`], [`IndexDecodeError::Evidence`], or
     /// [`IndexDecodeError::RowCountMismatch`].
     pub fn decode(bytes: &[u8]) -> Result<Self, IndexDecodeError> {
         /// Decompressed JSON the decoder will read before giving up — a
@@ -884,40 +884,37 @@ impl ArtifactIndex {
             .values()
             .map(|proof| &proof.node.crate_name)
             .collect::<std::collections::BTreeSet<_>>();
-        let check = |id: &str| {
-            if proofs.contains_key(id) {
-                return Err(IndexDecodeError::Evidence(id.to_owned()));
-            }
-            Ok(())
-        };
         let invalid = |e: crate::error::Error| IndexDecodeError::Evidence(e.to_string());
         let mut programs = std::collections::BTreeSet::new();
         for program in &self.local_programs {
             let id = program.verified_task_id().map_err(invalid)?;
             if program.node.target != self.header.target
                 || program.node.rustc_version != self.header.rustc_version
+                || proofs.contains_key(&id)
             {
                 return Err(IndexDecodeError::Evidence(id));
             }
-            for dep in &program.dependency_task_ids {
-                check(dep)?;
-            }
-            check(&id)?;
             names.insert(&program.node.crate_name);
             programs.insert(id);
         }
+        // A program can itself use a local macro declared later in the slice.
+        let check = |id: &str| {
+            if proofs.contains_key(id) || programs.contains(id) {
+                return Err(IndexDecodeError::Evidence(id.to_owned()));
+            }
+            Ok(())
+        };
+        for program in &self.local_programs {
+            for dep in &program.dependency_task_ids {
+                check(dep)?;
+            }
+        }
         for row in &self.rows {
-            if !proofs.is_empty() {
-                for dep in &row.dependency_task_ids {
-                    check(dep)?;
-                }
+            for dep in &row.dependency_task_ids {
+                check(dep)?;
             }
             if names.contains(&row.crate_name) {
-                let id = self.row_task_id(row).map_err(invalid)?;
-                check(&id)?;
-                if programs.contains(&id) {
-                    return Err(IndexDecodeError::Evidence(id));
-                }
+                check(&self.row_task_id(row).map_err(invalid)?)?;
             }
         }
         Ok(())
@@ -1105,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn local_program_excludes_its_download_but_not_sibling_tasks() {
+    fn local_program_excludes_its_download_and_consumers_but_not_sibling_tasks() {
         let mut old = row("aaaaaaaaaaaaaaaa");
         old.artifact_kind = ArtifactKind::ProcMacro;
         old.crate_types = vec![RustCrateType::ProcMacro];
@@ -1128,7 +1125,32 @@ mod tests {
         slice.rows[0].features_json = FeaturesJson::default();
         slice.rows[0].compile_key = "b".repeat(64);
         slice.rows[0].c_metadata = CMetadata::parse("b".repeat(16)).unwrap();
+        let mut other_invocation = slice.local_programs[0].clone();
+        other_invocation.unit_shape.invocation = crate::public_cache::UnitInvocation::Target;
+        slice.local_programs.push(other_invocation);
+        let mut script = row("cccc");
+        script.artifact_kind = ArtifactKind::BuildScript;
+        script.crate_types = vec![RustCrateType::Bin];
+        slice.build_scripts.push(script);
         assert_eq!(decode(&slice).unwrap(), slice);
+
+        slice.rows[0] = row("dddd");
+        slice.rows[0].crate_name = CrateName::parse("consumer").unwrap();
+        slice.rows[0].dependency_task_ids.push(id.clone());
+        assert!(matches!(decode(&slice),Err(IndexDecodeError::Evidence(task)) if task==id));
+
+        slice.rows.clear();
+        slice.header.row_count = 0;
+        let mut consumer = slice.local_programs[0].clone();
+        consumer.node.crate_name = CrateName::parse("nested-macro").unwrap();
+        consumer.compile_key = "d".repeat(64);
+        consumer.c_metadata = CMetadata::parse("d".repeat(16)).unwrap();
+        consumer.dependency_task_ids.push(id.clone());
+        slice.local_programs.push(consumer);
+        for _ in 0..2 {
+            assert!(matches!(decode(&slice),Err(IndexDecodeError::Evidence(task)) if task==id));
+            slice.local_programs.reverse();
+        }
     }
 
     fn first_task(slice: &ArtifactIndex) -> crate::api::BuildTaskPayload {
