@@ -107,8 +107,8 @@ async fn append(
 /// Append the `Submit` parts of every tree that changes the graph in
 /// one turn, then merge each into it; returns the brand-new nodes. A
 /// tree that would change nothing — a resubmission of nodes already
-/// held at their downloads — appends nothing: replaying it would be a
-/// no-op.
+/// held at their earliest time, priority and downloads — appends
+/// nothing because replaying it would be a no-op.
 ///
 /// The published rows the merges consult are read first, in batched
 /// statements and before anything is appended or mutated: the key of
@@ -166,7 +166,7 @@ async fn merge_trees(
 ) -> Result<(u32, Vec<String>), QueueError> {
     let changing = graph.with(|graph| {
         fit.iter()
-            .map(|&at| graph.merge_changes(&validated[at], base))
+            .map(|&at| graph.merge_changes(&validated[at], now, base))
             .collect::<Result<Vec<_>, _>>()
     })?;
     let mut parts = Vec::new();
@@ -5743,6 +5743,76 @@ mod backlog_tests {
         let landed = put(cell, &db, &roomy, &[first]).await;
         assert_eq!(landed.backlogged, [] as [usize; 0]);
         assert_eq!(landed.inserted, 3);
+    }
+
+    #[tokio::test]
+    async fn an_older_backlog_entry_advances_a_resident_request_even_when_only_its_age_changes() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let actor = Some("operations");
+        let original = HOST_NOW_MS - 60_000;
+        let bulk = chain(SubmissionSource::Preheat, FIRST_ROW, 3);
+        let mut priority = bulk.clone();
+        priority.source = SubmissionSource::Operations {
+            priority: queue::REQUEST_PRIORITY,
+        };
+        let later = HOST_NOW_MS - 10_000;
+        let settings = SchedulerSettings::default();
+        let pending = submit_trees(cell, &db, &full(), &[bulk], actor, original)
+            .await
+            .unwrap();
+        assert_eq!(pending.backlogged, [0]);
+        let inserted = submit_trees(
+            cell,
+            &db,
+            &settings,
+            std::slice::from_ref(&priority),
+            actor,
+            later,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted.inserted, 3);
+        let selector = QueueSelector::default();
+        let mut expected = list_tasks(cell, &db, &selector, HOST_NOW_MS).await.unwrap();
+        let mut reference = Graph::default();
+        reference.merge(&priority, original).unwrap();
+        let submitted = &reference.list(&selector, HOST_NOW_MS).unwrap()[0].first_requested_at;
+        for row in &mut expected {
+            row.first_requested_at.clone_from(submitted);
+            row.created_at.clone_from(&row.first_requested_at);
+        }
+        assert_eq!(admit_backlog(cell, &db, &settings).await.unwrap(), 1);
+        let duplicate = submit_trees(cell, &db, &settings, &[priority], actor, HOST_NOW_MS)
+            .await
+            .unwrap();
+        assert_eq!(duplicate.inserted, 0);
+        assert_eq!(duplicate.backlogged, [] as [usize; 0]);
+        let stamps: Vec<_> = store::log_page(&db, 0, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, entry)| entry.at)
+            .collect();
+        assert_eq!(stamps, [later, original]);
+        let (cold, _) = store::restore(&db, u64::MAX).await.unwrap();
+        snapshot(cell, &db, HOST_NOW_MS).await.unwrap();
+        let (snap, _) = store::restore(&db, u64::MAX).await.unwrap();
+        let journal = GraphCell::default();
+        let saved = GraphCell::default();
+        for active in [cell, journal.install(cold), saved.install(snap)] {
+            assert_eq!(
+                list_tasks(active, &db, &selector, HOST_NOW_MS)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                active.with(|g| g.admin_status(HOST_NOW_MS).unwrap().oldest_pending_seconds),
+                Some(60)
+            );
+        }
     }
 
     /// An admitted entry merges and logs at its submission instant, so
