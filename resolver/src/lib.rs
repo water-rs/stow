@@ -23,6 +23,7 @@ pub mod enqueue;
 pub mod fetch;
 mod lockfile;
 pub mod prepare;
+mod profiles;
 pub mod scope;
 mod select;
 mod session;

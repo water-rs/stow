@@ -230,7 +230,7 @@ pub fn project_fetch_ref(preparation: Option<&SourcePreparation>) -> String {
 }
 
 /// `git -C <dir> rev-parse HEAD`, trimmed.
-fn rev_parse_head(dir: &Path) -> CargoResult<String> {
+pub(crate) fn rev_parse_head(dir: &Path) -> CargoResult<String> {
     let output = std::process::Command::new("git")
         .current_dir(dir)
         .args(["rev-parse", "HEAD"])
