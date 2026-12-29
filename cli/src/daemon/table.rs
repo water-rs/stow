@@ -9,32 +9,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
 use super::owner::CargoOwner;
 use super::session::{CacheDirHandles, Cargo, Resources, Session, SessionId};
 
-/// What a remembered `rustc -vV` answer is keyed by: the rustc file and
-/// the time it was last modified, so a toolchain that was updated in place
-/// is probed again.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ToolchainKey {
-    file: Arc<same_file::Handle>,
-    modified: SystemTime,
-}
-
-impl ToolchainKey {
-    /// The key of the rustc `file` last modified at `modified`.
-    #[must_use]
-    pub fn new(file: same_file::Handle, modified: SystemTime) -> Self {
-        Self {
-            file: Arc::new(file),
-            modified,
-        }
-    }
-}
+use crate::rustc_args::RustcProbeKey;
 
 /// The session of one cargo: empty until the cargo's first wrapper that
 /// has to describe the build opens it.
@@ -101,10 +82,10 @@ enum Command {
     RemoveCargo(CargoOwner),
     OutlivedDaemon(CargoOwner),
     ToolchainProbe {
-        key: ToolchainKey,
+        key: RustcProbeKey,
         reply: oneshot::Sender<Option<Arc<String>>>,
     },
-    RememberToolchainProbe(ToolchainKey, Arc<String>),
+    RememberToolchainProbe(RustcProbeKey, Arc<String>),
     CheckpointAndClose {
         reply: oneshot::Sender<()>,
     },
@@ -128,7 +109,7 @@ impl SessionTable {
         tokio::spawn(async move {
             let mut sessions: HashMap<SessionId, Arc<Session>> = HashMap::new();
             let mut cargos: HashMap<CargoOwner, Arc<CargoSlot>> = HashMap::new();
-            let mut probes: HashMap<ToolchainKey, Arc<String>> = HashMap::new();
+            let mut probes: HashMap<RustcProbeKey, Arc<String>> = HashMap::new();
             while let Some(command) = inbox.recv().await {
                 match command {
                     Command::Handles { cache_dir, reply } => {
@@ -229,7 +210,7 @@ impl SessionTable {
     }
 
     /// The `rustc -vV` answer remembered for `key`.
-    pub async fn toolchain_probe(&self, key: ToolchainKey) -> Option<Arc<String>> {
+    pub async fn toolchain_probe(&self, key: RustcProbeKey) -> Option<Arc<String>> {
         let (reply, answer) = oneshot::channel();
         self.send(Command::ToolchainProbe { key, reply });
         answer
@@ -238,7 +219,7 @@ impl SessionTable {
     }
 
     /// Remember the `rustc -vV` answer for `key`.
-    pub fn remember_toolchain_probe(&self, key: ToolchainKey, vv: Arc<String>) {
+    pub fn remember_toolchain_probe(&self, key: RustcProbeKey, vv: Arc<String>) {
         self.send(Command::RememberToolchainProbe(key, vv));
     }
 

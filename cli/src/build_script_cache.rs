@@ -107,7 +107,7 @@ struct AppleSdkProbeKey {
     sdk_arg: Option<String>,
 }
 
-type RustcVerboseMemo = ProbeMemo<(FileStatKey, [u8; 32]), Vec<u8>>;
+type RustcVerboseMemo = ProbeMemo<crate::rustc_args::RustcProbeKey, Vec<u8>>;
 type ToolProbeMemo = ProbeMemo<(String, FileStatKey), Vec<u8>>;
 type AppleSdkProbeMemo = ProbeMemo<AppleSdkProbeKey, (Vec<u8>, Vec<u8>)>;
 #[cfg(target_os = "linux")]
@@ -276,7 +276,7 @@ impl BuildScriptDaemonCache {
     }
 
     /// Run `rustc -vV` strictly under `invocation_env` in `cwd`, memoized by
-    /// `(FileStatKey, rustup_env_hash)`. Never inherits the daemon's environment.
+    /// the compiler selected in that environment and directory.
     fn rustc_verbose_under_env(
         &self,
         rustc: &Path,
@@ -287,11 +287,9 @@ impl BuildScriptDaemonCache {
         if !meta.is_file() {
             return None;
         }
-        let env_hash = rustup_selection_hash(invocation_env);
-        let cache_key = FileStatKey::settled_from_path(rustc)
-            .ok()
-            .flatten()
-            .map(|stat| (stat, env_hash));
+        let env = crate::session_env::SessionEnv::new(invocation_env.to_vec(), cwd.to_owned())
+            .with_exec_write_gate(self.exec_write_gate().clone());
+        let cache_key = crate::rustc_args::RustcProbeKey::from_executable(rustc, &env);
         self.rustc_verbose
             .probe(cache_key, || {
                 let mut cmd = std::process::Command::new(rustc);
@@ -2071,55 +2069,28 @@ struct NativeToolchainProbes {
     apple_sdk_path: Option<PathBuf>,
 }
 
-fn rustup_selection_hash(invocation_env: &[(OsString, OsString)]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    for name in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"] {
-        hasher.update(name.as_bytes());
-        hasher.update(&[0]);
-        if let Some(val) = lookup_env(invocation_env, name) {
-            hasher.update(&[1]);
-            hasher.update(val.as_encoded_bytes());
-        } else {
-            hasher.update(&[0]);
-        }
-        hasher.update(&[0]);
-    }
-    *hasher.finalize().as_bytes()
-}
-
-/// Determine `rustc -vV` strictly for `invocation_env`: reuse `toolchain.vv()`
-/// directly when `RUSTC` and rustup selection match `toolchain`, otherwise
-/// probe the resolved `RUSTC` under `.env_clear().envs(invocation_env)`.
+/// A script may select a different rustc even through the session's
+/// launcher. Reuse a probe only after resolving the script's own compiler.
 fn probe_rustc_verbose_under_env(
     bs_cache: &BuildScriptDaemonCache,
     toolchain: &BuildToolchain,
     invocation_env: &[(OsString, OsString)],
     cwd: &Path,
 ) -> Option<(Vec<u8>, Option<PathBuf>)> {
-    let rustup_matches = ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"]
-        .into_iter()
-        .all(|key| lookup_env(invocation_env, key) == toolchain.env().var_os(key));
-    let Some(raw_rustc) = lookup_env(invocation_env, "RUSTC").filter(|v| !v.is_empty()) else {
-        if rustup_matches {
-            return Some((toolchain.vv().as_bytes().to_vec(), None));
-        }
-        let path_env = lookup_env(invocation_env, "PATH");
-        let resolved = which::which_in("rustc", path_env, cwd)
-            .ok()
-            .unwrap_or_else(|| toolchain.rustc().to_path_buf());
-        let vv = bs_cache.rustc_verbose_under_env(&resolved, invocation_env, cwd)?;
-        return Some((vv, Some(resolved)));
+    let path = lookup_env(invocation_env, "PATH");
+    let resolved = if let Some(raw) = lookup_env(invocation_env, "RUSTC").filter(|v| !v.is_empty())
+    {
+        resolve_program_in_env(raw, path, cwd)?
+    } else if let Ok(rustc) = which::which_in("rustc", path, cwd) {
+        rustc
+    } else {
+        // With no compiler available to the script, only the session's
+        // toolchain applies. A different selector cannot be verified.
+        return ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"]
+            .into_iter()
+            .all(|key| lookup_env(invocation_env, key) == toolchain.env().var_os(key))
+            .then(|| (toolchain.vv().as_bytes().to_vec(), None));
     };
-    let path_env = lookup_env(invocation_env, "PATH");
-    let resolved = resolve_program_in_env(raw_rustc, path_env, cwd)?;
-    let canon_resolved = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-    let canon_tc_rustc =
-        fs::canonicalize(toolchain.rustc()).unwrap_or_else(|_| toolchain.rustc().to_path_buf());
-    let canon_tc_launcher = fs::canonicalize(toolchain.launcher())
-        .unwrap_or_else(|_| toolchain.launcher().to_path_buf());
-    if rustup_matches && (canon_resolved == canon_tc_rustc || canon_resolved == canon_tc_launcher) {
-        return Some((toolchain.vv().as_bytes().to_vec(), Some(resolved)));
-    }
     let vv = bs_cache.rustc_verbose_under_env(&resolved, invocation_env, cwd)?;
     Some((vv, Some(resolved)))
 }
@@ -4488,6 +4459,46 @@ mod tests {
             .expect("lookup"),
             LookupOutcome::Miss(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn script_rechecks_the_session_launcher_in_its_own_directory() {
+        use std::fs;
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rustup = root.join("rustup");
+        let rustc = root.join("rustc");
+        let probes = root.join("calls");
+        let compiler = root.join("selected");
+        fs::write(&rustup, include_str!("../tests/fixtures/rustup-probe.sh")).unwrap();
+        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::hard_link(&rustup, &rustc).unwrap();
+        fs::write(&compiler, b"1.92.0\n").unwrap();
+        let mut file = fs::File::create(root.join("selection")).unwrap();
+        writeln!(file, "{}", compiler.display()).unwrap();
+        drop(file);
+        let mut facts = test_toolchain_async(root).await.facts();
+        facts.launcher.clone_from(&rustc);
+        let toolchain =
+            BuildToolchain::from_facts(facts, &crate::session_env::SessionEnv::for_tests([]))
+                .await
+                .unwrap();
+        let mut env = vec![
+            ("PATH".into(), root.as_os_str().to_owned()),
+            ("SELECTION".into(), "selection".into()),
+            ("PROBES".into(), probes.into_os_string()),
+        ];
+        let cache = BuildScriptDaemonCache::default();
+        for _ in 0..2 {
+            let (vv, _) =
+                super::probe_rustc_verbose_under_env(&cache, &toolchain, &env, root).unwrap();
+            assert!(vv.starts_with(b"rustc 1.92.0"));
+            env.push(("RUSTC".into(), rustc.as_os_str().to_owned()));
+        }
     }
 
     #[cfg(unix)]

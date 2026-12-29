@@ -743,10 +743,8 @@ pub struct CompilerFingerprintKey {
     real_path: PathBuf,
     /// Canonicalized Apple SDK path for macOS xcrun shims, if resolved.
     apple_sdk_path: Option<PathBuf>,
-    /// Modification time of `real_path` in nanoseconds since UNIX epoch.
-    mtime_ns: i128,
-    /// Byte length of `real_path`.
-    file_len: u64,
+    /// Identity of the binary from which the compiler probes were taken.
+    binary_stamp: [u8; 32],
     /// SHA-256 of sorted `compiler_env` and sorted fingerprint-affecting
     /// ambient environment variables.
     sorted_env_hash: [u8; 32],
@@ -1234,19 +1232,12 @@ pub fn resolve_compiler_fingerprint_key_in_cache(
         ambient_env,
         cc_cache,
     )?;
-    let meta = std::fs::metadata(&real_path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mtime_ns = system_time_nanos(meta.modified().ok()?);
-    let file_len = meta.len();
-
+    let binary_stamp = crate::toolchain::compiler_probe_stamp(&real_path)?;
     Some(CompilerFingerprintKey {
         invoked_path,
         real_path,
         apple_sdk_path,
-        mtime_ns,
-        file_len,
+        binary_stamp,
         sorted_env_hash,
     })
 }
@@ -4489,19 +4480,8 @@ async fn touch_cc_cache_entry(
 }
 
 fn hash_compiler_binary(path: &Path) -> stow_types::error::Result<[u8; 32]> {
-    let mut file = std::fs::File::open(path)
-        .wrap_err_with(|| format!("open compiler binary {} for fingerprinting", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let read = std::io::Read::read(&mut file, &mut buf)
-            .wrap_err_with(|| format!("read compiler binary {}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    Ok(*hasher.finalize().as_bytes())
+    crate::toolchain::blake3_file_uncached(path)
+        .wrap_err_with(|| format!("hash compiler binary {} for fingerprinting", path.display()))
 }
 
 fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -7005,6 +6985,17 @@ mod tests {
         )
         .expect("resolve key_sdk");
         assert_ne!(key1, key_sdk);
+
+        // A tool installer can preserve the original modification time.
+        let modified = cc.metadata().unwrap().modified().unwrap();
+        let mut replacement = std::fs::File::create(&cc).unwrap();
+        std::io::Write::write_all(&mut replacement, b"#!/bin/sh\necho v2\n").unwrap();
+        replacement.set_modified(modified).unwrap();
+        drop(replacement);
+        let replaced =
+            super::resolve_compiler_fingerprint_key(cc.as_os_str(), &[], &[], None, dir.path())
+                .expect("resolve changed compiler");
+        assert_ne!(key1, replaced);
 
         // Changing the compiler binary contents invalidates the key.
         std::fs::write(&cc, "#!/bin/sh\necho version-2-longer\n").expect("rewrite fake-cc");
