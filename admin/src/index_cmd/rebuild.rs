@@ -18,6 +18,7 @@ use stow_types::trusted_builder::TrustedWorkflow;
 
 use super::{PullContext, SliceHistory};
 use crate::Edge;
+use crate::script_context::{native_target, unpinned_twins};
 
 #[derive(Args)]
 pub struct RebuildArgs {
@@ -286,16 +287,13 @@ impl Inputs {
                 .host_triple();
             for &dep in &node.deps {
                 let child = &tree.nodes[dep as usize];
-                if child.host_side
-                    && (child.target.as_str() != host
-                        || (!changed_hosts_only && needs_script_resolution(tree, node, child)))
-                {
+                if child.host_side && child.target.as_str() != host {
                     pending.push(ix);
                 }
                 consumers[dep as usize].push(ix);
             }
         }
-        if pending.is_empty() {
+        if changed_hosts_only && pending.is_empty() {
             return Ok(Vec::new());
         }
         let mut changed = vec![false; tree.nodes.len()];
@@ -315,13 +313,18 @@ impl Inputs {
                 .collect(),
         )?;
         let mut tasks = Vec::new();
-        for ix in tree
-            .roots
-            .iter()
-            .map(|&ix| ix as usize)
-            .filter(|&ix| changed[ix])
-        {
+        for &root in &tree.roots {
+            let ix = root as usize;
             let node = &tree.nodes[ix];
+            // A script can be shared across two different branches of the
+            // root, even when no single parent depends on both twins.
+            if !changed[ix]
+                && (changed_hosts_only
+                    || !native_target(node.target.as_str())?
+                    || unpinned_twins(&graph, ix).is_empty())
+            {
+                continue;
+            }
             if graph.task_id(ix) != Some(&node.task_id) {
                 return Err(stow_error!("inconsistent historical task {}", node.task_id));
             }
@@ -653,24 +656,6 @@ fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<Submissi
     SubmissionTree::from_enqueue_requests(SubmissionSource::Operations { priority }, &requests)
 }
 
-fn needs_script_resolution(
-    tree: &SubmissionTree,
-    parent: &SubmissionNode,
-    host: &SubmissionNode,
-) -> bool {
-    parent.deps.iter().any(|&other| {
-        let twin = &tree.nodes[other as usize];
-        !twin.host_side
-            && twin.crate_name == host.crate_name
-            && twin.version == host.version
-            && twin.features_json == host.features_json
-            && twin.target == host.target
-            && twin.rustc_version == host.rustc_version
-            && host.profile.host_can_share_target(&twin.profile)
-            && !host.deps.contains(&other)
-    })
-}
-
 fn rebuild_trees(
     mut inputs: Inputs,
     priority: i64,
@@ -963,6 +948,51 @@ mod tests {
         assert_eq!(
             kept.nodes[kept.roots[0] as usize].crate_name.as_str(),
             "single"
+        );
+    }
+
+    #[test]
+    fn historical_roots_check_for_script_twins_across_separate_branches() {
+        let mut index = prev_index(Vec::new(), 7);
+        index.header.target = TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let target = record_to_index_row(&record("aaaa1111"));
+        let mut host = target.clone();
+        host.unit_shape.side = stow_types::public_cache::UnitSide::Host;
+        let mut pinned = host.clone();
+        pinned.dependency_task_ids = vec![index.row_task_id(&target).unwrap()];
+        let consumer = |name: &str, deps: &[&ArtifactIndexRow]| {
+            let mut row = record_to_index_row(&record("bbbb2222"));
+            row.crate_name = name.parse().unwrap();
+            row.output_instance = None;
+            row.dependency_task_ids = deps.iter().map(|d| index.row_task_id(d).unwrap()).collect();
+            row.dependency_task_ids.sort();
+            row
+        };
+        let host_only = consumer("host-branch", &[&host]);
+        let target_only = consumer("target-branch", &[&target]);
+        let both = consumer("both-branches", &[&host_only, &target_only]);
+        let correct = consumer("already-pinned", &[&pinned, &target_only]);
+        index
+            .rows
+            .extend([target, host, pinned, host_only, target_only, both, correct]);
+        let mut inputs = Inputs::default();
+        inputs.add(index).unwrap();
+        let tree = inputs.tree(1).unwrap();
+        assert_eq!(tree.roots.len(), 4);
+        assert_eq!(
+            inputs.take_changed_roots(&tree, true).unwrap(),
+            [] as [stow_types::api::BuildTaskPayload; 0]
+        );
+        let moved = inputs.take_changed_roots(&tree, false).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].crate_name.as_str(), "both-branches");
+        moved[0].verified_dependency_graph().unwrap();
+        let kept = inputs.tree(1).unwrap();
+        assert_eq!(kept.roots.len(), 3);
+        assert!(
+            kept.roots
+                .iter()
+                .all(|&i| kept.nodes[i as usize].task_id != moved[0].task_id)
         );
     }
 
