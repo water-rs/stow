@@ -629,6 +629,23 @@ pub async fn phase_unit_graphs(
     workspace: &BuildWorkspace,
     cargo_subcommand: CargoSubcommand,
 ) -> stow_types::error::Result<Vec<PhaseUnitGraph>> {
+    phase_unit_graphs_in(
+        cargo_home,
+        task,
+        workspace,
+        cargo_subcommand,
+        std::env::vars_os().collect(),
+    )
+    .await
+}
+
+pub async fn phase_unit_graphs_in(
+    cargo_home: &Path,
+    task: &BuildTaskPayload,
+    workspace: &BuildWorkspace,
+    cargo_subcommand: CargoSubcommand,
+    mut runner: Vec<(OsString, OsString)>,
+) -> stow_types::error::Result<Vec<PhaseUnitGraph>> {
     // A mock-compile resolve plans under the runner host the sandboxed
     // phases' cargo sees, or the two would disagree on every cfg-gated
     // host dependency. The wrapper script lives as long as the resolves.
@@ -647,25 +664,27 @@ pub async fn phase_unit_graphs(
         &stow_types::wrapper::task_rustflags(task),
         task.target.as_str(),
     );
-    // The sandbox starts with a clean environment. The graph query must
-    // not inherit an encoded override that would silently win over RUSTFLAGS.
-    let env = stow_cli::SessionEnv::new(
-        std::env::vars_os()
-            .filter(|(key, _)| {
-                key != "CARGO_ENCODED_RUSTFLAGS"
-                    && !key.to_str().is_some_and(|key| {
-                        stow_types::env_name::matching(
-                            key,
-                            &stow_types::node_profile::DeploymentTargets::NAMES,
-                        )
-                        .is_some()
-                    })
-            })
-            .collect(),
-        std::env::current_dir()?,
-    )
-    .with_var("CARGO_HOME", cargo_home)
-    .with_var("RUSTFLAGS", &rustflags);
+    // Cargo gives environment overrides precedence over the task's manifest.
+    // The sandbox never inherits the runner's profile or compiler selection.
+    runner.retain(|(key, _)| {
+        !env_name::starts_with_any(key, &["CARGO_PROFILE_", "CARGO_BUILD_"])
+            && !env_name::eq_any(
+                key,
+                &[
+                    "CARGO_INCREMENTAL",
+                    "CARGO_TARGET_DIR",
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    "RUSTC",
+                    "RUSTC_WRAPPER",
+                    "RUSTC_WORKSPACE_WRAPPER",
+                    "RUSTC_BOOTSTRAP",
+                ],
+            )
+            && !env_name::eq_any(key, &stow_types::node_profile::DeploymentTargets::NAMES)
+    });
+    let env = stow_cli::SessionEnv::new(runner, std::env::current_dir()?)
+        .with_var("CARGO_HOME", cargo_home)
+        .with_var("RUSTFLAGS", &rustflags);
     let env = task
         .profile
         .deployment()
