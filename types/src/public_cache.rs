@@ -369,6 +369,7 @@ fn stable_unit_identity_for_source(
         git_source,
         path_source,
         extra_codegen: &extra_codegen,
+        deployment: &parsed.deployment,
     })?;
     let c_metadata = stable_c_metadata_for_compile_key(&compile_key)?;
     Ok(StableUnitIdentity {
@@ -449,24 +450,39 @@ fn is_registry_package_slot(dir: &std::path::Path) -> bool {
 /// Returns an error when the captured `-C debuginfo` or `-C panic` values
 /// cannot be parsed.
 pub fn normalized_cache_profile(parsed: &ParsedRustcArgs) -> crate::error::Result<Profile> {
-    let mut profile = parsed.profile().map_err(crate::error::Error::msg)?;
-    if parsed.debuginfo.is_none() || !parsed.emits_link() {
+    let profile = parsed.profile().map_err(crate::error::Error::msg)?;
+    Ok(artifact_profile(
+        profile,
+        parsed.debuginfo.is_some(),
+        if parsed.emits_link() {
+            UnitKind::Linked
+        } else {
+            UnitKind::Unlinked
+        },
+        parsed.invokes_the_linker(),
+        parsed.is_build_script(),
+    ))
+}
+
+/// Normalize the effective compiler settings for a cache key.
+///
+/// Keep an explicit zero distinct from omitted debug info. Script
+/// captures always use the same debug and stripping settings.
+#[must_use]
+pub const fn artifact_profile(
+    mut profile: Profile,
+    explicit_debug: bool,
+    kind: UnitKind,
+    image: bool,
+    script: bool,
+) -> Profile {
+    if !explicit_debug || matches!(kind, UnitKind::Unlinked) || script {
         profile.debuginfo = 1;
     }
-    if !produces_linked_artifact(parsed) {
+    if !image || script {
         profile.strip = StripLevel::None;
     }
-    // A build script computes the same thing at any debug-info level and
-    // symbol-stripping choice, and cargo hands those to a host unit by the
-    // invocation's spelling (`--target` gives it the target settings, a
-    // plain build the build-override ones). Pinning them keys the script
-    // by the host and the profile's real settings alone, so one build
-    // serves a consumer whatever it targets.
-    if parsed.is_build_script() {
-        profile.debuginfo = 1;
-        profile.strip = StripLevel::None;
-    }
-    Ok(profile)
+    profile
 }
 
 /// Which side of the host/target boundary a compiled unit serves.
@@ -772,18 +788,6 @@ pub fn required_unit_shapes(
         .collect()
 }
 
-/// Whether any of the invocation's crate types goes through the linker.
-/// `-C strip` acts at link time only, so it cannot change the bytes of an
-/// rlib, rmeta or staticlib and is pinned out of their identity.
-fn produces_linked_artifact(parsed: &ParsedRustcArgs) -> bool {
-    parsed.crate_types.iter().any(|crate_type| {
-        matches!(
-            crate_type.as_str(),
-            "dylib" | "cdylib" | "proc-macro" | "bin"
-        )
-    })
-}
-
 fn parsed_artifact_kind(parsed: &ParsedRustcArgs) -> crate::error::Result<ArtifactKind> {
     let crate_types = parsed_crate_types(parsed)?;
     if parsed.is_build_script() {
@@ -874,6 +878,7 @@ mod tests {
             git_source: None,
             path_source: None,
             extra_codegen: &[],
+            deployment: &crate::node_profile::DeploymentTargets::EMPTY,
         })
         .expect("compile key");
         assert_eq!(
@@ -919,6 +924,7 @@ mod tests {
                 git_source: None,
                 path_source: None,
                 extra_codegen: &[],
+                deployment: &crate::node_profile::DeploymentTargets::EMPTY,
             })
             .expect("compile key")
         };
@@ -970,6 +976,7 @@ mod tests {
                 }),
                 path_source: None,
                 extra_codegen: codegen,
+                deployment: &crate::node_profile::DeploymentTargets::EMPTY,
             })
             .expect("compile key")
         };
@@ -1632,6 +1639,7 @@ mod tests {
                 git_source: None,
                 path_source: None,
                 extra_codegen: &[],
+                deployment: &crate::node_profile::DeploymentTargets::EMPTY,
             })
             .expect("compile key");
         assert_eq!(key, published);

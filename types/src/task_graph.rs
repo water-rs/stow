@@ -88,14 +88,14 @@ impl TaskNodeIdentity {
             rustc_version: self.rustc_version.as_str(),
             dependency_identity: dependency_identity.as_str(),
             host_side: self.host_side,
-            profile: self.profile,
+            profile: self.profile.clone(),
         })
     }
 }
 
 /// The rendered fields of a node identity, as a holder that keeps them
 /// interned rather than typed spells them to [`canonical_task_id`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TaskIdFields<'a> {
     /// Crate name.
     pub crate_name: &'a str,
@@ -121,6 +121,9 @@ pub struct TaskIdFields<'a> {
 /// scheduler's in-memory graph re-mints ids from them on demand).
 /// `features_json` is the canonical raw list and `dependency_identity`
 /// its 64-hex digest.
+///
+/// # Panics
+/// If the typed profile ever stops being serializable as JSON.
 #[must_use]
 pub fn canonical_task_id(fields: &TaskIdFields<'_>) -> String {
     let TaskIdFields {
@@ -132,12 +135,24 @@ pub fn canonical_task_id(fields: &TaskIdFields<'_>) -> String {
         dependency_identity,
         host_side,
         profile,
-    } = *fields;
+    } = fields;
+    // Bind the entire configured profile in the existing feature digest.
+    // The separate suffix disambiguates the two input domains without a
+    // second full digest in GitHub's length-limited workflow title.
+    let features_json =
+        profile
+            .effective()
+            .map_or(std::borrow::Cow::Borrowed(*features_json), |settings| {
+                std::borrow::Cow::Owned(
+                    serde_json::to_string(&(features_json, settings))
+                        .expect("typed unit settings serialize"),
+                )
+            });
     let mut id = format!(
         "{}-d{dependency_identity}",
-        crate::api::task_id_prefix(crate_name, version, features_json, target, rustc_version),
+        crate::api::task_id_prefix(crate_name, version, &features_json, target, rustc_version),
     );
-    if host_side {
+    if *host_side {
         id.push_str("-host");
     }
     if let Some(segment) = profile.id_segment() {
@@ -328,7 +343,7 @@ impl ResolvedTaskGraph {
                 if added
                     || !id.host_side
                     || child.host_side
-                    || !id.profile.host_can_share_target(child.profile)
+                    || !id.profile.host_can_share_target(&child.profile)
                     || id.crate_name != child.crate_name
                     || id.version != child.version
                     || id.features_json != child.features_json
@@ -548,7 +563,7 @@ pub fn shared_task_graph<'a>(
                     },
                     rustc_version: entry.identity.rustc_version.as_str(),
                     host_side: node.host_side,
-                    profile: node.profile,
+                    profile: node.profile.clone(),
                 },
                 || resolved_wire_node(node, entry.identity, host_triple),
             )?);
@@ -561,7 +576,7 @@ pub fn shared_task_graph<'a>(
             target: entry.identity.target.as_str(),
             rustc_version: entry.identity.rustc_version.as_str(),
             host_side: entry.identity.host_side,
-            profile: entry.identity.profile,
+            profile: entry.identity.profile.clone(),
         };
         let root_index =
             intern_union_node(&mut index_of, &mut nodes, &mut declared, root_key, || {
@@ -623,7 +638,7 @@ fn resolved_wire_node(
             })?,
             rustc_version: root.rustc_version.clone(),
             host_side: node.host_side,
-            profile: node.profile,
+            profile: node.profile.clone(),
         },
         explicit_spelling: if node.keys_apart {
             crate::public_cache::ExplicitSpelling::KeysApart

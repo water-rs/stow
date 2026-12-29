@@ -152,7 +152,7 @@ impl Waiting {
                 rustc_version: n.rustc_version.clone(),
                 preserve_lockfile: n.preserve_lockfile,
                 host_side: n.host_side,
-                profile: n.profile,
+                profile: n.profile.clone(),
                 explicit_spelling: n.explicit_spelling,
                 dependency_subgraph,
             },

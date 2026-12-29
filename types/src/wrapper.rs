@@ -1,6 +1,8 @@
 //! Cargo inputs shared by build, publication and runner migration.
+mod profile;
 use crate::api::BuildTaskPayload;
 use crate::identity::{CrateName, CrateVersion};
+pub use profile::task_rustflags;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The package name of the generated wrapper. `CARGO_PRIMARY_PACKAGE`
@@ -21,6 +23,8 @@ pub const REGISTRY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.
 /// on.
 #[derive(serde::Serialize)]
 struct WrapperManifest {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    profile: BTreeMap<&'static str, profile::Overrides>,
     package: Package,
     dependencies: BTreeMap<String, Dependency>,
     #[serde(
@@ -157,6 +161,7 @@ pub fn wrapper_manifest(task: &BuildTaskPayload) -> crate::error::Result<String>
         }
     }
     toml::to_string(&WrapperManifest {
+        profile: profile::manifest(task)?,
         package: Package {
             name: WRAPPER_PACKAGE_NAME,
             version: "0.0.0",

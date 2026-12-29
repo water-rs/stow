@@ -10,6 +10,12 @@ use target_lexicon::{Architecture, BinaryFormat, Environment, OperatingSystem, T
 
 use crate::platform::{PanicStrategy, Profile, StripLevel};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod debug_files;
+
+/// The keyed linker option used by Stow's Linux GNU builds and clients.
+pub const MOLD_LINK_ARG: &str = "link-arg=-fuse-ld=mold";
+
 /// One `--extern name=path` pair from a rustc invocation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ParsedExternCrate {
@@ -177,6 +183,8 @@ pub struct ParsedRustcArgs {
     /// from argv: callers inside a rustc-wrapper process populate it from
     /// the invocation's environment.
     pub cargo_bin_name: bool,
+    /// Set by the wrapper from the environment of this rustc process.
+    pub deployment: crate::node_profile::DeploymentTargets,
     /// `--extern` pairs, sorted by crate name then path.
     pub extern_crates: Vec<ParsedExternCrate>,
     /// Whether bare `--extern proc_macro` was passed on argv (preserved when
@@ -229,6 +237,106 @@ pub struct ParsedRustcArgs {
     /// to verify that a local build carried complete deterministic path
     /// remapping before uploading to a remote bucket (`stow#1881`).
     pub virtual_path_remaps: Vec<(String, String)>,
+}
+
+pub(crate) fn linked_image(kind: &str) -> bool {
+    matches!(kind, "proc-macro" | "dylib" | "cdylib" | "bin")
+}
+
+struct DebugOutputs<'a> {
+    target: &'a str,
+    split: &'a str,
+    requested: bool,
+    stripped: bool,
+}
+
+impl DebugOutputs<'_> {
+    fn archived<'a>(&self, mut kinds: impl Iterator<Item = &'a str> + Clone) -> bool {
+        self.requested
+            && self.split == "unpacked"
+            && (self.target.contains("-apple-") || self.target.contains("-linux-"))
+            && kinds.clone().any(|kind| matches!(kind, "lib" | "rlib"))
+            && !kinds.any(linked_image)
+    }
+
+    fn missing<'a>(
+        &self,
+        mut kinds: impl Iterator<Item = &'a str> + Clone,
+    ) -> Option<UncachedReason> {
+        let linked = kinds.clone().any(linked_image);
+        let split = self.split;
+        let separated = matches!(split, "packed" | "unpacked");
+        let reason = |label: &str| Some(UncachedReason::UncapturedSidecar(label.to_owned()));
+        if self.target.contains("-windows-") {
+            if kinds.any(|kind| matches!(kind, "dylib" | "cdylib")) {
+                return reason("windows-dylib-import-lib");
+            }
+            if self.requested && !self.stripped && separated {
+                if !self.target.ends_with("-msvc") {
+                    return reason(&format!("split-debuginfo={split}"));
+                }
+                if linked {
+                    return reason("msvc-pdb");
+                }
+            }
+            return None;
+        }
+        if self.target.contains("-apple-") {
+            // Stripping the linked image does not remove loose codegen units.
+            if linked && self.requested && separated {
+                return reason(if split == "packed" {
+                    "apple-dsym"
+                } else {
+                    "apple-split-debuginfo-unpacked"
+                });
+            }
+            return None;
+        }
+        if separated && !self.archived(kinds) {
+            return reason(&format!("split-debuginfo={split}"));
+        }
+        None
+    }
+}
+
+impl crate::node_profile::UnitSettings {
+    // Cargo omits the split setting when debug information is disabled.
+    fn debug_outputs<'a>(&self, target: &'a str) -> DebugOutputs<'a> {
+        let requested = self.profile.debuginfo != 0;
+        let split = self.split_debuginfo.filter(|_| requested).map_or_else(
+            || cargo_default_split_debuginfo(target),
+            crate::node_profile::SplitDebuginfo::as_str,
+        );
+        DebugOutputs {
+            target,
+            split,
+            requested,
+            stripped: self.profile.strip != StripLevel::None,
+        }
+    }
+
+    /// Whether the caller must reconstruct loose debug files from an rlib.
+    #[must_use]
+    pub fn archived_debug_files(
+        &self,
+        target: &str,
+        kinds: &[crate::artifact::RustCrateType],
+    ) -> bool {
+        self.debug_outputs(target)
+            .archived(kinds.iter().map(crate::artifact::RustCrateType::as_str))
+    }
+
+    /// Check the linked outputs that Cargo's profile would request.
+    /// Cargo omits the split setting when debug information is disabled.
+    #[must_use]
+    pub fn missing_sidecar(
+        &self,
+        target: &str,
+        kinds: &[crate::artifact::RustCrateType],
+    ) -> Option<UncachedReason> {
+        self.debug_outputs(target)
+            .missing(kinds.iter().map(crate::artifact::RustCrateType::as_str))
+    }
 }
 
 /// A task must restore all linked library outputs. Apple dynamic
@@ -324,6 +432,7 @@ impl ParsedRustcArgs {
             bundled_static_libs: Vec::new(),
             build_script_out_dir: None,
             cargo_bin_name: false,
+            deployment: crate::node_profile::DeploymentTargets::EMPTY,
             extern_crates: Vec::new(),
             extern_proc_macro: false,
             bare_externs: Vec::new(),
@@ -472,6 +581,19 @@ impl ParsedRustcArgs {
         primary_package: bool,
         target: &str,
     ) -> UnitClass {
+        self.unit_class_for_settings(source, primary_package, target, None)
+    }
+
+    /// As [`Self::unit_class`], allowing only the additional codegen
+    /// settings proved by the consumer's exact Cargo unit graph.
+    #[must_use]
+    pub fn unit_class_for_settings(
+        &self,
+        source: Result<crate::public_cache::UnitSource, UncachedReason>,
+        primary_package: bool,
+        target: &str,
+        settings: Option<&crate::node_profile::UnitSettings>,
+    ) -> UnitClass {
         if is_unsafe_target_triple(target) {
             return UnitClass::Uncached(UncachedReason::CustomTargetJson(target.to_owned()));
         }
@@ -530,14 +652,23 @@ impl ParsedRustcArgs {
                     effective_target,
                     self.emits_link(),
                 );
-                let local_only = !extra_codegen.is_empty()
+                let unsupported_codegen = settings.map_or(
+                    !extra_codegen.is_empty() || !self.deployment.is_empty(),
+                    |unit| {
+                        self.deployment != unit.deployment
+                            || self.profile().as_ref() != Ok(&unit.profile)
+                            || extra_codegen
+                                != unit.extra_codegen(self.emits_link(), self.is_build_script())
+                    },
+                );
+                let local_only = unsupported_codegen
                     || primary_package
                     || ((self.produces_cdylib() || self.produces_staticlib())
                         && self.link_options.iter().any(|option| {
                             // A search path or library argument can select a
                             // different native input under the same spelling.
                             (option.starts_with("link-arg=") || option.starts_with("link-args="))
-                                && option != "link-arg=-fuse-ld=mold"
+                                && option != MOLD_LINK_ARG
                         }))
                     || self.has_bundled_static_lib()
                     || !matches!(self.link_input_files(), Ok(files) if files.is_empty())
@@ -656,10 +787,8 @@ impl ParsedRustcArgs {
     /// `crate-type = ["lib", "cdylib"]` links in the same rustc run that
     /// produces the cacheable rlib.
     #[must_use]
-    fn invokes_the_linker(&self) -> bool {
-        self.crate_types
-            .iter()
-            .any(|kind| matches!(kind.as_str(), "proc-macro" | "dylib" | "cdylib" | "bin"))
+    pub(crate) fn invokes_the_linker(&self) -> bool {
+        self.crate_types.iter().any(|kind| linked_image(kind))
     }
 
     /// Whether the invocation produces an artifact stow can restore: every
@@ -750,64 +879,35 @@ impl ParsedRustcArgs {
         self.emit.is_empty() || self.emit.contains("link")
     }
 
-    /// Whether this invocation produces sibling sidecar artifacts that stow
-    /// does not capture and materialize (`.dwo`/`.dwp` on Linux/ELF, loose
-    /// `.rcgu.o` or `.dSYM` for linked Apple images with debuginfo, Windows
-    /// `dylib` import libraries `.dll.lib`/`.dll.exp`/`.dll.a`, or MSVC `.pdb`
-    /// files for linked images with debuginfo) (`stow#1880`).
+    /// A rustc rlib contains the same codegen units rustc leaves beside
+    /// it for unpacked debug information. Metadata and linked images do not.
     #[must_use]
-    pub fn uncacheable_sidecar_reason(&self, target: &str) -> Option<UncachedReason> {
+    pub fn can_restore_debug_files(&self, host: &str) -> bool {
+        let target = self.target.as_deref().unwrap_or(host);
+        self.emits_link()
+            && self
+                .debug_outputs(target)
+                .archived(self.crate_types.iter().map(String::as_str))
+    }
+
+    fn debug_outputs<'a>(&'a self, target: &'a str) -> DebugOutputs<'a> {
+        DebugOutputs {
+            target,
+            split: self.effective_split_debuginfo(target),
+            requested: !matches!(self.debuginfo.as_deref(), None | Some("0" | "none")),
+            stripped: matches!(self.strip.as_deref(), Some("debuginfo" | "symbols")),
+        }
+    }
+
+    /// Identify auxiliary outputs the cache cannot materialize.
+    #[must_use]
+    pub fn uncacheable_sidecar_reason(&self, host: &str) -> Option<UncachedReason> {
         if !self.emits_link() {
             return None;
         }
-        let effective_target = self.target.as_deref().unwrap_or(target);
-        let split = self.effective_split_debuginfo(effective_target);
-        let is_apple = effective_target.contains("-apple-");
-        let is_windows = effective_target.contains("-windows-");
-        let is_msvc = effective_target.ends_with("-msvc");
-
-        if is_windows {
-            if self.produces_dylib() || self.produces_cdylib() {
-                return Some(UncachedReason::UncapturedSidecar(
-                    "windows-dylib-import-lib".to_owned(),
-                ));
-            }
-            if is_msvc
-                && self.invokes_the_linker()
-                && self.debuginfo_enabled()
-                && matches!(split, "packed" | "unpacked")
-            {
-                return Some(UncachedReason::UncapturedSidecar("msvc-pdb".to_owned()));
-            }
-            if !is_msvc && self.debuginfo_enabled() && matches!(split, "packed" | "unpacked") {
-                return Some(UncachedReason::UncapturedSidecar(format!(
-                    "split-debuginfo={split}"
-                )));
-            }
-            return None;
-        }
-
-        if is_apple {
-            if self.invokes_the_linker()
-                && self.debuginfo_enabled()
-                && matches!(split, "packed" | "unpacked")
-            {
-                let label = if split == "packed" {
-                    "apple-dsym"
-                } else {
-                    "apple-split-debuginfo-unpacked"
-                };
-                return Some(UncachedReason::UncapturedSidecar(label.to_owned()));
-            }
-            return None;
-        }
-
-        if matches!(split, "unpacked" | "packed") {
-            return Some(UncachedReason::UncapturedSidecar(format!(
-                "split-debuginfo={split}"
-            )));
-        }
-        None
+        let target = self.target.as_deref().unwrap_or(host);
+        self.debug_outputs(target)
+            .missing(self.crate_types.iter().map(String::as_str))
     }
 
     /// Whether any `--crate-type` is `proc-macro`.
@@ -4834,11 +4934,11 @@ libfoo.d: src/lib.rs\n\
             ParsedRustcArgs::parse(&args(&argv)).expect("parse")
         };
 
-        // Linux: -C split-debuginfo=unpacked / packed produces uncaptured .dwo/.dwp.
-        for mode in ["unpacked", "packed"] {
+        // A linked image or a packed layout cannot use rlib restoration.
+        for (kind, mode) in [("dylib", "unpacked"), ("lib", "packed")] {
             let parsed = parse_with(&[
                 "--crate-type",
-                "lib",
+                kind,
                 "-C",
                 "debuginfo=2",
                 "-C",
@@ -4864,6 +4964,12 @@ libfoo.d: src/lib.rs\n\
         ]);
         assert!(matches!(
             mac_rlib.unit_class(Ok(test_source()), false, "aarch64-apple-darwin"),
+            UnitClass::Keyed { .. }
+        ));
+
+        assert!(mac_rlib.can_restore_debug_files("x86_64-unknown-linux-gnu"));
+        assert!(matches!(
+            mac_rlib.unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu"),
             UnitClass::Keyed { .. }
         ));
 

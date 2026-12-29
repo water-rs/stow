@@ -91,7 +91,7 @@ fn dev_task_ids_over_a_dependency_chain_keep_their_published_shapes() {
 #[test]
 fn dev_compile_keys_keep_their_published_values() {
     let profile = dev_profile();
-    let key = compute_compile_key(&CompileKeyInputs {
+    let mut inputs = CompileKeyInputs {
         crate_name: "itoa",
         crate_version: "1.0.15",
         target: "x86_64-unknown-linux-gnu",
@@ -114,9 +114,23 @@ fn dev_compile_keys_keep_their_published_values() {
         git_source: None,
         path_source: None,
         extra_codegen: &[],
-    })
-    .unwrap();
+        deployment: &stow_types::node_profile::DeploymentTargets::EMPTY,
+    };
+    let key = compute_compile_key(&inputs).unwrap();
     assert_eq!(key, GOLDEN_COMPILE_KEY);
+    let deployment = |value: &str| {
+        stow_types::node_profile::DeploymentTargets::read(|k| {
+            (k == "MACOSX_DEPLOYMENT_TARGET").then(|| Some(value.to_owned()))
+        })
+        .unwrap()
+    };
+    let first = deployment("12.0");
+    let second = deployment("12.1");
+    inputs.deployment = &first;
+    let configured = compute_compile_key(&inputs).unwrap();
+    assert_ne!(configured, key);
+    inputs.deployment = &second;
+    assert_ne!(configured, compute_compile_key(&inputs).unwrap());
 }
 
 const GOLDEN_TARGET_LEAF: &str = "itoa-1.2.3-d53d18c23212ea7b6300594bb89bce60218f6eff2b9d628b8cc42d3e79bbd5ab-x86_64_unknown_linux_gnu-1.91.1-dff949149c544832f5c9c33f5d66d9580315b37862ddea7df01ba2c678d988f0d";
@@ -142,7 +156,7 @@ fn another_profile_is_a_different_node() {
     for profile in NodeProfile::ALL {
         for host_side in [false, true] {
             let mut node = identity("itoa", &[], target, host_side);
-            node.profile = profile;
+            node.profile = profile.clone();
             let id = node.task_id(&leaf);
             assert_eq!(id.ends_with(profile.name()), !profile.is_dev(), "{id}");
             assert!(seen.insert(id));
@@ -175,4 +189,199 @@ fn the_profile_survives_the_subgraph_wire() {
         )
         .unwrap();
     assert_eq!(resolved.task_id(0), graph.task_id(0));
+}
+
+#[test]
+fn effective_cargo_settings_separate_nodes_and_all_their_consumers() {
+    use stow_types::node_profile::{CompilerFlag, SplitDebuginfo, UnitSettings};
+    let mut lib = UnitSettings {
+        profile: dev_profile(),
+        codegen_units: None,
+        split_debuginfo: None,
+        rustflags: Vec::new(),
+        deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
+    };
+    let mut script = lib.clone();
+    script.profile.debuginfo = 0;
+    let mut leaf = identity("itoa", &[], "x86_64-unknown-linux-gnu", false);
+    let leaf_digest = DependencyIdentity::from_task_ids(Vec::<&str>::new()).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut parents = std::collections::BTreeSet::new();
+    let mut check = |settings: &UnitSettings, build: &UnitSettings| {
+        let profile = NodeProfile::from_units(
+            false,
+            false,
+            stow_types::public_cache::UnitInvocation::Native,
+            settings.clone(),
+            Some(build.clone()),
+        )
+        .unwrap();
+        let encoded = serde_json::to_vec(&profile).unwrap();
+        leaf.profile = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(leaf.profile, profile);
+        let id = leaf.task_id(&leaf_digest);
+        if ids.is_empty() {
+            assert_eq!(id, GOLDEN_TARGET_LEAF);
+        } else {
+            assert!(id.ends_with("-p"));
+            assert_eq!(id.len(), GOLDEN_TARGET_LEAF.len() + 2);
+        }
+        let digest = DependencyIdentity::from_task_ids([id.as_str()]).unwrap();
+        assert!(ids.insert(id));
+        assert!(parents.insert(digest));
+    };
+    check(&lib, &script);
+    lib.codegen_units = std::num::NonZeroU32::new(16);
+    check(&lib, &script);
+    lib.profile.debuginfo = 1;
+    check(&lib, &script);
+    lib.split_debuginfo = Some(SplitDebuginfo::Unpacked);
+    check(&lib, &script);
+    lib.rustflags.push(CompilerFlag::SymbolManglingV0);
+    check(&lib, &script);
+    lib.rustflags
+        .push(CompilerFlag::Cfg("my_build".to_owned().try_into().unwrap()));
+    check(&lib, &script);
+    script.profile.opt_level = "3".to_owned();
+    check(&lib, &script);
+    lib.profile.opt_level = "3".to_owned();
+    check(&lib, &script);
+    lib.deployment = stow_types::node_profile::DeploymentTargets::read(|key| {
+        (key == "MACOSX_DEPLOYMENT_TARGET").then(|| Some("12.0".to_owned()))
+    })
+    .unwrap();
+    assert!(
+        NodeProfile::from_units(
+            false,
+            false,
+            stow_types::public_cache::UnitInvocation::Native,
+            lib.clone(),
+            Some(script.clone())
+        )
+        .is_err()
+    );
+    script.deployment.clone_from(&lib.deployment);
+    check(&lib, &script);
+}
+
+#[test]
+fn profile_input_rejects_unknown_flags_and_unsafe_overrides() {
+    use stow_types::node_profile::{CompilerFlag, UnitSettings};
+    for name in [
+        "",
+        "feature",
+        "test",
+        "debug_assertions",
+        "target_os",
+        "foo=bar",
+        "-Clinker=bad",
+        "a b",
+        "@file",
+    ] {
+        assert!(CompilerFlag::parse(&["--cfg".into(), name.into()]).is_none());
+    }
+    let args = ["-C", "symbol-mangling-version=v0", "--cfg", "my_build"].map(String::from);
+    let flags = CompilerFlag::parse(&args).unwrap();
+    assert_eq!(
+        flags
+            .iter()
+            .flat_map(CompilerFlag::args)
+            .collect::<Vec<_>>(),
+        args
+    );
+    let options = UnitSettings {
+        profile: dev_profile(),
+        codegen_units: std::num::NonZeroU32::new(4),
+        split_debuginfo: None,
+        rustflags: flags,
+        deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
+    };
+    let profile = NodeProfile::from_units(
+        false,
+        false,
+        stow_types::public_cache::UnitInvocation::Native,
+        options,
+        None,
+    )
+    .unwrap();
+    for (path, value) in [
+        ("/configured/library/codegen_units", serde_json::json!(0)),
+        (
+            "/configured/library/profile/opt_level",
+            serde_json::json!("bad"),
+        ),
+        (
+            "/configured/library/profile/debuginfo",
+            serde_json::json!(3),
+        ),
+        (
+            "/configured/library/rustflags/1/cfg",
+            serde_json::json!("--bad"),
+        ),
+    ] {
+        let mut wire = serde_json::to_value(&profile).unwrap();
+        *wire.pointer_mut(path).unwrap() = value;
+        assert!(serde_json::from_value::<NodeProfile>(wire).is_err());
+    }
+}
+
+#[test]
+fn dispatch_interns_repeated_profiles_without_changing_the_verified_graph() {
+    use stow_types::api::{BuildTaskPayload, DISPATCH_INPUT_LIMIT, TaskSubgraph};
+    use stow_types::node_profile::{CompilerFlag, UnitSettings};
+    use stow_types::public_cache::UnitInvocation;
+    let target = "x86_64-unknown-linux-gnu";
+    let mut graph = vec![node(
+        identity("parent", &[], target, false),
+        (1..=256).collect(),
+    )];
+    for index in 1..=256 {
+        let mut leaf = identity(&format!("leaf-{index}"), &[], target, false);
+        leaf.profile = NodeProfile::from_units(
+            false,
+            false,
+            UnitInvocation::Native,
+            UnitSettings {
+                profile: dev_profile(),
+                codegen_units: std::num::NonZeroU32::new(if index % 2 == 0 { 16 } else { 32 }),
+                split_debuginfo: None,
+                rustflags: vec![CompilerFlag::SymbolManglingV0],
+                deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
+            },
+            None,
+        )
+        .unwrap();
+        graph.push(node(leaf, vec![]));
+    }
+    let graph = ResolvedTaskGraph::resolve(graph).unwrap();
+    let root = &graph.nodes()[0];
+    let task = BuildTaskPayload {
+        task_id: graph.task_id(0).unwrap().to_owned(),
+        attempt: 1,
+        crate_name: root.identity.crate_name.clone(),
+        version: root.identity.version.clone(),
+        features_json: root.identity.features_json.clone(),
+        target: root.identity.target.clone(),
+        rustc_version: root.identity.rustc_version.clone(),
+        preserve_lockfile: false,
+        host_side: false,
+        profile: root.identity.profile.clone(),
+        explicit_spelling: root.explicit_spelling,
+        dependency_subgraph: TaskSubgraph::from_resolved(&graph, 0).unwrap(),
+    };
+    assert!(serde_json::to_vec(&task.dependency_subgraph).unwrap().len() > DISPATCH_INPUT_LIMIT);
+    let wire = task.encode_dispatch_task().unwrap();
+    let decoded: BuildTaskPayload = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded, task);
+    assert_eq!(
+        decoded.verified_dependency_graph().unwrap().task_id(0),
+        Some(task.task_id.as_str())
+    );
+    let mut bad: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    let table = &mut bad["dependency_subgraph"]["c"];
+    assert_eq!(table.as_array().unwrap().len(), 2);
+    table[0][1][0] = table[1][1][0].clone();
+    assert!(serde_json::from_value::<BuildTaskPayload>(bad.clone()).is_err());
+    bad["dependency_subgraph"]["c"][0][1] = serde_json::json!([256]);
+    assert!(serde_json::from_value::<BuildTaskPayload>(bad).is_err());
 }

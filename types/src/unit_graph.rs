@@ -285,6 +285,12 @@ impl<'u> UnitIndex<'u> {
                             &current.key.platform,
                             true,
                         )
+                        // A host program can complete with a signed local
+                        // program claim. A library needs every linked output.
+                        && (current.crate_types.as_slice() == [crate::artifact::RustCrateType::ProcMacro]
+                            || current.profile.effective().is_none_or(|profile| {
+                                profile.library().missing_sidecar(&current.key.platform, &current.crate_types).is_none()
+                            }))
                         && deps.iter().all(|dep| verdicts.get(&dep.key) == Some(&true));
                     verdicts.insert(&current.key, mints);
                     continue;
@@ -413,7 +419,7 @@ fn native_twins<'u>(
         let Some(target) = index.lib(&target_key) else {
             continue;
         };
-        if !same_features(unit, target) || !unit.profile.host_can_share_target(target.profile) {
+        if !same_features(unit, target) || !unit.profile.host_can_share_target(&target.profile) {
             continue;
         }
         if select(unit, twins_shareable(index, unit, target, &mut memo)?) {
@@ -492,7 +498,7 @@ fn deps_pair<'u>(
         || host_dep.key.pkg != target_dep.key.pkg
         || host_dep.key.platform != target_dep.key.platform
         || !same_features(host_dep, target_dep)
-        || !host_dep.profile.host_can_share_target(target_dep.profile)
+        || !host_dep.profile.host_can_share_target(&target_dep.profile)
     {
         return Ok(false);
     }
@@ -743,7 +749,7 @@ fn dedup_shadow_edges<'u>(
             };
             if let Some(target) = index.lib(&target_key)
                 && index.mints(target)
-                && dep_unit.profile.host_can_share_target(target.profile)
+                && dep_unit.profile.host_can_share_target(&target.profile)
                 && same_features(target, dep_unit)
             {
                 shadows.insert(task_node(target)?);
@@ -781,7 +787,7 @@ pub fn task_node(unit: &TaskUnit) -> Result<TaskNode> {
         )?,
         target: unit.key.platform.clone(),
         host_side: unit.key.side == TaskUnitSide::Host,
-        profile: unit.profile,
+        profile: unit.profile.clone(),
     })
 }
 
@@ -800,7 +806,7 @@ pub fn task_identity(
         target: TargetTriple::parse(&node.target)?,
         rustc_version: rustc_version.clone(),
         host_side: node.host_side,
-        profile: node.profile,
+        profile: node.profile.clone(),
     })
 }
 
@@ -871,12 +877,87 @@ mod tests {
     }
 
     #[test]
+    fn configured_profiles_follow_debug_outputs_across_the_dependency_graph() {
+        use crate::artifact::RustCrateType::{Cdylib, Lib, ProcMacro, Staticlib};
+        use crate::node_profile::{
+            DeploymentTargets, NodeProfile,
+            SplitDebuginfo::{Packed, Unpacked},
+            UnitSettings,
+        };
+        use crate::platform::{PanicStrategy, Profile, StripLevel};
+        use crate::public_cache::UnitInvocation;
+
+        let apple = "aarch64-apple-darwin";
+        for (platform, kinds, split, archived, complete, scheduled) in [
+            (PLATFORM, vec![Lib], Packed, false, false, false),
+            (PLATFORM, vec![Lib], Unpacked, true, true, true),
+            (PLATFORM, vec![Lib, Staticlib], Unpacked, true, true, true),
+            (PLATFORM, vec![Lib, Cdylib], Unpacked, false, false, false),
+            (apple, vec![Lib], Unpacked, true, true, true),
+            (apple, vec![ProcMacro], Unpacked, false, false, true),
+            (apple, vec![ProcMacro], Packed, false, false, true),
+        ] {
+            let mut options = UnitSettings {
+                profile: Profile {
+                    opt_level: "0".to_owned(),
+                    debuginfo: 1,
+                    debug_assertions: true,
+                    overflow_checks: true,
+                    panic: PanicStrategy::Unwind,
+                    strip: StripLevel::None,
+                },
+                codegen_units: None,
+                split_debuginfo: Some(split),
+                rustflags: vec![],
+                deployment: DeploymentTargets::EMPTY,
+            };
+            let program = kinds == [ProcMacro];
+            if program {
+                options.profile.strip = StripLevel::Symbols;
+            }
+            assert_eq!(options.archived_debug_files(platform, &kinds), archived);
+            assert_eq!(
+                options.missing_sidecar(platform, &kinds).is_none(),
+                complete
+            );
+            let make = |name, host| {
+                let side = if host {
+                    TaskUnitSide::Host
+                } else {
+                    TaskUnitSide::Target
+                };
+                let mut unit = crates_io_lib(name, "1.0.0", side, &[]);
+                unit.key.platform = platform.to_owned();
+                unit
+            };
+            let shared = make("shared", program);
+            let mut lib = with_lib_deps(make("tuned", program), &[&shared]);
+            lib.profile =
+                NodeProfile::from_units(false, program, UnitInvocation::Native, options, None)
+                    .unwrap();
+            lib.crate_types = kinds;
+            let parent = with_lib_deps(make("consumer", false), &[&lib]);
+            let sibling = with_lib_deps(make("other", program), &[&shared]);
+            let units = [shared, sibling, lib, parent];
+            assert_eq!(
+                super::minting_libs(&units).unwrap(),
+                units[..if scheduled { 4 } else { 2 }]
+                    .iter()
+                    .map(|unit| unit.key.clone())
+                    .collect(),
+                "{platform} {split:?} {:?}",
+                units[2].crate_types
+            );
+        }
+    }
+
+    #[test]
     fn preheat_keeps_the_publishable_branches_of_a_local_library() {
         let rustc = WireRustcVersion::parse("1.100.1").unwrap();
         for profile in crate::node_profile::NodeProfile::ALL {
             let make = |name, version| {
                 let mut unit = crates_io_lib(name, version, TaskUnitSide::Target, &[]);
-                unit.profile = profile;
+                unit.profile = profile.clone();
                 unit.key.platform = "aarch64-unknown-linux-gnu".into();
                 unit
             };
@@ -1259,7 +1340,7 @@ mod tests {
                 },
                 |index| nodes[index].identity.host_side,
                 |index| {
-                    let profile = nodes[index].identity.profile;
+                    let profile = &nodes[index].identity.profile;
                     profile.host_can_share_target(profile)
                 },
                 |index, stack| stack.extend(nodes[index].dependencies.iter().copied()),

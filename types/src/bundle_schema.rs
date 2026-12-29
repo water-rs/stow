@@ -282,7 +282,7 @@ fn malformed_output(file_name: &str) -> BundleSchemaError {
 /// name (rustc's `--crate-name`, a crate identifier), `<metadata>` the
 /// 16-hex `-C metadata`, which the caller then holds to the stable
 /// identity's.
-fn artifact_stem(body: &str, file_name: &str) -> Result<String, BundleSchemaError> {
+pub(crate) fn artifact_stem(body: &str, file_name: &str) -> Result<String, BundleSchemaError> {
     let (name, metadata) = body
         .rsplit_once('-')
         .ok_or_else(|| malformed_output(file_name))?;

@@ -69,6 +69,9 @@ pub struct CapturedRustcArtifact {
     /// The effective rustc profile (`opt-level`, `debuginfo`, …) of this
     /// invocation.
     pub profile: Profile,
+    /// A compiled unit's non-script inputs, before selecting its task
+    /// profile. Observations and already verified downloads have none.
+    pub consumer: Option<crate::upload_plan::ConsumerInputs>,
     /// Cargo's `--out-dir` for this invocation; empty when the unit took
     /// none.
     pub out_dir: PathBuf,
