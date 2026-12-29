@@ -259,12 +259,12 @@ impl StateDb {
         }))
     }
 
-    async fn host_pools(&self, cache_dir: &Path) -> stow_types::error::Result<DbPools> {
+    pub(crate) async fn host_pools(&self, cache_dir: &Path) -> stow_types::error::Result<DbPools> {
         let path = state_db_path(cache_dir);
         open_slot(&self.0.host, &path, || connect_pool(cache_dir)).await
     }
 
-    async fn tier_pools(
+    pub(crate) async fn tier_pools(
         &self,
         cache_dir: &Path,
         tier: CacheTier,

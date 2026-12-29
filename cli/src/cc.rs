@@ -4411,23 +4411,26 @@ async fn record_cc_hit(
     cache_key: &str,
     cache_path: &Path,
 ) -> stow_types::error::Result<()> {
-    let connection = config.tier_db_pool(CacheTier::Local).await?;
+    let db = config
+        .state_db
+        .tier_pools(&config.cache_dir, CacheTier::Local)
+        .await?;
     let stamp: Option<i64> =
         sqlx::query_scalar("SELECT last_accessed_ms FROM cc_cache_entries WHERE cache_key = ?")
             .bind(cache_key)
-            .fetch_optional(&connection)
+            .fetch_optional(&db.read)
             .await?;
     let now = now_millis();
     if let Some(stamp) = stamp {
         if now.saturating_sub(recorded_millis(stamp)) > LRU_STAMP_INTERVAL_MS {
-            touch_cc_cache_entry(&connection, cache_key, now).await?;
+            touch_cc_cache_entry(&db.write, cache_key, now).await?;
         }
     } else {
         let size_bytes = async_fs::metadata(cache_path)
             .await
             .wrap_err_with(|| format!("stat C/C++ object {}", cache_path.display()))?
             .len();
-        upsert_cc_cache_entry(&connection, cache_key, size_bytes, now).await?;
+        upsert_cc_cache_entry(&db.write, cache_key, size_bytes, now).await?;
     }
     Ok(())
 }
@@ -5880,9 +5883,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{DepfileMode, DepfileTarget, ParsedCcInvocation};
-    #[cfg(unix)]
     use crate::config::{StowConfig, VerifyMode};
-    #[cfg(unix)]
     use crate::state_db::CacheTier;
 
     fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
@@ -5943,7 +5944,6 @@ mod tests {
         std::fs::remove_file(output).expect("clean the build output");
     }
 
-    #[cfg(unix)]
     fn test_config(cache_dir: PathBuf) -> StowConfig {
         StowConfig {
             cache: crate::config::CacheLayers::default(),
@@ -6737,6 +6737,24 @@ mod tests {
             depfile.contains(&format!("{}:", object.display())),
             "depfile contents: {depfile}"
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_cc_hit_does_not_wait_for_writer() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let config = test_config(tempdir.path().join("stow-cache"));
+        let pool = config.tier_db_pool(CacheTier::Local).await.unwrap();
+        super::upsert_cc_cache_entry(&pool, "fresh", 1, super::now_millis())
+            .await
+            .unwrap();
+        let _busy = pool.acquire().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::record_cc_hit(&config, "fresh", &config.cc_cache_dir().join("fresh.o")),
+        )
+        .await
+        .expect("a fresh hit waited for the writer")
+        .unwrap();
     }
 
     /// Every store leaves `cc/` inside `artifact_cache_max_bytes`: the
