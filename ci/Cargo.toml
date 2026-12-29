@@ -76,6 +76,9 @@ libc = { version = "0.2.189", default-features = false }
 [target.'cfg(windows)'.dependencies]
 find-msvc-tools = "0.1.9"
 
+[target.'cfg(all(windows, target_env = "msvc"))'.dev-dependencies]
+pdb2 = { version = "0.11.0", default-features = false }
+
 [dev-dependencies]
 url = "2"
 stow-resolver.workspace = true

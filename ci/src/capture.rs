@@ -2519,8 +2519,38 @@ mod tests {
                 next = i + 75;
                 Some((i, text(first, i), text(second, i)))
             })
-            .take(15)
+            .take(4)
             .collect()
+    }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    fn compare_streams(first: &[u8], second: &[u8]) -> Vec<String> {
+        use pdb2::{PDB, StreamIndex};
+        let mut left = PDB::open(std::io::Cursor::new(first)).unwrap();
+        let mut right = PDB::open(std::io::Cursor::new(second)).unwrap();
+        let mut differences = Vec::new();
+        for id in 0..u16::MAX {
+            let bytes = |stream: Result<_, _>| match stream {
+                Ok(Some(s)) => Some(s),
+                Err(pdb2::Error::StreamNotFound(_)) => None,
+                Err(e) => panic!("stream {id}: {e}"),
+                Ok(None) => unreachable!(),
+            };
+            let a = bytes(left.raw_stream(StreamIndex(id)));
+            let b = bytes(right.raw_stream(StreamIndex(id)));
+            let a = a.as_ref().map(|s| s.as_slice());
+            let b = b.as_ref().map(|s| s.as_slice());
+            if a != b {
+                let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+                differences.push(format!(
+                    "stream {id} ({} vs {}), {:?}",
+                    a.len(),
+                    b.len(),
+                    pdb_changes(a, b)
+                ));
+            }
+        }
+        differences
     }
 
     #[cfg(all(windows, target_env = "msvc"))]
@@ -2556,25 +2586,23 @@ mod tests {
             macro_pair(&unit, host)
         };
         let mut previous: Option<Vec<u8>> = None;
+        let mut mismatches = Vec::new();
         for debug in [1, 2] {
             let (pair, image, pdb) = link("native", debug);
             let (other, _, also) = link("explicit", debug);
             std::fs::remove_dir_all(root.path().join(format!("native-{debug}"))).unwrap();
             let (repeated, _, third) = link("native", debug);
-            assert_eq!(pair.image, repeated.image);
-            assert_eq!(
-                pair.debug,
-                repeated.debug,
-                "same link directory: {:?}",
-                pdb_changes(&pdb, &third)
-            );
-            assert_eq!(pair.image, other.image);
-            assert_eq!(
-                pair.debug,
-                other.debug,
-                "different link directories: {:?}",
-                pdb_changes(&pdb, &also)
-            );
+            for (name, peer, bytes) in [("same", repeated, third), ("different", other, also)] {
+                assert_eq!(pair.image, peer.image);
+                if pair.debug != peer.debug {
+                    let differences = compare_streams(&pdb, &bytes);
+                    mismatches.push(format!(
+                        "debug {debug}, {name} directory, {} unequal streams",
+                        differences.len()
+                    ));
+                    mismatches.extend(differences.into_iter().take(10));
+                }
+            }
             if let Some(previous) = previous.as_deref() {
                 assert!(
                     pair.verify("x86_64-pc-windows-msvc", &image, previous)
@@ -2583,6 +2611,7 @@ mod tests {
             }
             previous = Some(pdb);
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[test]
