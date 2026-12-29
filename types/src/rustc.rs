@@ -10,6 +10,8 @@ use target_lexicon::{Architecture, BinaryFormat, Environment, OperatingSystem, T
 
 use crate::platform::{PanicStrategy, Profile, StripLevel};
 
+#[cfg(all(feature = "proc-macro-debug", not(target_arch = "wasm32")))]
+pub mod apple;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod debug_files;
 #[cfg(all(feature = "proc-macro-debug", not(target_arch = "wasm32")))]

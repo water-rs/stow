@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Component, Path};
 
+use object::macho;
 use object::read::archive::ArchiveFile;
 use object::read::macho::LoadCommandVariant;
 use object::{Architecture, BinaryFormat, Object, ObjectKind};
@@ -130,7 +131,10 @@ pub fn apple_objects<'a>(image_name: &str, image: &'a [u8]) -> Result<BTreeSet<&
     else {
         return Err(stow_error!("expected a Mach-O proc macro"));
     };
-    if file.architecture() != Architecture::Aarch64 || file.kind() != ObjectKind::Dynamic {
+    if file.architecture() != Architecture::Aarch64
+        || file.kind() != ObjectKind::Dynamic
+        || !super::apple::verify_platform(&file, image_name, macho::PLATFORM_MACOS)?
+    {
         return Err(stow_error!("wrong proc-macro image for Apple host"));
     }
     let mut commands = file
@@ -205,8 +209,12 @@ fn unpack_objects<'a>(
             return Err(stow_error!("unexpected macro object {name}"));
         }
         let data = member.data(debug).wrap_err("read macro debug object")?;
-        let object = object::File::parse(data).wrap_err("parse macro debug object")?;
-        if object.format() != BinaryFormat::MachO
+        let object::File::MachO64(object) =
+            object::File::parse(data).wrap_err("parse macro debug object")?
+        else {
+            return Err(stow_error!("expected a Mach-O debug object for {name}"));
+        };
+        if !super::apple::verify_platform(&object, name, macho::PLATFORM_MACOS)?
             || object.architecture() != Architecture::Aarch64
             || object.kind() != ObjectKind::Relocatable
         {

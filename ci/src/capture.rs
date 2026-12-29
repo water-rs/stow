@@ -2454,7 +2454,26 @@ mod tests {
                     stow_types::rustc::cargo_default_split_debuginfo(host)
                 ));
                 crate::mock_compile::emit("rustc".as_ref(), &unit, host).unwrap();
-                let (pair, _, _) = macro_pair(&unit, host);
+                let (pair, image, _) = macro_pair(&unit, host);
+                if host.ends_with("-apple-darwin") {
+                    use crate::object_arch::{gnu_archive, macho_object_with_platform};
+                    let names = stow_types::rustc::macro_files::apple_objects(
+                        &pair.image.file_name,
+                        &image,
+                    )
+                    .unwrap();
+                    let name = names.first().unwrap();
+                    for tag in [
+                        object::macho::PLATFORM_IOS,
+                        object::macho::PLATFORM_IOSSIMULATOR,
+                    ] {
+                        let foreign =
+                            macho_object_with_platform(object::Architecture::Aarch64, tag);
+                        let archive = gnu_archive(&[(name, &foreign)]);
+                        let err = pair.verify(host, &image, &archive).unwrap_err();
+                        assert!(err.to_string().contains("iOS"), "{err}");
+                    }
+                }
                 (pair.image, pair.debug)
             };
             assert_eq!(link("native"), link("target"));
