@@ -11,34 +11,8 @@ use std::collections::BTreeSet;
 
 use orx_split_vec::{Collection, PinnedVec};
 
-use super::arena::Arena;
+use super::{arena::Arena, index::PackedId};
 use crate::errors::QueueError;
-
-/// Index into the resident node arena. Even if nodes alone filled the
-/// isolate, their indices would fit in three bytes. Snapshot IDs stay u32.
-#[derive(Debug, Clone, Copy, Default)]
-struct NodeId([u8; 3]);
-
-const _: () = assert!(
-    stow_types::do_budgets::ISOLATE_MEMORY_BYTES / stow_types::do_budgets::GRAPH_NODE_BYTES as u64
-        <= 1 << (size_of::<NodeId>() * 8)
-);
-
-impl NodeId {
-    fn new(id: u32) -> Result<Self, QueueError> {
-        let [a, b, c, 0] = id.to_le_bytes() else {
-            return Err(QueueError::Invariant(format!(
-                "edge node index {id} exceeds 24 bits"
-            )));
-        };
-        Ok(Self([a, b, c]))
-    }
-
-    const fn get(self) -> u32 {
-        let [a, b, c] = self.0;
-        u32::from_le_bytes([a, b, c, 0])
-    }
-}
 
 /// Bit of an edge's byte that records the edge is met.
 const MET: u8 = 1 << 7;
@@ -50,7 +24,7 @@ const REBUILD_FLOOR: usize = 8_192;
 #[derive(Debug, Default)]
 pub(super) struct Edges {
     /// Dep node of each edge.
-    dep: Arena<NodeId>,
+    dep: Arena<PackedId>,
     /// The 4-bit mask of unit shapes the edge requires, with
     /// [`MET`] set once the dep's published shapes cover it.
     flags: Arena<u8>,
@@ -58,7 +32,7 @@ pub(super) struct Edges {
     /// nodes past the end have no CSR entries.
     offsets: Arena<u32>,
     /// Owners of the edges onto each dep, grouped by dep.
-    owners: Arena<NodeId>,
+    owners: Arena<PackedId>,
     /// `(dep, owner)` of every edge pushed since the last rebuild.
     overlay: BTreeSet<(u32, u32)>,
 }
@@ -98,7 +72,7 @@ impl Edges {
     /// Append an edge from a snapshot row; the reverse index is
     /// rebuilt after the load.
     pub(super) fn load(&mut self, dep: u32, flags: u8) -> Result<(), QueueError> {
-        self.dep.push(NodeId::new(dep)?);
+        self.dep.push(PackedId::new(dep)?);
         self.flags.push(flags);
         Ok(())
     }
@@ -178,9 +152,9 @@ impl Edges {
             self.offsets[at] += self.offsets[at - 1];
         }
         self.owners
-            .resize(self.offsets[nodes] as usize, NodeId::default());
+            .resize(self.offsets[nodes] as usize, PackedId::default());
         for (owner, start, len) in spans {
-            let owner = NodeId::new(owner).expect("resident owner fits the node arena");
+            let owner = PackedId::new(owner).expect("resident owner fits the node arena");
             for &dep in self.dep.iter_over(start..start + len) {
                 let slot = &mut self.offsets[dep.get() as usize];
                 self.owners[*slot as usize] = owner;
@@ -213,7 +187,7 @@ impl Edges {
         self.dep.truncate(end);
         self.flags.truncate(end);
         for dep in &mut self.dep {
-            *dep = NodeId::new(remap[dep.get() as usize])
+            *dep = PackedId::new(remap[dep.get() as usize])
                 .expect("compaction retains live dependencies");
         }
         self.overlay.clear();
@@ -221,10 +195,10 @@ impl Edges {
 
     /// Allocated element storage, excluding fragment descriptors and the overlay.
     pub(super) fn array_bytes(&self) -> usize {
-        self.dep.capacity() * size_of::<NodeId>()
+        self.dep.capacity() * size_of::<PackedId>()
             + self.flags.capacity()
             + self.offsets.capacity() * size_of::<u32>()
-            + self.owners.capacity() * size_of::<NodeId>()
+            + self.owners.capacity() * size_of::<PackedId>()
     }
 
     /// Heap bytes of the overlay's B-tree.

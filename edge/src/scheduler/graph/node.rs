@@ -1,4 +1,4 @@
-//! The graph's fixed-size records (stow#878). A node is one 48-byte
+//! The graph's fixed-size records (stow#878). A node is one 44-byte
 //! record in an arena, identified by the 16-byte hash of its task id;
 //! the fields only an unpublished node needs ride a 24-byte [`State`]
 //! slab entry that is freed when the node publishes, and the rare ones
@@ -11,7 +11,7 @@ use stow_types::api::SubmissionSource;
 use stow_types::node_profile::NodeProfile;
 
 use super::IdKey;
-use super::index::PriorityId;
+use super::index::{PackedId, PriorityId};
 use crate::errors::QueueError;
 
 /// Queue status — the graph's lifecycle states. `Published` is a node
@@ -196,8 +196,32 @@ impl Flags {
 /// The marker for a node without a [`State`] entry.
 pub(super) const NO_STATE: u32 = u32::MAX;
 
+/// A signed decision on this node and the result of checking the
+/// dependency closure. The latter is recomputed on load.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Coverage(u8);
+impl Coverage {
+    const LOCAL: u8 = 1;
+    const INCOMPLETE: u8 = 1 << 1;
+    pub(super) const fn new(local: bool) -> Self {
+        Self(if local { Self::LOCAL } else { 0 })
+    }
+    pub(super) const fn local(self) -> bool {
+        self.0 & Self::LOCAL != 0
+    }
+    pub(super) const fn incomplete(self) -> bool {
+        self.0 & Self::INCOMPLETE != 0
+    }
+    pub(super) const fn set_local(&mut self, local: bool) {
+        self.0 = self.0 & !Self::LOCAL | Self::new(local).0;
+    }
+    pub(super) const fn set_incomplete(&mut self, incomplete: bool) {
+        self.0 = self.0 & !Self::INCOMPLETE | if incomplete { Self::INCOMPLETE } else { 0 };
+    }
+}
+
 /// One graph node: its identity, interned, and the counters the gate
-/// reads. 48 bytes.
+/// reads. 44 bytes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Node {
     /// The first 16 bytes of the BLAKE3 hash of the task id — the
@@ -205,9 +229,9 @@ pub(super) struct Node {
     /// bytes) the probe key of the id index. The id string itself is
     /// minted on demand from the interned fields and the digest row.
     pub(super) key: IdKey,
-    pub(super) crate_name: u32,
-    pub(super) version: u32,
-    pub(super) features: u32,
+    pub(super) crate_name: PackedId,
+    pub(super) version: PackedId,
+    pub(super) features: PackedId,
     /// Index into the state slab, [`NO_STATE`] once published.
     pub(super) state: u32,
     /// First forward edge in the edge arrays.
@@ -216,10 +240,7 @@ pub(super) struct Node {
     /// freed once it is published and this reaches zero.
     pub(super) refs: u32,
     pub(super) edges_len: u16,
-    /// Some edge in the dependency closure lacks its required shapes.
-    pub(super) incomplete: bool,
-    /// The signed slice holds evidence for this exact identity.
-    pub(super) local_build: bool,
+    pub(super) coverage: Coverage,
     pub(super) target: u8,
     pub(super) rustc: u8,
     pub(super) status: Status,
@@ -238,7 +259,7 @@ pub(super) struct State {
     pub(super) priority: PriorityId,
 }
 
-const _: () = assert!(size_of::<Node>() == 48, "a node record is 48 bytes");
+const _: () = assert!(size_of::<Node>() == 44, "a node record is 44 bytes");
 const _: () = assert!(size_of::<State>() == 24, "a queue state is 24 bytes");
 
 impl State {

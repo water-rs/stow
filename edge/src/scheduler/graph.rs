@@ -6,8 +6,8 @@
 //! whole structure from a snapshot plus the log tail.
 //!
 //! Layout is sized against the 128 MiB object bound (`target/878-plan.md`
-//! §2): a node is one fixed 48-byte record in an arena, identified by
-//! the 16-byte hash of its task id, its strings interned once as `u32`
+//! §2): a node is one fixed 44-byte record in an arena, identified by
+//! the 16-byte hash of its task id, its strings interned once as three-byte
 //! ids; its task id is never stored but minted from those fields and
 //! the dependency digest, which lives in storage by state slot
 //! (`digests.rs`) and never in memory. The queue state of a node that
@@ -56,7 +56,7 @@ mod vacant;
 use arena::Arena;
 pub use digests::{Digest, DigestSource, Digests, FreshDigest, Reads, Wanted};
 use edges::Edges;
-use index::{Interner, IxTable, Priorities, hash_of};
+use index::{Interner, IxTable, PackedId, Priorities, hash_of};
 /// One bound in-flight claim absent from the active CI run listing (stow#1071).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingBoundClaim {
@@ -71,7 +71,7 @@ pub struct MissingBoundClaim {
 }
 
 pub use node::RunCompletion;
-use node::{Extra, FIRST_ATTEMPT, Flags, Lane, NO_STATE, Node, State, Status};
+use node::{Coverage, Extra, FIRST_ATTEMPT, Flags, Lane, NO_STATE, Node, State, Status};
 pub(super) use occupancy::{Growth, ResidentCounts, Room};
 pub use published::{
     Fetched, PublishedNeeds, PublishedRow, PublishedSource, ReadSource, slice_column,
@@ -937,7 +937,13 @@ fn minted_id(sub: &SubmissionNode) -> String {
 }
 
 /// The identity-index hash of a node's five-field identity.
-fn ident_hash(crate_name: u32, version: u32, features: u32, target: u8, rustc: u8) -> u64 {
+fn ident_hash(
+    crate_name: PackedId,
+    version: PackedId,
+    features: PackedId,
+    target: u8,
+    rustc: u8,
+) -> u64 {
     hash_of(&(crate_name, version, features, target, rustc))
 }
 
@@ -1105,7 +1111,7 @@ impl Graph {
     fn dispatchable(&self, ix: u32) -> bool {
         let node = self.node(ix);
         node.status == Status::Pending
-            && !node.incomplete
+            && !node.coverage.incomplete()
             && !node.flags.blocked()
             && (node.flags.lane() == Lane::Human || self.meets_floor(ix))
     }
@@ -1577,8 +1583,7 @@ impl Graph {
                 .map_err(|_| QueueError::Invariant("edge count overflows u32".into()))?,
             refs: 0,
             edges_len: 0,
-            incomplete: false,
-            local_build: new.local_build,
+            coverage: Coverage::new(new.local_build),
             target,
             rustc,
             status,
@@ -2371,20 +2376,22 @@ impl Graph {
     /// state. This bit is derived, so it never dirties a snapshot span.
     fn refresh_closure(&mut self, ix: u32) {
         let incomplete = self.missing_input(ix);
-        if self.node(ix).incomplete == incomplete {
+        if self.node(ix).coverage.incomplete() == incomplete {
             return;
         }
-        self.nodes[ix as usize].incomplete = incomplete;
+        self.nodes[ix as usize].coverage.set_incomplete(incomplete);
         let mut work = vec![ix];
         while let Some(dep) = work.pop() {
             for owner in self.dependents_of(dep) {
-                if self.node(owner).incomplete == incomplete {
+                if self.node(owner).coverage.incomplete() == incomplete {
                     continue;
                 }
                 // Losing any input closes the gate. Reopening it needs
                 // every path, including other branches of a diamond.
                 if incomplete || !self.missing_input(owner) {
-                    self.nodes[owner as usize].incomplete = incomplete;
+                    self.nodes[owner as usize]
+                        .coverage
+                        .set_incomplete(incomplete);
                     self.refresh_ready(owner);
                     work.push(owner);
                 }
@@ -2393,10 +2400,10 @@ impl Graph {
     }
 
     fn missing_input(&self, ix: u32) -> bool {
-        self.node(ix).local_build
-            || self
-                .edge_range(ix)
-                .any(|edge| !self.edges.met(edge) || self.node(self.edges.dep(edge)).incomplete)
+        self.node(ix).coverage.local()
+            || self.edge_range(ix).any(|edge| {
+                !self.edges.met(edge) || self.node(self.edges.dep(edge)).coverage.incomplete()
+            })
     }
 
     /// Rebuild the reverse edges over the live arena.
@@ -2831,8 +2838,8 @@ impl Graph {
             return 0;
         };
         let local_build = mask & LOCAL_BUILD_MASK != 0;
-        if self.node(ix).local_build != local_build {
-            self.node_mut(ix).local_build = local_build;
+        if self.node(ix).coverage.local() != local_build {
+            self.node_mut(ix).coverage.set_local(local_build);
             self.refresh_closure(ix);
             self.refresh_ready(ix);
         }
@@ -3005,7 +3012,7 @@ impl Graph {
     /// string, and a feature set's string is its canonical list.
     fn closure_disagreement(&self, ix: u32) -> Option<String> {
         use stow_types::feature_sets::{ClosureConflict, ClosureHeld, ClosureKey};
-        let version_of = |id: u32| {
+        let version_of = |id: PackedId| {
             semver::Version::parse(self.intern.at(id))
                 .expect("a stored version was a parsed version at merge")
         };
@@ -6472,13 +6479,21 @@ impl Graph {
     /// over the arenas a load just filled.
     ///
     /// # Errors
-    /// `QueueError::Invariant` when the snapshot's edges disagree with
-    /// its nodes.
+    /// `QueueError::Invariant` when the snapshot's strings or edges disagree
+    /// with its nodes.
     fn rebuild_after_load(&mut self) -> Result<PublishedNeeds, QueueError> {
         let mut needs = PublishedNeeds::default();
         let mut missing_spellings = BTreeSet::new();
         let mut end = 0u32;
         for node in &mut self.nodes {
+            for id in [node.crate_name, node.version, node.features] {
+                if id.get() as usize >= self.intern.len() {
+                    return Err(QueueError::Invariant(format!(
+                        "snapshot node references missing string {}",
+                        id.get()
+                    )));
+                }
+            }
             node.edges_start = end;
             end = end
                 .checked_add(u32::from(node.edges_len))
@@ -7766,7 +7781,12 @@ pub(super) mod tests {
         graph.apply_slice_report(TARGET, RUSTC, None, 1, &[evidence], &[]);
         let mut graph = round_trip(&graph);
         for node in &tree.nodes {
-            assert!(graph.node(graph.node_ix(&node.task_id).unwrap()).incomplete);
+            assert!(
+                graph
+                    .node(graph.node_ix(&node.task_id).unwrap())
+                    .coverage
+                    .incomplete()
+            );
         }
         let pass = graph
             .claim_nodes(&claim_settings(45, 16), 10_000, u32::MAX)
@@ -8465,7 +8485,7 @@ pub(super) mod tests {
             );
             graph.apply_slice_report(TARGET, RUSTC, Some(1), 2, &[], std::slice::from_ref(&row));
             assert_eq!(ready_count(&graph), 1);
-            assert!(!graph.node(ix).local_build);
+            assert!(!graph.node(ix).coverage.local());
         }
     }
 
@@ -9187,8 +9207,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn every_node_string_must_exist_when_the_graph_wakes() {
+        for field in 0..3 {
+            let mut graph = Graph::default();
+            graph.merge(&chain(), 1000).unwrap();
+            let invalid = PackedId::new(u32::try_from(graph.intern.len()).unwrap()).unwrap();
+            let node = &mut graph.nodes[0];
+            *[&mut node.crate_name, &mut node.version, &mut node.features][field] = invalid;
+            assert!(
+                matches!(graph.rebuild_after_load(),Err(QueueError::Invariant(message)) if message.contains("missing string"))
+            );
+        }
+    }
+
+    #[test]
+    fn eligibility_and_closure_bits_change_independently() {
+        for local in [true, false] {
+            for missing in [true, false] {
+                let mut flags = Coverage::new(local);
+                assert!(!flags.incomplete());
+                flags.set_incomplete(missing);
+                assert_eq!(flags.local(), local);
+                flags.set_local(!local);
+                assert_eq!(flags.incomplete(), missing);
+                flags.set_incomplete(!missing);
+                assert_eq!((flags.local(), flags.incomplete()), (!local, !missing));
+            }
+        }
+    }
+
+    #[test]
     fn records_keep_their_sizes() {
-        assert_eq!(size_of::<Node>(), 48);
+        assert_eq!(size_of::<Node>(), 44);
         assert_eq!(size_of::<State>(), 24);
     }
 
@@ -10911,7 +10961,7 @@ pub(super) mod tests {
             accounted / live
         );
         // The head's counts sized both indexes exactly, once.
-        let exact = (live * 8).div_ceil(7) * size_of::<u32>();
+        let exact = (live * 8).div_ceil(7) * size_of::<PackedId>();
         assert_eq!((held.task_id_index, held.identity_index), (exact, exact));
         assert!(
             (580..600).contains(&(edges * 100 / live)),
@@ -11691,7 +11741,7 @@ pub(super) mod tests {
         let b = graph.node_ix(&id("b")).expect("b");
         assert!(graph.node(b).flags.blocked());
         publish(&mut graph, "c");
-        assert!(!graph.node(b).incomplete);
+        assert!(!graph.node(b).coverage.incomplete());
         assert!(!graph.node(b).flags.blocked());
         assert!(graph.dispatchable(b));
         assert_eq!(ready_count(&graph), 1);

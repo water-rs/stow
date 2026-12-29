@@ -1,12 +1,51 @@
-//! The graph's lookup structures: an open-addressing index of `u32`
+//! The graph's lookup structures: an open-addressing index of packed
 //! ids and the string interner built on it. Both store ids only — the
 //! caller owns the keys and hands the table a hash and an equality, so
 //! a key is never held twice (stow#878).
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// A free slot.
-const EMPTY: u32 = u32::MAX;
+use crate::errors::QueueError;
+
+/// A resident index, ordered by its numeric value. The wire representation
+/// stays u32. Probe tables use the last value for their vacant slots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct PackedId([u8; 3]);
+
+const EMPTY: PackedId = PackedId([u8::MAX; 3]);
+
+// A node or priority alone costs at least eight bytes. A distinct interned
+// string needs a four-byte end, a slot and at least one byte of text (only
+// the empty string can cost less). Leave room for the vacant-slot marker.
+const _: () = {
+    use stow_types::do_budgets::{GRAPH_NODE_BYTES, ISOLATE_MEMORY_BYTES};
+    assert!(GRAPH_NODE_BYTES >= size_of::<i64>());
+    let minimum = size_of::<u32>() + size_of::<PackedId>() + 1;
+    assert!(minimum <= size_of::<i64>());
+    assert!(ISOLATE_MEMORY_BYTES / (minimum as u64) + 1 < EMPTY.get() as u64);
+};
+
+impl PackedId {
+    pub(super) fn new(id: u32) -> Result<Self, QueueError> {
+        let [0, a, b, c] = id.to_be_bytes() else {
+            return Err(QueueError::Invariant(format!(
+                "resident index {id} exceeds 24 bits"
+            )));
+        };
+        Ok(Self([a, b, c]))
+    }
+
+    pub(super) const fn get(self) -> u32 {
+        let [a, b, c] = self.0;
+        u32::from_be_bytes([0, a, b, c])
+    }
+
+    pub(super) fn slot(id: u32) -> Self {
+        let packed = Self::new(id).expect("resident slot fits");
+        assert_ne!(packed, EMPTY, "slot collides with the vacant marker");
+        packed
+    }
+}
 
 /// The hash the interner and the identity index probe with.
 pub(super) fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
@@ -27,7 +66,7 @@ const fn slots_for(entries: usize) -> usize {
     if slots < MIN_SLOTS { MIN_SLOTS } else { slots }
 }
 
-/// An open-addressing multimap from a hash to `u32` ids: linear
+/// An open-addressing multimap from a hash to packed ids: linear
 /// probing over a slot array of any length kept at most seven eighths
 /// full. A hash maps to its first slot by range reduction (its low 32
 /// bits scaled by the length, Lemire's fastrange), so the length is
@@ -39,7 +78,7 @@ const fn slots_for(entries: usize) -> usize {
 /// so the two are never resident together.
 #[derive(Debug, Default)]
 pub(super) struct IxTable {
-    slots: Vec<u32>,
+    slots: Vec<PackedId>,
     used: usize,
 }
 
@@ -68,7 +107,6 @@ impl IxTable {
     /// Insert `id` under `hash`; ids arrive in order, `0, 1, 2, ...`.
     /// `rehash` recomputes the hash of an id already held, for growth.
     pub(super) fn insert(&mut self, hash: u64, id: u32, rehash: impl Fn(u32) -> u64) {
-        debug_assert_ne!(id, EMPTY, "the free-slot marker is not an id");
         debug_assert_eq!(id as usize, self.used, "ids are inserted in order");
         if (self.used + 1) * 8 > self.slots.len() * LOAD_EIGHTHS {
             // A quarter more room than the ids held now, so a stream of
@@ -90,13 +128,13 @@ impl IxTable {
         while self.slots[at] != EMPTY {
             at = next_slot(at, self.slots.len());
         }
-        self.slots[at] = id;
+        self.slots[at] = PackedId::slot(id);
         self.used += 1;
     }
 
     /// Heap bytes the slot array holds.
     pub(super) const fn heap_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<u32>()
+        self.slots.capacity() * size_of::<PackedId>()
     }
 }
 
@@ -117,7 +155,7 @@ const fn next_slot(at: usize, len: usize) -> usize {
 
 /// The ids of one probe run.
 pub(super) struct Candidates<'a> {
-    slots: &'a [u32],
+    slots: &'a [PackedId],
     at: usize,
 }
 
@@ -130,7 +168,7 @@ impl Iterator for Candidates<'_> {
             return None;
         }
         self.at = next_slot(self.at, self.slots.len());
-        Some(id)
+        Some(id.get())
     }
 }
 
@@ -178,7 +216,7 @@ impl Priorities {
 
 /// String interner: every repeated string (crate names, versions,
 /// feature lists) is stored once, back to back in one buffer, and
-/// referred to by a `u32` everywhere else.
+/// referred to by a packed ID.
 #[derive(Debug, Default)]
 pub(super) struct Interner {
     text: String,
@@ -198,24 +236,25 @@ impl Interner {
         self.text.len()
     }
 
-    pub(super) fn at(&self, id: u32) -> &str {
-        slice(&self.text, &self.ends, id)
+    pub(super) fn at(&self, id: PackedId) -> &str {
+        slice(&self.text, &self.ends, id.get())
     }
 
-    pub(super) fn get(&self, value: &str) -> Option<u32> {
+    pub(super) fn get(&self, value: &str) -> Option<PackedId> {
         self.table
             .candidates(hash_of(value))
-            .find(|&id| self.at(id) == value)
+            .find(|&id| slice(&self.text, &self.ends, id) == value)
+            .map(PackedId::slot)
     }
 
-    pub(super) fn intern(&mut self, value: &str) -> u32 {
+    pub(super) fn intern(&mut self, value: &str) -> PackedId {
         if let Some(id) = self.get(value) {
             return id;
         }
         let id = self.push(value);
         let Self { text, ends, table } = self;
         table.insert(hash_of(value), id, |held| hash_of(slice(text, ends, held)));
-        id
+        PackedId::slot(id)
     }
 
     fn push(&mut self, value: &str) -> u32 {
@@ -239,7 +278,7 @@ impl Interner {
         profiles.mark_strings(remap);
         for node in &*nodes {
             for id in [node.crate_name, node.version, node.features] {
-                remap[id as usize] = 0;
+                remap[id.get() as usize] = PackedId::default();
             }
         }
 
@@ -255,7 +294,7 @@ impl Interner {
                 }
                 write += end - start;
                 self.ends[kept] = write;
-                *new = u32::try_from(kept).expect("retained string ID fits u32");
+                *new = PackedId::slot(u32::try_from(kept).expect("retained string ID fits u32"));
                 kept += 1;
             }
             start = end;
@@ -265,16 +304,22 @@ impl Interner {
         self.ends.truncate(kept);
         profiles.remap_strings(remap);
         for node in nodes {
-            node.crate_name = remap[node.crate_name as usize];
-            node.version = remap[node.version as usize];
-            node.features = remap[node.features as usize];
+            node.crate_name = remap[node.crate_name.get() as usize];
+            node.version = remap[node.version.get() as usize];
+            node.features = remap[node.features.get() as usize];
         }
         self.index();
     }
 
     /// The strings from `from` on, in id order.
     pub(super) fn iter_from(&self, from: usize) -> impl Iterator<Item = &str> {
-        (from..self.ends.len()).map(|id| self.at(u32::try_from(id).expect("interner ids fit u32")))
+        (from..self.ends.len()).map(|id| {
+            slice(
+                &self.text,
+                &self.ends,
+                u32::try_from(id).expect("interner ids fit u32"),
+            )
+        })
     }
 
     /// Load path: append a string without indexing it; [`Self::index`]
@@ -318,7 +363,23 @@ fn slice<'a>(text: &'a str, ends: &[u32], id: u32) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Interner, IxTable, Priorities};
+    use super::{EMPTY, Interner, IxTable, PackedId, Priorities};
+
+    #[test]
+    fn full_width_slots_preserve_order_and_stop_at_the_vacant_marker() {
+        let ids = [0, 1, 255, 256, 65_535, 65_536, EMPTY.get() - 1];
+        let slots = ids.map(PackedId::slot);
+        assert!(slots.is_sorted());
+        assert_eq!(slots.map(PackedId::get), ids);
+        assert!(slots.iter().all(|&s| s != EMPTY));
+        assert!(PackedId::new(EMPTY.get() + 1).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "slot collides with the vacant marker")]
+    fn the_last_index_is_reserved_in_probe_tables() {
+        PackedId::slot(EMPTY.get());
+    }
 
     #[test]
     fn priority_indexes_survive_growth_and_reuse_exact_values() {
@@ -370,7 +431,7 @@ mod tests {
         let mut table = IxTable::default();
         table.clear_for(1_000);
         assert_eq!(table.slots.len(), 1_143, "one slot per 7/8 of an entry");
-        assert_eq!(table.heap_bytes(), 1_143 * 4);
+        assert_eq!(table.heap_bytes(), 1_143 * 3);
         let start = table.slots.as_ptr();
         for id in 0..1_000 {
             table.insert(hash(id), id, hash);
@@ -385,7 +446,7 @@ mod tests {
         assert!(!table.slots.len().is_power_of_two());
         assert_eq!(
             table.heap_bytes(),
-            table.slots.len() * 4,
+            table.slots.len() * 3,
             "no spare capacity"
         );
         for id in 0..5_000 {
@@ -403,7 +464,10 @@ mod tests {
             intern.index();
             intern.intern(value);
             for (id, held) in intern.iter_from(0).enumerate() {
-                assert_eq!(intern.get(held), Some(u32::try_from(id).unwrap()));
+                assert_eq!(
+                    intern.get(held),
+                    Some(PackedId::slot(u32::try_from(id).unwrap()))
+                );
             }
         }
     }
