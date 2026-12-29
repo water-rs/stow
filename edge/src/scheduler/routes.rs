@@ -246,14 +246,17 @@ pub(super) async fn submit_trees(
         let (mut fit, mut backlogged, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
         let mut held_back = Vec::new();
         for (at, tree) in validated.iter().enumerate() {
-            let lane = backlog::Lane::of(trees[at].source);
+            let lane = backlog::Lane::of(trees[at].source, actor);
             let mut unpublished = Vec::new();
             let growth = graph.merge_growth(tree, &mut base, &mut unpublished)?;
             let queued_ahead = graph.backlog.waits_at_or_above(lane)
                 || held_back.iter().any(|&ahead| ahead <= lane);
             let adds_nothing = growth.nodes == 0 && growth.stateful == 0;
             let repair = actor.is_some()
-                && lane == backlog::Lane::Operations
+                && matches!(
+                    trees[at].source,
+                    stow_types::api::SubmissionSource::Operations { .. }
+                )
                 && growth.nodes == 0
                 && !growth.strengthens;
             if adds_nothing || ((!queued_ahead || repair) && room.take(settings, growth).is_ok()) {
@@ -5390,6 +5393,85 @@ mod backlog_tests {
             .await
             .expect("count");
         assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn priority_operations_pass_bulk_only_with_room_and_a_verified_actor() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let roomy = SchedulerSettings::default();
+        let low = SubmissionSource::Operations {
+            priority: queue::REQUEST_PRIORITY - 1,
+        };
+        let high = SubmissionSource::Operations {
+            priority: queue::REQUEST_PRIORITY,
+        };
+        let bulk = chain(low, FIRST_ROW, 1);
+        let project = chain(high, FIRST_ROW + 1, 1);
+        let actor = Some("operations");
+        let waiting = submit_trees(cell, &db, &full(), &[bulk], actor, HOST_NOW_MS)
+            .await
+            .unwrap();
+        assert_eq!(waiting.backlogged, [0]);
+        let unauthenticated = put(cell, &db, &roomy, &[chain(high, FIRST_ROW + 2, 1)]).await;
+        assert_eq!(unauthenticated.backlogged, [0]);
+        let new = submit_trees(cell, &db, &roomy, &[project], actor, HOST_NOW_MS)
+            .await
+            .unwrap();
+        assert_eq!(new.inserted, 1);
+        let tally = backlog::load_tally(&db).await.unwrap();
+        assert_eq!(tally.lane_entries(Lane::Operations), 2);
+        assert_eq!(tally.entries(), 2);
+        assert_eq!(nodes_held(cell), 1);
+    }
+
+    #[tokio::test]
+    async fn priority_operations_keep_fifo_between_human_and_bulk_across_a_cold_wake() {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let actor = Some("operations");
+        let at = HOST_NOW_MS - 1000;
+        let project = SubmissionSource::Operations {
+            priority: queue::REQUEST_PRIORITY,
+        };
+        let bulk = SubmissionSource::Operations {
+            priority: queue::INEXACT_PRIORITY,
+        };
+        let trees = [
+            chain(bulk, FIRST_ROW, 1),
+            chain(project, FIRST_ROW + 1, 1),
+            chain(SubmissionSource::HumanRequest, FIRST_ROW + 2, 1),
+            chain(project, FIRST_ROW + 3, 1),
+        ];
+        let waiting = submit_trees(cell, &db, &full(), &trees[..3], actor, at)
+            .await
+            .unwrap();
+        assert_eq!(waiting.backlogged, [0, 1, 2]);
+        let roomy = SchedulerSettings::default();
+        let last = submit_trees(cell, &db, &roomy, &trees[3..], actor, HOST_NOW_MS)
+            .await
+            .unwrap();
+        assert_eq!(last.backlogged, [0]);
+        assert_eq!(admit_backlog(cell, &db, &full()).await.unwrap(), 0);
+        let (restored, _) = store::restore(&db, u64::MAX).await.unwrap();
+        assert_eq!(restored.backlog.lane_entries(Lane::PriorityOperations), 2);
+        let head = backlog::head(&db, Lane::PriorityOperations).await.unwrap();
+        assert_eq!(head.tree, trees[1]);
+        assert_eq!(head.actor.as_deref(), actor);
+        assert_eq!(head.submitted_ms, at);
+        let replay = GraphCell::default();
+        let active = replay.install(restored);
+        assert_eq!(admit_backlog(active, &db, &roomy).await.unwrap(), 4);
+        assert_eq!(
+            log_sources(&db).await,
+            [2, 1, 3, 0].map(|k| (trees[k].source, trees[k].nodes[0].task_id.clone()))
+        );
+        assert_eq!(
+            backlog::load_tally(&db).await.unwrap(),
+            backlog::Tally::default()
+        );
     }
 
     /// A tree stored in several parts is admitted whole or not at all.

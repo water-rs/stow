@@ -21,40 +21,63 @@ use crate::errors::QueueError;
 
 /// The `store_meta` key of one lane's entry count.
 fn entries_key(lane: Lane) -> String {
-    format!("backlog_entries_{}", lane.index())
+    format!("backlog_entries_{}", lane.column())
 }
 
 /// The `store_meta` key of the bytes the table holds.
 const BYTES_KEY: &str = "backlog_bytes";
 
-/// The entry points in admission order: a request from stow.waterui.dev
-/// first, then operations, the CLI's misses and last preheat. The
-/// discriminant is the `lane` column.
+/// Declaration order is admission order. The SQL values are independent
+/// so a new lane never changes a stored entry or counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lane {
-    /// A Turnstile-admitted human request.
-    Human = 0,
-    /// An operations submission.
-    Operations = 1,
-    /// The CLI: a cache miss or an inexact hit.
-    Cli = 2,
-    /// A preheat tree.
-    Preheat = 3,
+    Human,
+    PriorityOperations,
+    Operations,
+    Cli,
+    Preheat,
 }
 
 impl Lane {
-    /// Every lane, in admission order.
-    pub const ALL: [Self; 4] = [Self::Human, Self::Operations, Self::Cli, Self::Preheat];
+    pub const ALL: [Self; 5] = [
+        Self::Human,
+        Self::PriorityOperations,
+        Self::Operations,
+        Self::Cli,
+        Self::Preheat,
+    ];
 
-    /// The lane a submission's entry point queues under.
-    #[must_use]
-    pub const fn of(source: SubmissionSource) -> Self {
+    /// Stable identifiers shared by the backlog table and its counters.
+    const fn column(self) -> i64 {
+        match self {
+            Self::Human => 0,
+            Self::Operations => 1,
+            Self::Cli => 2,
+            Self::Preheat => 3,
+            Self::PriorityOperations => 4,
+        }
+    }
+
+    /// The trusted caller sets the priority. Use the request priority
+    /// as the boundary without spending the human admission budget.
+    pub(super) const fn of(source: SubmissionSource, actor: Option<&str>) -> Self {
         match source {
             SubmissionSource::HumanRequest => Self::Human,
+            SubmissionSource::Operations { priority }
+                if actor.is_some() && priority >= super::queue::REQUEST_PRIORITY =>
+            {
+                Self::PriorityOperations
+            }
             SubmissionSource::Operations { .. } => Self::Operations,
             SubmissionSource::CacheMiss | SubmissionSource::InexactHit => Self::Cli,
             SubmissionSource::Preheat => Self::Preheat,
         }
+    }
+
+    /// Every operations tree can wait in the ordinary FIFO. Only the
+    /// priority FIFO requires a verified actor and sufficient priority.
+    fn accepts(self, source: SubmissionSource, actor: Option<&str>) -> bool {
+        self == Self::of(source, None) || self == Self::of(source, actor)
     }
 
     const fn index(self) -> usize {
@@ -66,7 +89,7 @@ impl Lane {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tally {
     /// Entries per lane, indexed by [`Lane`].
-    entries: [u32; 4],
+    entries: [u32; Lane::ALL.len()],
     /// Bytes of the uncompressed event text, including every part.
     bytes: u64,
 }
@@ -205,7 +228,7 @@ pub async fn push(
     actor: Option<&str>,
     submitted_ms: i64,
 ) -> Result<(), QueueError> {
-    let lane = Lane::of(tree.source);
+    let lane = Lane::of(tree.source, actor);
     let mut bytes = 0u64;
     for event in store::submission_events(tree) {
         let SchedulerEvent::Submit { part, parts, .. } = &event else {
@@ -218,7 +241,7 @@ pub async fn push(
             "INSERT INTO backlog(lane, part, parts, actor, submitted_ms, event) \
              VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(i64::from(lane as u8))
+        .bind(lane.column())
         .bind(i64::from(part))
         .bind(i64::from(parts))
         .bind(if part == 0 {
@@ -276,7 +299,7 @@ pub async fn head(db: &DurableDb, lane: Lane) -> Result<Entry, QueueError> {
             "SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE lane = ? \
              ORDER BY seq LIMIT 1",
         )
-        .bind(i64::from(lane as u8))
+        .bind(lane.column())
         .fetch_all::<PartRow>()
         .await
         .map_err(|error| QueueError::Sql(format!("backlog head: {error}")))?
@@ -331,8 +354,8 @@ async fn decode(db: &DurableDb, first: PartRow, lane: Lane) -> Result<Entry, Que
             || row.parts != parts
             || i64::from(part) != row.part
             || row.seq != rows[0].seq + i64::from(part)
-            || row.lane != i64::from(lane as u8)
-            || Lane::of(part_source) != lane
+            || row.lane != lane.column()
+            || !lane.accepts(part_source, rows[0].actor.as_deref())
             || (at != 0 && (row.actor.is_some() || !part_roots.is_empty()))
             || row.submitted_ms != rows[0].submitted_ms
         {
@@ -427,7 +450,7 @@ async fn after(db: &DurableDb, cursor: i64) -> Result<Option<Entry>, QueueError>
         else{return Ok(None)};
     let lane = Lane::ALL
         .into_iter()
-        .find(|l| i64::from(*l as u8) == row.lane)
+        .find(|l| l.column() == row.lane)
         .ok_or_else(|| QueueError::Invariant("unknown waiting lane".into()))?;
     decode(db, row, lane).await.map(Some)
 }
@@ -522,5 +545,36 @@ mod codec_tests {
         bytes[0] ^= 1;
         assert!(unpack(&STANDARD.encode(&bytes)).is_err());
         assert!(unpack("{}").is_err());
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+    use crate::scheduler::queue::REQUEST_PRIORITY;
+
+    #[test]
+    fn persisted_lane_numbers_do_not_determine_admission_order() {
+        assert_eq!(Lane::ALL.map(Lane::column), [0, 4, 1, 2, 3]);
+        assert!(Lane::ALL.is_sorted());
+        let project = SubmissionSource::Operations {
+            priority: REQUEST_PRIORITY,
+        };
+        let bulk = SubmissionSource::Operations {
+            priority: REQUEST_PRIORITY - 1,
+        };
+        let actor = Some("operations");
+        assert!(Lane::Operations.accepts(project, actor));
+        assert!(Lane::PriorityOperations.accepts(project, actor));
+        assert!(!Lane::PriorityOperations.accepts(project, None));
+        for source in [
+            bulk,
+            SubmissionSource::Preheat,
+            SubmissionSource::HumanRequest,
+            SubmissionSource::CacheMiss,
+            SubmissionSource::InexactHit,
+        ] {
+            assert!(!Lane::PriorityOperations.accepts(source, actor));
+        }
     }
 }
