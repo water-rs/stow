@@ -1,6 +1,7 @@
 //! Temporary shared-script migration pages. All Cargo resolution stays here.
 use super::{Edge, Output, ScriptReceipt, Table, render};
 use crate::resolve::ResolvePool;
+use crate::script_context::{native_target, unpinned_twins};
 use std::collections::{BTreeMap, BTreeSet};
 use stow_types::{
     api::{
@@ -220,15 +221,6 @@ async fn migrate(
     Ok(row)
 }
 
-/// A script pin connects two units on the same triple. Subgraph resolution
-/// assigns the runner's triple to every host dependency and the root's
-/// target to every target dependency, so a cross build cannot add a pin.
-pub(super) fn native_target(target: &str) -> Result<bool> {
-    let family = stow_types::api::runner_family(target)
-        .ok_or_else(|| stow_error!("no runner family for script migration target {target}"))?;
-    Ok(family.host_triple() == target)
-}
-
 /// A current Cargo projection pins both non-merged twins and merged twins
 /// with a script. A pair it leaves unpinned needs no repair in this exact
 /// dependency context. Only a fresh resolution can prove that absence.
@@ -279,55 +271,6 @@ impl ScriptEvidence {
                 .insert(target.to_owned());
         }
     }
-}
-
-/// Search the root's own dependencies in the verified graph. A twin in
-/// another root, even another occurrence of the same task, cannot supply
-/// an edge here. Keep all matching target slots until checking the edges.
-fn unpinned_twins(graph: &ResolvedTaskGraph, root: usize) -> Vec<(&str, &str)> {
-    let nodes = graph.nodes();
-    let mut targets = BTreeMap::new();
-    let mut hosts = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut stack = nodes[root].dependencies.clone();
-    while let Some(i) = stack.pop() {
-        if !seen.insert(i) {
-            continue;
-        }
-        let node = &nodes[i];
-        let id = &node.identity;
-        let key = (
-            &id.crate_name,
-            &id.version,
-            &id.features_json,
-            &id.target,
-            &id.rustc_version,
-        );
-        if id.host_side {
-            hosts.push((i, key));
-        } else {
-            targets.entry(key).or_insert_with(Vec::new).push(i);
-        }
-        stack.extend(&node.dependencies);
-    }
-    let mut pairs = Vec::new();
-    for (h, key) in hosts {
-        let host = &nodes[h];
-        for &t in targets.get(&key).into_iter().flatten() {
-            if host
-                .identity
-                .profile
-                .host_can_share_target(&nodes[t].identity.profile)
-                && !host.dependencies.contains(&t)
-            {
-                pairs.push((
-                    graph.task_id(h).expect("visited host"),
-                    graph.task_id(t).expect("visited target"),
-                ));
-            }
-        }
-    }
-    pairs
 }
 
 fn record(

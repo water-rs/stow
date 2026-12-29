@@ -39,6 +39,7 @@ mod rollback;
 mod runs;
 mod rust_channel;
 mod scheduler;
+mod script_context;
 mod source_trees;
 #[cfg(test)]
 mod test_server;
