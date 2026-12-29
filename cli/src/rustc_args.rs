@@ -1,7 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use async_process::Command;
 use futures_util::FutureExt;
@@ -83,93 +82,81 @@ pub async fn rustc_host_target(
     vv_host(&rustc_vv(rustc, env).await?)
 }
 
-/// On-disk cache location for a `rustc` probe (`vv` or `sysroot`), keyed by
-/// the resolved executable path, its `(len, mtime)` stamp, and the active
-/// rustup selection context (stow#705). Returns `None` when the environment
-/// carries no cache/home directory or the executable cannot be stat'd.
-fn probe_cache_file(kind: &str, rustc: &OsStr, env: &SessionEnv) -> Option<PathBuf> {
-    let cache_dir = env
-        .var_os("STOW_CACHE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env.home_dir().map(|home| home.join(".stow")))?;
-    let resolved = env.resolve_program(rustc, env.cwd()).ok()?;
-    let metadata = std::fs::metadata(&resolved).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"stow-rustc-probe-v1:");
-    hasher.update(kind.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(resolved.as_os_str().as_encoded_bytes());
-    hasher.update(&[0]);
-    hash_metadata_stamp(&mut hasher, &metadata);
-    for key in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"] {
-        hasher.update(key.as_bytes());
+/// Identical for daemon, script and on-disk queries. A rustup launcher
+/// alone says nothing about the compiler it selects for this directory.
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub struct RustcProbeKey([u8; 32]);
+
+impl RustcProbeKey {
+    pub(crate) async fn resolve(rustc: &OsStr, env: &SessionEnv) -> Option<Self> {
+        let rustc = rustc.to_owned();
+        let env = env.clone();
+        smol::unblock(move || {
+            let resolved = env.resolve_program(&rustc, env.cwd()).ok()?;
+            Self::from_executable(&resolved, &env)
+        })
+        .await
+    }
+
+    pub(crate) fn from_executable(resolved: &Path, env: &SessionEnv) -> Option<Self> {
+        let mut hasher = blake3::Hasher::new_derive_key("stow.rustc-probe.v2");
+        hasher.update(resolved.as_os_str().as_encoded_bytes());
         hasher.update(&[0]);
-        if let Some(value) = env.var_os(key) {
-            hasher.update(&[1]);
-            hasher.update(value.as_encoded_bytes());
-        } else {
+        hasher.update(&crate::toolchain::compiler_probe_stamp(resolved)?);
+        let real = std::fs::canonicalize(resolved).ok()?;
+        let rustup = real.with_file_name(format!("rustup{}", std::env::consts::EXE_SUFFIX));
+        let proxy = match same_file::is_same_file(&rustup, &real) {
+            Ok(same) => same,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return None,
+        };
+        if proxy {
+            // Ask the selector itself, including directory overrides and
+            // custom toolchains. Never execute an unrelated sibling.
+            let mut command = std::process::Command::new(&rustup);
+            command
+                .args(["which", "rustc"])
+                .env_clear()
+                .envs(env.environ().iter().cloned())
+                .current_dir(env.cwd());
+            let output = env.exec_write_gate().output_command(&mut command).ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let selected = Path::new(std::str::from_utf8(&output.stdout).ok()?.trim_end());
+            if !selected.is_absolute() || same_file::is_same_file(selected, resolved).ok()? {
+                return None;
+            }
+            hasher.update(selected.as_os_str().as_encoded_bytes());
+            hasher.update(&[0]);
+            hasher.update(&crate::toolchain::compiler_probe_stamp(selected)?);
+        } else if env.cargo_home().is_some_and(|home| {
+            let bin = home.join("bin");
+            resolved.starts_with(&bin) || real.starts_with(bin)
+        }) {
+            // No verified mapping from this launcher to its compiler.
+            return None;
+        }
+        for key in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"] {
+            hasher.update(key.as_bytes());
+            if let Some(value) = env.var_os(key) {
+                hasher.update(&[1]);
+                hasher.update(value.as_encoded_bytes());
+            }
             hasher.update(&[0]);
         }
-        hasher.update(&[0]);
+        Some(Self(*hasher.finalize().as_bytes()))
     }
-    let rustup_home = env
-        .var_os("RUSTUP_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env.home_dir().map(|home| home.join(".rustup")));
-    if let Some(settings_path) = rustup_home.map(|dir| dir.join("settings.toml"))
-        && let Ok(meta) = std::fs::metadata(&settings_path)
-    {
-        hasher.update(&[1]);
-        hash_metadata_stamp(&mut hasher, &meta);
-    } else {
-        hasher.update(&[0]);
-    }
-    if let Some((toolchain_path, meta)) = nearest_rust_toolchain_file(env.cwd()) {
-        hasher.update(&[1]);
-        hasher.update(toolchain_path.as_os_str().as_encoded_bytes());
-        hasher.update(&[0]);
-        hash_metadata_stamp(&mut hasher, &meta);
-    } else {
-        hasher.update(&[0]);
-    }
-    let digest = hasher.finalize().to_hex();
-    Some(
-        cache_dir
-            .join("probes")
-            .join(format!("{kind}-{digest}.txt")),
-    )
-}
 
-fn hash_metadata_stamp(hasher: &mut blake3::Hasher, metadata: &std::fs::Metadata) {
-    hasher.update(&metadata.len().to_le_bytes());
-    if let Ok(modified) = metadata.modified()
-        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
-    {
-        hasher.update(&duration.as_secs().to_le_bytes());
-        hasher.update(&duration.subsec_nanos().to_le_bytes());
+    fn cache_file(self, kind: &str, env: &SessionEnv) -> Option<PathBuf> {
+        let dir = env
+            .var_os("STOW_CACHE_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env.home_dir().map(|home| home.join(".stow")))?;
+        let digest = blake3::Hash::from_bytes(self.0).to_hex();
+        Some(dir.join("probes").join(format!("{kind}-{digest}.txt")))
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        hasher.update(&metadata.dev().to_le_bytes());
-        hasher.update(&metadata.ino().to_le_bytes());
-    }
-}
-
-fn nearest_rust_toolchain_file(start: &Path) -> Option<(PathBuf, std::fs::Metadata)> {
-    for dir in start.ancestors() {
-        for name in ["rust-toolchain.toml", "rust-toolchain"] {
-            let candidate = dir.join(name);
-            if let Ok(meta) = std::fs::metadata(&candidate)
-                && meta.is_file()
-            {
-                return Some((candidate, meta));
-            }
-        }
-    }
-    None
 }
 
 fn read_probe_cache(path: &Path) -> Option<String> {
@@ -196,9 +183,17 @@ fn write_probe_cache(path: &Path, value: &str) {
 /// session base's facts all come out of this output, so pre-cargo
 /// rustc spawns about rustc itself are exactly `-vV` and `--print
 /// sysroot`, run concurrently. Results are cached on disk by
-/// `(rustc_path, mtime, len)` plus active rustup selection (stow#705).
+/// the launcher and selected compiler (stow#705).
 pub async fn rustc_vv(rustc: &std::ffi::OsStr, env: &SessionEnv) -> Result<String, String> {
-    let cache_path = probe_cache_file("vv", rustc, env);
+    rustc_vv_for_key(rustc, env, RustcProbeKey::resolve(rustc, env).await).await
+}
+
+pub async fn rustc_vv_for_key(
+    rustc: &OsStr,
+    env: &SessionEnv,
+    key: Option<RustcProbeKey>,
+) -> Result<String, String> {
+    let cache_path = key.and_then(|key| key.cache_file("vv", env));
     if let Some(path) = cache_path.as_deref()
         && let Some(cached) = read_probe_cache(path)
     {
@@ -304,7 +299,9 @@ impl BuildRustc {
 }
 
 pub async fn rustc_print(rustc: &OsStr, env: &SessionEnv, kind: &str) -> Result<String, String> {
-    let cache_path = probe_cache_file(kind, rustc, env);
+    let cache_path = RustcProbeKey::resolve(rustc, env)
+        .await
+        .and_then(|key| key.cache_file(kind, env));
     let stdout = if let Some(path) = cache_path.as_deref()
         && let Some(cached) = read_probe_cache(path)
     {
@@ -960,7 +957,7 @@ mod tests {
         );
     }
 
-    /// stow#705: `rustc_vv` caches its output on disk by `(rustc_path, mtime, len)`
+    /// stow#705: `rustc_vv` caches its output on disk by compiler identity
     /// so subsequent builds skip spawning `rustc -vV`, and invalidates when the
     /// binary changes.
     #[tokio::test]
@@ -1007,6 +1004,20 @@ mod tests {
             "second rustc -vV must hit disk cache without spawning rustc"
         );
 
+        let original = std::fs::metadata(&stub).unwrap();
+        let contents = std::fs::read_to_string(&stub)
+            .unwrap()
+            .replace("1.90.0", "1.89.0");
+        std::fs::write(&stub, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stub)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        let rewritten = super::rustc_vv(OsStr::new("rustc"), &env).await.unwrap();
+        assert_eq!(super::vv_release(&rewritten).as_deref(), Ok("1.89.0"));
+
         // Rewrite stub with different content & length -> invalidates cache key.
         std::fs::write(
             &stub,
@@ -1022,7 +1033,7 @@ mod tests {
                 .expect("count")
                 .lines()
                 .count(),
-            2,
+            3,
             "changed rustc binary must re-probe"
         );
     }

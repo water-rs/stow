@@ -98,7 +98,7 @@ const fn is_unix_nanos_settled(ts_nanos: i128, now_nanos: i128) -> bool {
 
 /// Stat stamp keying memoized BLAKE3 hashes of regular files without holding
 /// open file descriptors.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct FileStatKey {
     path: PathBuf,
     #[cfg(unix)]
@@ -331,7 +331,26 @@ impl ToolchainFileHashCache {
     }
 }
 
-fn blake3_file_uncached(path: &Path) -> std::io::Result<[u8; 32]> {
+/// Fast native identity for settled compilers. An executable with fresh
+/// timestamps (or no reliable file index) needs a content digest instead.
+/// The digest is a probe key only and never enters a portable artifact.
+pub fn compiler_probe_stamp(path: &Path) -> Option<[u8; 32]> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    if let Some(stamp) = FileStatKey::settled_from_path(&path).ok()? {
+        serde_json::to_writer(&mut hasher, &stamp).ok()?;
+    } else {
+        if !path.is_file() {
+            return None;
+        }
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update(&[0]);
+        hasher.update(&blake3_file_uncached(&path).ok()?);
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
+pub fn blake3_file_uncached(path: &Path) -> std::io::Result<[u8; 32]> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();

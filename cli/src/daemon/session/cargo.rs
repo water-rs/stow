@@ -18,7 +18,7 @@ use super::facts::BuildFacts;
 use super::invocation::{OutputRoots, RefusalPolicy};
 use super::{Origin, SessionId};
 use crate::config::StowConfig;
-use crate::daemon::table::{SessionTable, ToolchainKey};
+use crate::daemon::table::SessionTable;
 use crate::daemon::wrapper::{BuildEnvironment, InvocationEnv, Request};
 use crate::session_env::SessionEnv;
 use crate::state_db::StateDb;
@@ -478,54 +478,28 @@ fn rustc_of(
     }
 }
 
-/// The toolchain of `rustc` in `env`. The `rustc -vV` answer is kept for
-/// the rustc file's identity and modification time, but only when the
-/// spelling resolves to the toolchain's own rustc: under rustup the proxy
-/// in the cargo home answers for whichever toolchain `env` selects, so its
-/// answer is the environment's.
+/// The session table and the on-disk probes use the same compiler key.
 async fn probe_toolchain(
     rustc: &OsStr,
     workspace_wrapper: Option<PathBuf>,
     env: &SessionEnv,
     table: &SessionTable,
 ) -> Result<BuildToolchain, String> {
-    let key = toolchain_key(rustc, env).await;
-    let remembered = match &key {
-        Some(key) => table.toolchain_probe(key.clone()).await,
+    let key = rustc_args::RustcProbeKey::resolve(rustc, env).await;
+    let remembered = match key {
+        Some(key) => table.toolchain_probe(key).await,
         None => None,
     };
     let vv = if let Some(vv) = remembered {
         vv
     } else {
-        let vv = std::sync::Arc::new(rustc_args::rustc_vv(rustc, env).await?);
+        let vv = std::sync::Arc::new(rustc_args::rustc_vv_for_key(rustc, env, key).await?);
         if let Some(key) = key {
             table.remember_toolchain_probe(key, std::sync::Arc::clone(&vv));
         }
         vv
     };
     BuildToolchain::for_opener(rustc, workspace_wrapper, &vv, env).await
-}
-
-/// What a remembered `rustc -vV` is keyed by, when it may be remembered.
-async fn toolchain_key(rustc: &OsStr, env: &SessionEnv) -> Option<ToolchainKey> {
-    let rustc = rustc.to_owned();
-    let env = env.clone();
-    tokio::task::spawn_blocking(move || {
-        let path = env.resolve_program(&rustc, env.cwd()).ok()?;
-        // A rustup proxy lives in the cargo home's `bin`.
-        if env
-            .cargo_home()
-            .is_none_or(|home| path.starts_with(home.join("bin")))
-        {
-            return None;
-        }
-        let file = same_file::Handle::from_path(&path).ok()?;
-        let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
-        Some(ToolchainKey::new(file, modified))
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// The directories the build's compiler outputs live under, from the
@@ -614,6 +588,72 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{session_variables, target_directory};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stable_proxy_does_not_pin_the_selected_rustc() {
+        use std::fs;
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rustup = root.join("rustup");
+        let proxy = root.join("rustc");
+        let selection = root.join("selection");
+        let probes = root.join("calls");
+        let first = root.join("one");
+        let second = root.join("two");
+        fs::write(
+            &rustup,
+            include_str!("../../../tests/fixtures/rustup-probe.sh"),
+        )
+        .unwrap();
+        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::hard_link(&rustup, &proxy).unwrap();
+        fs::write(&first, b"1.90.0\n").unwrap();
+        fs::write(&second, b"1.91.0\n").unwrap();
+        let select = |path: &Path| {
+            let mut file = fs::File::create(&selection).unwrap();
+            writeln!(file, "{}", path.display()).unwrap();
+        };
+        select(&first);
+        let env = crate::session_env::SessionEnv::for_tests([
+            ("PATH", root.as_os_str()),
+            ("STOW_CACHE_DIR", root.as_os_str()),
+            ("SELECTION", selection.as_os_str()),
+            ("PROBES", probes.as_os_str()),
+        ]);
+        let table = super::SessionTable::start();
+        let rustc = proxy.as_os_str();
+        let open = || super::probe_toolchain(rustc, None, &env, &table);
+        let print = || crate::rustc_args::rustc_sysroot(rustc, &env);
+        let link_dir = root.join("elsewhere");
+        fs::create_dir(&link_dir).unwrap();
+        let link = link_dir.join("rustc");
+        std::os::unix::fs::symlink(&proxy, &link).unwrap();
+        let link_key = || crate::rustc_args::RustcProbeKey::from_executable(&link, &env).unwrap();
+        let original_key = link_key();
+        assert_eq!(open().await.unwrap().release(), "1.90.0");
+        assert_eq!(open().await.unwrap().release(), "1.90.0");
+        assert_eq!(print().await.unwrap(), first);
+        assert_eq!(print().await.unwrap(), first);
+        assert_eq!(fs::read_to_string(&probes).unwrap().lines().count(), 2);
+        select(&second);
+        assert_ne!(link_key(), original_key);
+        assert_eq!(open().await.unwrap().release(), "1.91.0");
+        assert_eq!(print().await.unwrap(), second);
+        let modified = second.metadata().unwrap().modified().unwrap();
+        fs::write(&second, b"1.92.0\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(open().await.unwrap().release(), "1.92.0");
+        assert_eq!(fs::read_to_string(&probes).unwrap().lines().count(), 5);
+    }
 
     #[test]
     fn a_units_output_directory_names_its_target_directory_in_either_layout() {
