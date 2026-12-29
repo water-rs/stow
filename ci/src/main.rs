@@ -268,7 +268,7 @@ async fn build_one(
         &report.artifacts,
         &report.consumed,
         &dependency_task_ids,
-        task.profile,
+        task.profile.clone(),
         &report.programs,
     )
     .await?;
@@ -1168,7 +1168,7 @@ mod tests {
                 version: a.version.clone(),
                 features_json: a.features_json.clone(),
                 host_side: false,
-                profile: a.profile,
+                profile: a.profile.clone(),
                 keys_apart: false,
                 deps: Vec::new(),
             });

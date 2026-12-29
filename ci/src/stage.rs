@@ -408,6 +408,21 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
                 object_arch::check(&bytes, &output.bundle_file.file_name, expected)
                     .wrap_err_with(|| format!("artifact {}", artifact.oci_reference))?;
             }
+            // The client restores loose debug objects from the rlib.
+            // Prove the archive has them while its verified bytes are here.
+            if output.bundle_file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
+                && artifact.node_profile.effective().is_some_and(|profile| {
+                    profile
+                        .library()
+                        .archived_debug_files(artifact.target.as_str(), &artifact.crate_types)
+                })
+            {
+                stow_types::rustc::debug_files::unpacked(
+                    &output.bundle_file.file_name,
+                    &bytes,
+                    artifact.target.as_str(),
+                )?;
+            }
             if output_conflict.is_none()
                 && artifact.kind != stow_types::artifact::ArtifactKind::BuildScript
                 && let Some(path_sha256) =
@@ -1194,6 +1209,74 @@ mod tests {
                 error.contains(expected_needle),
                 "names the offending machine or platform ({target}): {error}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_profile_requires_its_own_unpacked_debug_files() {
+        use crate::object_arch::{gnu_archive, relocatable_object};
+        use object::{Architecture, BinaryFormat};
+        use stow_types::node_profile::{
+            DeploymentTargets, NodeProfile, SplitDebuginfo, UnitSettings,
+        };
+        use stow_types::public_cache::UnitInvocation;
+
+        let object = relocatable_object(BinaryFormat::Elf, Architecture::X86_64);
+        let unit = "demo-0123456789abcdef.demo.0123456789abcdef-cgu.0.rcgu.o";
+        let dwarf = "demo-0123456789abcdef.demo.0123456789abcdef-cgu.0.rcgu.dwo";
+        let foreign = "other-0123456789abcdef.other.0123456789abcdef-cgu.0.rcgu.o";
+        for (members, expected) in [
+            (vec!["native.o"], Some("no codegen units")),
+            (vec![foreign], Some("unexpected codegen unit")),
+            (vec![unit], Some("missing or unexpected DWARF")),
+            (vec![unit, dwarf, dwarf], Some("empty or duplicate")),
+            (vec![unit, dwarf], None),
+        ] {
+            let bytes = gnu_archive(
+                &members
+                    .iter()
+                    .map(|&name| (name, object.as_slice()))
+                    .collect::<Vec<_>>(),
+            );
+            let source = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let file = "libdemo-0123456789abcdef.rlib";
+            let path = source.path().join(file);
+            std::fs::write(&path, &bytes).unwrap();
+            let mut artifact = planned(path, &bytes);
+            artifact.outputs[0].bundle_file.file_name = file.to_owned();
+            artifact.profile.debuginfo = 1;
+            let settings = UnitSettings {
+                profile: artifact.profile.clone(),
+                codegen_units: None,
+                split_debuginfo: Some(SplitDebuginfo::Unpacked),
+                rustflags: vec![],
+                deployment: DeploymentTargets::EMPTY,
+            };
+            let mut target = task();
+            target.profile =
+                NodeProfile::from_units(false, false, UnitInvocation::Native, settings, None)
+                    .unwrap();
+            artifact.node_profile = target.profile.clone();
+            write_build_output(
+                dir.path(),
+                &target,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
+            let output = read_build_output(dir.path()).await;
+            if let Some(message) = expected {
+                let error = output
+                    .err()
+                    .expect("incomplete archive accepted")
+                    .to_string();
+                assert!(error.contains(message), "{members:?}: {error}");
+            } else {
+                assert_eq!(output.unwrap().plan.len(), 1);
+            }
         }
     }
 

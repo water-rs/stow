@@ -643,7 +643,35 @@ pub async fn phase_unit_graphs(
         None
     };
     // The query answers from the task's own cargo home, not the runner's.
-    let env = stow_cli::SessionEnv::of_this_process()?.with_var("CARGO_HOME", cargo_home);
+    let rustflags = phase_rustflags(
+        &stow_types::wrapper::task_rustflags(task),
+        task.target.as_str(),
+    );
+    // The sandbox starts with a clean environment. The graph query must
+    // not inherit an encoded override that would silently win over RUSTFLAGS.
+    let env = stow_cli::SessionEnv::new(
+        std::env::vars_os()
+            .filter(|(key, _)| {
+                key != "CARGO_ENCODED_RUSTFLAGS"
+                    && !key.to_str().is_some_and(|key| {
+                        stow_types::env_name::matching(
+                            key,
+                            &stow_types::node_profile::DeploymentTargets::NAMES,
+                        )
+                        .is_some()
+                    })
+            })
+            .collect(),
+        std::env::current_dir()?,
+    )
+    .with_var("CARGO_HOME", cargo_home)
+    .with_var("RUSTFLAGS", &rustflags);
+    let env = task
+        .profile
+        .deployment()
+        .iter()
+        .fold(env, |env, (name, value)| env.with_var(name, value));
+
     let mut graphs = Vec::new();
     for &phase in cargo_phases(cargo_subcommand) {
         let mut invocations = std::collections::VecDeque::from(phase_invocations(task).to_vec());
@@ -911,7 +939,7 @@ fn assert_native_sharing_verdicts(
         }
         let cargo_shared = origin == twin_origin;
         let predicate_shared =
-            unit.profile.host_can_share_target(twin.profile) && !kept_apart.contains(&unit.key);
+            unit.profile.host_can_share_target(&twin.profile) && !kept_apart.contains(&unit.key);
         if cargo_shared != predicate_shared {
             return Err(stow_types::stow_error!(
                 "cargo {} the `{}` {} host/target twin pair but the sharing predicate {} — a probe input the builder does not model disagreed",
@@ -1200,11 +1228,7 @@ async fn compile_task(
         artifacts: staged,
     } = mode.consumption(task, &unit_graphs).await?;
 
-    let rustflags = match std::env::var("RUSTFLAGS") {
-        Ok(flags) => flags,
-        Err(std::env::VarError::NotPresent) => String::new(),
-        Err(error) => return Err(stow_types::stow_error!("read RUSTFLAGS: {error}")),
-    };
+    let rustflags = stow_types::wrapper::task_rustflags(task);
 
     let capture_wrapper = std::env::current_exe().map_err(|error| {
         stow_types::stow_error!("resolve current stow-build executable: {error}")
@@ -1637,6 +1661,7 @@ async fn run_phase(
         .args(args)
         .envs(invocation.environment())
         .envs(invocation.host_library_env(task)?)
+        .envs(task.profile.deployment().iter())
         .env("LANG", phase.probe_locale())
         .env("RUSTUP_TOOLCHAIN", run_toolchain(task))
         .env("RUSTFLAGS", rustflags)
@@ -1809,6 +1834,12 @@ impl CargoInvocation {
 /// differently per spelling, so it publishes the target-side shapes of
 /// both (stow#736).
 fn phase_invocations(task: &BuildTaskPayload) -> &'static [CargoInvocation] {
+    if let Some(settings) = task.profile.effective() {
+        return match settings.invocation() {
+            stow_types::public_cache::UnitInvocation::Native => &[CargoInvocation::Native],
+            stow_types::public_cache::UnitInvocation::Target => &[CargoInvocation::Explicit],
+        };
+    }
     let runs_both_spellings = task.host_side
         || (task.explicit_spelling == stow_types::public_cache::ExplicitSpelling::KeysApart
             && stow_types::api::runner_family(task.target.as_str())
@@ -2607,11 +2638,6 @@ fn create_dir_all_sync(path: &Path) -> stow_types::error::Result<()> {
         .map_err(|error| stow_types::stow_error!("create directory {}: {error}", path.display()))
 }
 
-/// The link option a linux-gnu task's units link with: mold, pinned by
-/// the builder rather than observed from whatever linker the runner image
-/// ships. The compile key records it, and the workflow installs mold.
-const PINNED_LINK_ARG_RUSTFLAGS: &str = "-C link-arg=-fuse-ld=mold";
-
 /// Consumer flags and the Linux GNU linker pin for one Cargo phase.
 ///
 /// The pin rides `RUSTFLAGS` because that is how a consumer gets it —
@@ -2629,9 +2655,9 @@ fn phase_rustflags(task_rustflags: &str, target: &str) -> String {
         return task_rustflags.to_owned();
     }
     if task_rustflags.is_empty() {
-        return PINNED_LINK_ARG_RUSTFLAGS.to_owned();
+        return format!("-C {}", stow_types::rustc::MOLD_LINK_ARG);
     }
-    format!("{task_rustflags} {PINNED_LINK_ARG_RUSTFLAGS}")
+    format!("{task_rustflags} -C {}", stow_types::rustc::MOLD_LINK_ARG)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4053,7 +4079,7 @@ mod tests {
             host_side: false,
             keys_apart: false,
             deps: Vec::new(),
-            profile: task.profile,
+            profile: task.profile.clone(),
         }]);
         let release = serde_json::json!({"name":"serde","vers":"1.0.229","yanked":true,
             "deps":[{"name":"serde_core","req":"=1.0.229","kind":"normal","optional":false}]})

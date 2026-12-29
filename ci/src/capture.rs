@@ -99,6 +99,9 @@ pub async fn run_rustc_capture_wrapper(
             // never into a `-L native=` path (stow#431).
             parsed.build_script_out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
             parsed.cargo_bin_name = std::env::var_os("CARGO_BIN_NAME").is_some();
+            parsed.deployment = stow_types::node_profile::DeploymentTargets::read(|name| {
+                std::env::var_os(name).map(|v| v.into_string().ok())
+            })?;
             parsed
         }
         Err(error) if error.contains("missing --crate-name") => {
@@ -432,8 +435,14 @@ fn prepare_output_args(
         let profile = stow_types::public_cache::normalized_cache_profile(parsed)?;
         args.push(format!("-Cdebuginfo={}", profile.debuginfo).into());
         args.push(format!("-Cstrip={}", profile.strip).into());
-        let split = stow_types::rustc::cargo_default_split_debuginfo(target);
-        args.push(format!("-Csplit-debuginfo={split}").into());
+        if !parsed
+            .extra_codegen
+            .iter()
+            .any(|option| option.starts_with("-C split-debuginfo="))
+        {
+            let split = stow_types::rustc::cargo_default_split_debuginfo(target);
+            args.push(format!("-Csplit-debuginfo={split}").into());
+        }
     }
     if let Some(dir) = parsed.out_dir.as_deref() {
         args.push(stow_types::rustc::compiler_output_remap(dir));
@@ -641,6 +650,7 @@ async fn consumed_capture_record(
         target_dir: std::env::var_os("CARGO_TARGET_DIR").map_or_else(PathBuf::new, PathBuf::from),
         build_script_out_dir: std::env::var_os("OUT_DIR").map(PathBuf::from),
         outputs,
+        consumer: None,
         restorable: false,
         consumed: true,
         invocation: None,
@@ -743,6 +753,7 @@ fn observed_capture_record(
         target_dir: std::env::var_os("CARGO_TARGET_DIR").map_or_else(PathBuf::new, PathBuf::from),
         build_script_out_dir: std::env::var_os("OUT_DIR").map(PathBuf::from),
         outputs: Vec::new(),
+        consumer: None,
         restorable: false,
         consumed: false,
         // The collector stamps this at drain — the sandbox payload never
@@ -784,33 +795,24 @@ async fn replay_rustc_output(output: &async_process::Output) -> stow_types::erro
     .await
 }
 
-/// A published node is a dev-profile build with no cfg of its own, no
-/// extra codegen and no `embed-metadata`; the CLI's semantic match
-/// relies on exactly that to prove a stand-in against its key
-/// (stow#1047). An invocation outside it must not be published.
-/// `target` is the triple the unit is keyed under, against which the
-/// cargo-default options are judged.
-fn ensure_publishable_shape(
+/// Separate Cargo and project arguments from the owning script's
+/// directives. The scanner checks them against the task that owns this
+/// capture, and the publisher reconstructs the key independently.
+fn consumer_inputs(
     parsed: &ParsedRustcArgs,
     target: &str,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<stow_types::upload_plan::ConsumerInputs> {
     let build_script = match parsed.build_script_out_dir.as_deref() {
         Some(dir) => stow_types::upload_plan::BuildScriptInputs::from_directives(
             &stow_types::native_capture::read_build_script_directives(&parsed.crate_name, dir)?,
         ),
         None => stow_types::upload_plan::BuildScriptInputs::default(),
     };
-    let consumer = stow_types::upload_plan::ConsumerInputs::of(parsed, &build_script, target);
-    if !consumer.is_publishable_shape() {
-        return Err(stow_types::stow_error!(
-            "`{}` was invoked with cfgs {:?}, extra codegen {:?} or embed-metadata {:?} no published node may carry",
-            parsed.crate_name,
-            consumer.cfgs,
-            consumer.extra_codegen,
-            consumer.embed_metadata,
-        ));
-    }
-    Ok(())
+    Ok(stow_types::upload_plan::ConsumerInputs::of(
+        parsed,
+        &build_script,
+        target,
+    ))
 }
 
 async fn prepare_stable_rustc_invocation(
@@ -866,7 +868,6 @@ async fn prepare_stable_rustc_invocation(
             original_parsed.input_path,
         ));
     };
-    ensure_publishable_shape(original_parsed, &effective_target)?;
     let identity = stable_unit_identity_for_package(
         original_parsed,
         &package_name,
@@ -907,6 +908,9 @@ async fn prepare_stable_rustc_invocation(
         .build_script_out_dir
         .clone_from(&original_parsed.build_script_out_dir);
     rewritten_parsed.cargo_bin_name = original_parsed.cargo_bin_name;
+    rewritten_parsed
+        .deployment
+        .clone_from(&original_parsed.deployment);
     Ok((rewritten_args, rewritten_parsed, identity, effective_target))
 }
 
@@ -1349,6 +1353,10 @@ async fn build_capture_record(
         target_dir: std::env::var_os("CARGO_TARGET_DIR").map_or_else(PathBuf::new, PathBuf::from),
         build_script_out_dir: std::env::var_os("OUT_DIR").map(PathBuf::from),
         outputs,
+        consumer: Some(consumer_inputs(
+            parsed,
+            parsed.target.as_deref().unwrap_or(host),
+        )?),
         restorable: true,
         consumed: false,
         // The collector stamps this at drain — the sandbox payload never
@@ -1356,7 +1364,12 @@ async fn build_capture_record(
         invocation: None,
         compile_millis,
         package: registry_identity.map(|(package, _)| package),
-        nonrelocatable_program,
+        // A host program with uncaptured debug files has the same
+        // consumer contract as a manifest-relative one. Only its
+        // local-program evidence may leave the build.
+        nonrelocatable_program: nonrelocatable_program
+            || ((parsed.is_proc_macro() || parsed.is_build_script())
+                && parsed.uncacheable_sidecar_reason(host).is_some()),
         native: None,
         native_archives: std::collections::BTreeMap::new(),
         env_deps,
@@ -1981,6 +1994,7 @@ mod tests {
             unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
+            deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
             virtual_path_remaps: Vec::new(),
@@ -2317,6 +2331,7 @@ mod tests {
             unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
+            deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
             virtual_path_remaps: Vec::new(),
@@ -2708,6 +2723,7 @@ mod tests {
             target_dir,
             build_script_out_dir: None,
             outputs: Vec::new(),
+            consumer: Some(stow_types::upload_plan::ConsumerInputs::stock()),
             restorable: true,
             consumed: false,
             invocation: None,
@@ -2873,11 +2889,17 @@ mod tests {
         let parsed = ParsedRustcArgs::parse(&argv).expect("parse");
         assert_eq!(parsed.target, None);
 
-        super::ensure_publishable_shape(&parsed, "aarch64-apple-darwin")
-            .expect("the apple default is not extra codegen");
-        let error = super::ensure_publishable_shape(&parsed, "x86_64-unknown-linux-gnu")
-            .expect_err("`unpacked` is not the Linux default");
-        assert!(error.to_string().contains("extra codegen"), "{error}");
+        let under = |target| {
+            super::consumer_inputs(&parsed, target)
+                .unwrap()
+                .matches_node(
+                    &stow_types::node_profile::NodeProfile::Dev,
+                    parsed.emits_link(),
+                    parsed.is_build_script(),
+                )
+        };
+        assert!(under("aarch64-apple-darwin"));
+        assert!(!under("x86_64-unknown-linux-gnu"));
     }
 
     /// A build script cargo's build-unit layout compiles without

@@ -18,9 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use stow_types::api::BuildTaskPayload;
-use stow_types::public_cache::{
-    UnitInvocation, UnitKind, UnitShape, UnitSide, required_unit_shapes,
-};
+use stow_types::public_cache::{UnitInvocation, UnitKind, UnitShape, UnitSide};
 use stow_types::unit_graph::{TaskUnit, TaskUnitKind};
 
 use crate::task::{self, CargoSubcommand};
@@ -220,11 +218,9 @@ fn script_clause(graph_label: &str) -> String {
 fn library_shapes(task: &BuildTaskPayload) -> stow_types::error::Result<Vec<UnitShape>> {
     let invocation =
         UnitInvocation::for_task(task.target.as_str(), task::runner_host_triple(task)?);
-    Ok(required_unit_shapes(
-        task.host_side,
-        invocation,
-        task.explicit_spelling,
-    ))
+    Ok(task
+        .profile
+        .required_shapes(task.host_side, invocation, task.explicit_spelling))
 }
 
 /// The build-script compile units `own`'s run-build-script edge reaches in
