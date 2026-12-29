@@ -3154,8 +3154,15 @@ mod tests {
         std::fs::create_dir_all(&out_dir).expect("create out dir");
 
         let mut stable = parsed_lib("demo", out_dir, "-47d1962f861b84d6");
-        let generated = tempdir.path().join("generated");
-        std::fs::create_dir(&generated).unwrap();
+        let script = tempdir.path().join("build/demo/47d1962f861b84d6");
+        let generated = script.join("out");
+        std::fs::create_dir_all(&generated).unwrap();
+        std::fs::create_dir(script.join("run")).unwrap();
+        std::fs::write(
+            script.join("run/stdout"),
+            b"cargo::rerun-if-changed=build.rs\n",
+        )
+        .unwrap();
         stable.build_script_out_dir = Some(generated.clone());
         let source = tempdir.path().join("lib.rs");
         std::fs::write(&source, r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));"#).unwrap();

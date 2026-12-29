@@ -2520,6 +2520,15 @@ fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
                 md_host_units, 1,
                 "{label}: one host md task unit in the wrapper graph"
             );
+            for unit in units.iter().filter(|unit| {
+                unit.name == "md" && unit.key.kind == stow_types::unit_graph::TaskUnitKind::Lib
+            }) {
+                assert_eq!(
+                    unit.profile,
+                    stow_types::node_profile::NodeProfile::Dev,
+                    "{label}: Cargo's native sharing decision preserves the default identity"
+                );
+            }
             let edges = stow_types::unit_graph::self_twin_edges(&units).expect("sharing predicate");
             if *label == "o3" {
                 assert_eq!(

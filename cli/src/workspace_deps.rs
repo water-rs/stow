@@ -1580,6 +1580,14 @@ fn unit_node_profiles_and_features(
     }
     Ok((profiles, features))
 }
+
+/// Cargo probes for a native target twin before hashing resolved dependencies
+/// in `traverse_and_share`. A later split on dependencies does not undo the
+/// host unit's promoted debug setting.
+fn native_twin_key<'a>(unit: &'a Unit<'a>) -> (&'a str, &'a str, &'a [&'a str]) {
+    (unit.pkg_id, unit.mode, &unit.features)
+}
+
 /// Cargo's run-custom-build profile describes the environment passed to
 /// the script, not its compiler settings. Follow the run edge to the
 /// executable that Cargo actually built for this library.
@@ -1588,6 +1596,7 @@ fn task_unit_profile(
     unit: &Unit<'_>,
     host: bool,
     native: bool,
+    target_twin: Option<&Unit<'_>>,
     host_triple: &str,
     inputs: Option<&ProjectInputs>,
 ) -> stow_types::error::Result<Option<NodeProfile>> {
@@ -1642,9 +1651,11 @@ fn task_unit_profile(
         Some("release" | "bench") => true,
         _ => NodeProfile::of(&library.profile).is_some_and(|profile| profile.is_release()),
     };
+    let host_only =
+        host && target_twin.map(settings).transpose()?.flatten().as_ref() != Some(&library);
     NodeProfile::from_units(
         release,
-        host,
+        host_only,
         if native {
             stow_types::public_cache::UnitInvocation::Native
         } else {
@@ -1706,6 +1717,17 @@ fn unit_graph_task_units(
     // kind splits: build-script compile units are always host, and run
     // units stay interior on the host side either way.
     let native = target.is_none();
+    let targets: BTreeMap<_, _> = graph
+        .units
+        .iter()
+        .zip(&sides)
+        .filter(|(unit, side)| {
+            native
+                && **side & TARGET != 0
+                && unit.target.task_kind(unit.mode) == Some(TaskUnitKind::Lib)
+        })
+        .map(|(unit, _)| (native_twin_key(unit), unit))
+        .collect();
     let mut converted: Vec<Vec<TaskUnit>> = Vec::with_capacity(graph.units.len());
     for (index, unit) in graph.units.iter().enumerate() {
         let Some(kind) = unit.target.task_kind(unit.mode) else {
@@ -1729,6 +1751,7 @@ fn unit_graph_task_units(
                 unit,
                 sides[index] == HOST,
                 native,
+                targets.get(&native_twin_key(unit)).copied(),
                 host_triple,
                 inputs,
             )?

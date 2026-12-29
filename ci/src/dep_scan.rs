@@ -170,10 +170,7 @@ fn own_local_scripts(
     task: &BuildTaskPayload,
 ) -> stow_types::error::Result<Vec<LocalScript>> {
     let mut scripts = Vec::new();
-    for captured in captures
-        .iter()
-        .filter(|captured| is_local_script(captured))
-    {
+    for captured in captures.iter().filter(|captured| is_local_script(captured)) {
         let package = package_for_capture(package_index, captured).ok_or_else(|| {
             stow_types::stow_error!(
                 "dep_scan could not attribute nonrelocatable build script {} {} (c_metadata {}) to any package in cargo metadata",

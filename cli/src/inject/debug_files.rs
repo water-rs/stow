@@ -30,6 +30,7 @@ pub(super) async fn restore(
             .to_owned(),
         ArtifactProvenance::Remote => file.file_name.clone(),
     };
+    let provenance = bundle.provenance;
     let source = bundle.output_source_path(file);
     let out = destination
         .parent()
@@ -51,13 +52,23 @@ pub(super) async fn restore(
                 "rlib name {filename} disagrees with crate {crate_name}"
             ));
         }
-        materialize(&out, &filename, &bytes, &target)
+        materialize(&out, &filename, &bytes, &target, provenance)
     })
     .await
 }
 
-fn materialize(out: &Path, filename: &str, bytes: &[u8], target: &str) -> Result<()> {
-    let files = stow_types::rustc::debug_files::unpacked(filename, bytes, target)?;
+fn materialize(
+    out: &Path,
+    filename: &str,
+    bytes: &[u8],
+    target: &str,
+    provenance: ArtifactProvenance,
+) -> Result<()> {
+    use stow_types::rustc::debug_files;
+    let files = match provenance {
+        ArtifactProvenance::Remote => debug_files::unpacked(filename, bytes, target)?,
+        ArtifactProvenance::Local => debug_files::unpacked_local(filename, bytes, target)?,
+    };
     for (name, contents) in files {
         let path = out.join(name);
         let served = serve_output(
@@ -139,16 +150,30 @@ mod tests {
                     .unwrap()
                     .success()
             );
+            let remote = |filename, bytes: &[u8]| {
+                materialize(
+                    &restored,
+                    filename,
+                    bytes,
+                    target,
+                    ArtifactProvenance::Remote,
+                )
+            };
             let mut expected = files(&out);
             let filename = "libunpacked-0d8f40d8d8f7201c.rlib";
             let bytes = expected.remove(filename).unwrap();
             assert!(!expected.is_empty());
             fs::create_dir(&restored).unwrap();
-            materialize(&restored, filename, &bytes, target).unwrap();
+            remote(filename, &bytes).unwrap();
             assert_eq!(files(&restored), expected);
             let (name, data) = expected.first_key_value().unwrap();
             fs::write(restored.join(name), vec![0; data.len()]).unwrap();
-            materialize(&restored, filename, &bytes, target).unwrap();
+            remote(filename, &bytes).unwrap();
+            assert_eq!(files(&restored), expected);
+            let alias = "libunpacked-0123456789abcdef.rlib";
+            assert!(remote(alias, &bytes).is_err());
+            fs::remove_file(restored.join(name)).unwrap();
+            materialize(&restored, alias, &bytes, target, ArtifactProvenance::Local).unwrap();
             assert_eq!(files(&restored), expected);
             let mut invalid = bytes.clone();
             // rustc also lists object names in lib.rmeta-link. Change
@@ -160,12 +185,20 @@ mod tests {
             {
                 invalid[index..index + 3].copy_from_slice(b"../");
             }
-            assert!(materialize(&restored, filename, &invalid, target).is_err());
-            assert!(!out.join(&name[3..]).exists());
+            assert!(remote(filename, &invalid).is_err());
             assert!(
-                materialize(&restored, "libother-0d8f40d8d8f7201c.rlib", &bytes, target).is_err()
+                materialize(
+                    &restored,
+                    alias,
+                    &invalid,
+                    target,
+                    ArtifactProvenance::Local
+                )
+                .is_err()
             );
-            assert!(materialize(&restored, filename, &bytes[..bytes.len() / 2], target).is_err());
+            assert!(!out.join(&name[3..]).exists());
+            assert!(remote("libother-0d8f40d8d8f7201c.rlib", &bytes).is_err());
+            assert!(remote(filename, &bytes[..bytes.len() / 2]).is_err());
             assert_eq!(files(&restored), expected);
         }
     }
