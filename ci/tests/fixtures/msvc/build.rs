@@ -3,35 +3,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-// Show the instance lookup independently of the compiler lookup when the
-// probe fails. These are the installer and default cache locations used by
-// Visual Studio Setup on the hosted Windows image.
-fn instance_diagnostics() -> String {
-    let setup = env::var_os("ProgramFiles(x86)").map(|dir| {
-        Command::new(PathBuf::from(dir).join("Microsoft Visual Studio/Installer/vswhere.exe"))
-            .args(["-property", "installationPath"])
-            .output()
-    });
-    let instances = env::var_os("ProgramData").map(|dir| {
-        fs::read_dir(PathBuf::from(dir).join("Microsoft/VisualStudio/Packages/_Instances"))
-            .and_then(|rows| {
-                rows.map(|row| fs::File::open(row?.path().join("state.json")).map(|_| ()))
-                    .collect::<std::io::Result<Vec<_>>>()
-            })
-    });
-    format!("vswhere: {setup:?}, installer states: {instances:?}")
-}
-
 fn run(command: &mut Command) {
     let output = command
         .output()
         .unwrap_or_else(|error| panic!("run {command:?}: {error}"));
     assert!(
         output.status.success(),
-        "{command:?} failed:\nstderr: {}\nstdout: {}\n{}",
+        "{command:?} failed:\nstderr: {}\nstdout: {}",
         String::from_utf8_lossy(&output.stderr),
         String::from_utf8_lossy(&output.stdout),
-        instance_diagnostics(),
     );
 }
 
@@ -58,12 +38,15 @@ fn main() {
     // does not establish that CMake can locate the installed instance.
     let build = out.join("cmake");
     let name = env::var_os("STOW_PROBE_CMAKE_GENERATOR").expect("host CMake generator");
-    run(Command::new("cmake")
-        .args(["-S", ".", "-B"])
-        .arg(&build)
-        .arg("-G")
-        .arg(name)
-        .args(["-A", "ARM64", "-Thost=x64"]));
+    // Reconfigure the same build tree to exercise the cached selection.
+    for _ in 0..2 {
+        run(Command::new("cmake")
+            .args(["-S", ".", "-B"])
+            .arg(&build)
+            .arg("-G")
+            .arg(&name)
+            .args(["-A", "ARM64", "-Thost=x64"]));
+    }
     run(Command::new("cmake")
         .arg("--build")
         .arg(&build)

@@ -1290,6 +1290,12 @@ async fn compile_task(
     // The grant set below is identical for all phases anyway: the only
     // per-phase path is `CARGO_TARGET_DIR`, and every phase's target dir
     // sits under `run_dir`, which the grant covers.
+    #[cfg(windows)]
+    let msvc = {
+        let target = task.target.clone();
+        smol::unblock(move || MsvcToolchain::resolve(target.as_str())).await?
+    };
+    #[cfg(not(windows))]
     let msvc = MsvcToolchain::resolve(task.target.as_str())?;
     let sandbox = phase_sandbox(&setup, run_dir.path(), &msvc).await?;
     let ipc_endpoint = sandbox
@@ -2444,6 +2450,15 @@ fn toolchain_env_names(target: &str, names: impl Iterator<Item = String>) -> Vec
         .filter(|name| {
             !env_name::eq(name, "CARGO_TARGET_DIR")
                 && (env_name::eq_any(name, EXACT)
+                    || (target.ends_with("-windows-msvc")
+                        && env_name::eq_any(
+                            name,
+                            &[
+                                "CMAKE_GENERATOR",
+                                "CMAKE_GENERATOR_INSTANCE",
+                                "CMAKE_TOOLCHAIN_FILE",
+                            ],
+                        ))
                     || (android && env_name::eq_any(name, ANDROID_ROOT_VARS))
                     || env_name::starts_with_any(name, PREFIXES))
         })
@@ -2564,7 +2579,16 @@ impl MsvcToolchain {
             lookups.push(target);
         }
         let mut env = stow_cli::msvc::developer_environment()?;
-        let mut grants = stow_cli::msvc::toolchain_grants(&lookups)?;
+        let mut grants = stow_cli::msvc::toolchain_grants(&lookups);
+        for (name, path) in &env {
+            if stow_types::env_name::eq(name, "CMAKE_TOOLCHAIN_FILE") {
+                grants.push((
+                    PathBuf::from(path),
+                    Access::READ,
+                    "the host Visual Studio generator instance",
+                ));
+            }
+        }
         // clang-sys loads the host DLL even for ARM64 bindings. The
         // resource headers live beside bin, outside the MSVC search paths.
         if let Some(bin) = resolve_on_path("libclang.dll") {
@@ -4899,9 +4923,21 @@ checksum = "33"
         assert_eq!(
             toolchain_env_names(
                 "x86_64-pc-windows-msvc",
-                ["VisualStudioVersion".to_owned()].into_iter()
+                [
+                    "VisualStudioVersion",
+                    "CMAKE_GENERATOR",
+                    "CMAKE_GENERATOR_INSTANCE",
+                    "CMAKE_TOOLCHAIN_FILE"
+                ]
+                .into_iter()
+                .map(str::to_owned)
             ),
-            ["VisualStudioVersion"]
+            [
+                "VisualStudioVersion",
+                "CMAKE_GENERATOR",
+                "CMAKE_GENERATOR_INSTANCE",
+                "CMAKE_TOOLCHAIN_FILE"
+            ]
         );
     }
 

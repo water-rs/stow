@@ -1214,7 +1214,7 @@ async fn discovered_toolchain_grants(
         .await;
     grants.extend(driver_probe_grants(&drivers, &results));
     #[cfg(windows)]
-    grants.extend(crate::msvc::toolchain_grants(&targets)?);
+    grants.extend(crate::msvc::toolchain_grants(&targets));
     Ok(grants)
 }
 
@@ -1671,6 +1671,19 @@ fn unexecutable_cargo(
     ))
 }
 
+/// Resolve host Setup and install its configuration before collecting grants.
+pub fn prepare_toolchain()
+-> impl Future<Output = stow_types::error::Result<Vec<(OsString, OsString)>>> {
+    #[cfg(windows)]
+    {
+        smol::unblock(toolchain_envs)
+    }
+    #[cfg(not(windows))]
+    {
+        std::future::ready(toolchain_envs())
+    }
+}
+
 /// The variables the sandboxed toolchain needs spelled out, not passed
 /// through: `CARGO_HOME` and `RUSTUP_HOME` are resolved here — same as
 /// the grant computation — so a rustup proxy inside the sandbox never
@@ -1684,7 +1697,7 @@ fn unexecutable_cargo(
 /// # Errors
 ///
 /// `CARGO_HOME` unset — the same check `cargo_home` does everywhere.
-pub fn toolchain_envs() -> stow_types::error::Result<Vec<(OsString, OsString)>> {
+fn toolchain_envs() -> stow_types::error::Result<Vec<(OsString, OsString)>> {
     let mut envs = vec![(
         OsString::from("CARGO_HOME"),
         crate::config::require_cargo_home()?.into_os_string(),
