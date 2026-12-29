@@ -1117,7 +1117,7 @@ impl Graph {
     }
 
     /// Drop a node's entry from `ready` / `ready_macos` alone, whatever
-    /// class it sits in. Call before mutating `priority`.
+    /// class it sits in. Call before changing priority or request time.
     fn remove_from_ready_classes(&mut self, ix: u32) {
         if !self.node(ix).status.has_state() {
             return;
@@ -1169,9 +1169,8 @@ impl Graph {
     }
 
     /// Drop a node's ready-set and deferred-set entries, whatever class it
-    /// sits in. Call before mutating `priority` or `not_before` — the entry
-    /// keys on the operand / `not_before`, so the old key must come out while
-    /// it is still the one it was inserted under.
+    /// sits in. Remove the old key before changing priority, request time
+    /// or the retry deadline.
     fn remove_ready(&mut self, ix: u32) {
         self.remove_from_ready_classes(ix);
         self.remove_from_deferred(ix);
@@ -2076,24 +2075,13 @@ impl Graph {
                 }
                 report.merged += 1;
                 if self.node(ix).status.has_state() {
-                    // A node reached from several entry points takes
-                    // the highest priority; its first-requested instant
-                    // never moves (stow#879). Only touch the node (and
-                    // re-key the ready set when priority changes) if
-                    // either field actually increases.
-                    let cur_downloads = self.state(ix).downloads;
-                    let cur_priority = self.operand_of(ix);
-                    let next_priority = cur_priority.max(priority);
-                    if next_priority != cur_priority {
-                        self.remove_ready(ix);
-                        let priority_id = self.priorities.intern(next_priority);
-                        let state = self.state_mut(ix);
-                        state.downloads = cur_downloads.max(sub.downloads);
-                        state.priority = priority_id;
-                        self.refresh_ready(ix);
-                    } else if sub.downloads > cur_downloads {
-                        self.state_mut(ix).downloads = sub.downloads;
-                    }
+                    self.merge_request(
+                        ix,
+                        now,
+                        priority,
+                        sub.downloads,
+                        self.node(ix).flags.lane(),
+                    );
                 }
                 node_ixs.push(ix);
                 is_fresh.push(false);
@@ -2240,11 +2228,52 @@ impl Graph {
         })
     }
 
-    /// Whether merging a validated tree adds or requeues a node or
-    /// raises its downloads or priority. A no-op resubmission needs no log row.
+    fn changes_rank(&self, ix: u32, requested: i64, priority: i64) -> bool {
+        requested < self.state(ix).first_requested || priority > self.operand_of(ix)
+    }
+
+    /// Admission order can differ from submission order across backlog
+    /// lanes. The oldest request and highest priority belong to the node,
+    /// independently of which tree got room first.
+    fn merge_request(
+        &mut self,
+        ix: u32,
+        requested: i64,
+        priority: i64,
+        downloads: u64,
+        lane: Lane,
+    ) {
+        let saved = *self.state(ix);
+        let change_lane = lane != self.node(ix).flags.lane();
+        if change_lane || self.changes_rank(ix, requested, priority) {
+            self.remove_ready(ix);
+            let reindex = change_lane || requested < saved.first_requested;
+            if reindex {
+                self.index_pending(ix, false);
+            }
+            let priority = self.priorities.intern(priority.max(self.operand_of(ix)));
+            let state = self.state_mut(ix);
+            state.first_requested = requested.min(saved.first_requested);
+            state.priority = priority;
+            state.downloads = downloads.max(saved.downloads);
+            if change_lane {
+                self.node_mut(ix).flags.set_lane(lane);
+            }
+            if reindex {
+                self.index_pending(ix, true);
+            }
+            self.refresh_ready(ix);
+        } else if downloads > saved.downloads {
+            self.state_mut(ix).downloads = downloads;
+        }
+    }
+
+    /// Whether the submit changes the graph, including a request time
+    /// that arrives out of order. Later duplicates need no log row.
     pub(super) fn merge_changes(
         &self,
         validated: &ValidatedSubmission<'_>,
+        now: i64,
         base: &mut impl PublishedSource,
     ) -> Result<bool, QueueError> {
         let ValidatedSubmission { tree, ids, covered } = validated;
@@ -2261,8 +2290,7 @@ impl Graph {
             if !self.node(ix).status.has_state() {
                 continue;
             }
-            let state = self.state(ix);
-            if sub.downloads > state.downloads || self.priorities.at(state.priority) < priority {
+            if sub.downloads > self.state(ix).downloads || self.changes_rank(ix, now, priority) {
                 return Ok(true);
             }
         }
@@ -4056,11 +4084,17 @@ impl Graph {
             if let Some(ix) = self.node_ix(task_id)
                 && self.node(ix).status.has_state()
             {
-                self.touch(ix);
-                let slot = self.node(ix).state;
-                self.demand
-                    .set(slot, self.demand.get(slot).saturating_add(*delta));
+                self.add_demand(ix, *delta);
             }
+        }
+    }
+
+    fn add_demand(&mut self, ix: u32, delta: i64) {
+        if delta != 0 {
+            self.touch(ix);
+            let slot = self.node(ix).state;
+            self.demand
+                .set(slot, self.demand.get(slot).saturating_add(delta));
         }
     }
 
@@ -4239,27 +4273,19 @@ impl Graph {
                 ))
             })?;
         let saved = *self.state(old);
-        let priority = self
-            .priorities
-            .intern(self.operand_of(new).max(self.operand_of(old)));
-        let lane = self.node(old).flags.lane();
-        let slot = self.node(new).state;
-        let demand = self
-            .demand
-            .get(slot)
-            .saturating_add(self.demand.get(self.node(old).state));
-        self.remove_ready(new);
-        self.index_pending(new, false);
-        let state = self.state_mut(new);
-        state.first_requested = state.first_requested.min(saved.first_requested);
-        state.downloads = state.downloads.max(saved.downloads);
-        state.priority = priority;
-        if self.node(new).flags.lane() != Lane::Human {
-            self.node_mut(new).flags.set_lane(lane);
-        }
-        self.demand.set(slot, demand);
-        self.index_pending(new, true);
-        self.refresh_ready(new);
+        let lane = if self.node(new).flags.lane() == Lane::Human {
+            Lane::Human
+        } else {
+            self.node(old).flags.lane()
+        };
+        self.merge_request(
+            new,
+            saved.first_requested,
+            self.operand_of(old),
+            saved.downloads,
+            lane,
+        );
+        self.add_demand(new, self.demand_of(old));
         // No incoming edge can mistake this removal for publication.
         self.publish(old);
         self.maybe_compact();
@@ -11681,6 +11707,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_demand_only_change_reaches_the_next_snapshot() {
+        let mut graph = Graph::default();
+        graph
+            .merge(&single("held", SubmissionSource::CacheMiss), 1000)
+            .unwrap();
+        let ix = graph.node_ix(&id("held")).unwrap();
+        let plan = graph.snapshot_plan();
+        let written: Vec<_> = plan.spans.iter().map(|&span| (span, 1)).collect();
+        graph.snapshot_written(&written, plan.all);
+        graph.add_demand(ix, 0);
+        assert!(graph.dirty.nodes.is_empty());
+        graph.add_demand(ix, 3);
+        assert_eq!(graph.demand_of(ix), 3);
+        assert!(!graph.dirty.nodes.is_empty());
+    }
+
+    #[test]
     fn script_handoff_requires_two_distinct_ordered_exhausted_runs() {
         let (tree, request) = crate::scheduler::drives::script_pair().unwrap();
         let original = request.task_id;
@@ -12285,6 +12328,43 @@ pub(super) mod tests {
         assert_eq!(restored.counts[Status::Free.index()], 0);
         assert_eq!(restored.free_edges, 0);
         assert_eq!(restored.nodes.len(), 0);
+    }
+
+    #[test]
+    fn admitting_an_older_request_rekeys_ready_and_blocked_nodes_without_resetting_a_claim() {
+        let mut graph = Graph::default();
+        let mut older = chain();
+        older.source = SubmissionSource::Preheat;
+        let mut newer = older.clone();
+        newer.source = SubmissionSource::HumanRequest;
+        graph.merge(&newer, 60_000).unwrap();
+        fail(&mut graph, "c");
+        let blocked = graph.node_ix(&id("b")).unwrap();
+        let claimed = single("claimed", SubmissionSource::CacheMiss);
+        graph.merge(&claimed, 60_000).unwrap();
+        assert_eq!(first_claim(&mut graph, 90_000), id("claimed"));
+        let active = graph.node_ix(&id("claimed")).unwrap();
+        let generation = graph.generation_of(active);
+        graph.merge(&older, 1000).unwrap();
+        graph.merge(&claimed, 1000).unwrap();
+        assert_pending_index(&graph);
+        assert_eq!(graph.state(blocked).first_requested, 1000);
+        assert_eq!(graph.operand_of(blocked), queue::REQUEST_PRIORITY);
+        assert!(graph.node(blocked).flags.blocked());
+        assert_eq!(graph.state(active).first_requested, 1000);
+        assert_eq!(graph.node(active).status, Status::Dispatched);
+        assert_eq!(graph.generation_of(active), generation);
+        assert_eq!(graph.dispatch_attempts_of(active), 1);
+        assert_eq!(ready_count(&graph), 0);
+        let fresh = single("fresh", SubmissionSource::CacheMiss);
+        let late = single("late", SubmissionSource::CacheMiss);
+        graph.merge(&fresh, 30_000).unwrap();
+        graph.merge(&late, 60_000).unwrap();
+        graph.merge(&late, 1000).unwrap();
+        assert_eq!(first_claim(&mut graph, 120_000), id("late"));
+        assert_pending_index(&graph);
+        assert_eq!(first_claim(&mut graph, 120_000), id("fresh"));
+        assert_eq!(ready_count(&graph), 0);
     }
 
     #[test]
