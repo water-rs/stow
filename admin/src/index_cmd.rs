@@ -5171,6 +5171,12 @@ mod tests {
         let mut index = slice.index.clone();
         let id = index.local_programs[0].verified_task_id().unwrap();
         assert_eq!(index.row_task_id(&old).unwrap(), id);
+        let mut nested = index.local_programs[0].clone();
+        nested.node.crate_name = CrateName::parse("nested-macro").unwrap();
+        nested.compile_key = "d".repeat(64);
+        nested.c_metadata = CMetadata::parse("d".repeat(16)).unwrap();
+        nested.dependency_task_ids.push(id.clone());
+        index.local_programs.insert(0, nested);
         let mut parent = record_to_index_row(&record("11111111"));
         parent.dependency_task_ids = vec![id];
         let mut downstream = record_to_index_row(&record("22222222"));

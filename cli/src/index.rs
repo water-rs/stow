@@ -1451,11 +1451,9 @@ fn has_output_bindings(index: &ArtifactIndex) -> bool {
         .all(|row| !policy.excludes_row(row))
 }
 
-/// Decode a cached blob. `None` when it carries a foreign
-/// `format_version`, a publish format this build does not read: not
-/// corruption — the caller re-pulls (or, on the read-only path, counts
-/// the slice as absent). Any other decode failure is corrupt cache and is
-/// surfaced.
+/// A cached slice may predate a format or eligibility check. Refuse
+/// its rows and let the fetch path verify a fresh download. Keep the
+/// pointer so a missing tag cannot discard an existing generation.
 async fn decode_cached(
     dir: &Path,
     manifest_digest: String,
@@ -1486,6 +1484,10 @@ async fn decode_cached(
             Ok(Some(verified_slice(manifest_digest, index)))
         }
         Err(stow_types::index::IndexDecodeError::Format { .. }) => Ok(None),
+        Err(error @ stow_types::index::IndexDecodeError::Evidence(_)) => {
+            tracing::warn!(%error, %manifest_digest, "rejecting cached index with inconsistent local build evidence");
+            Ok(None)
+        }
         Err(error) => Err(error).wrap_err("decode cached index slice"),
     }
 }
@@ -2166,6 +2168,54 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn cached_consumer_of_a_local_program_requires_a_verified_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = unindexed_registry(temp.path(), false);
+        let dir = slice_dir(&config, TARGET, RUSTC).unwrap();
+        let mut slice = test_index(vec![test_row("bbbb")]);
+        let mut host = test_row("aaaaaaaaaaaaaaaa");
+        host.crate_name = stow_types::identity::CrateName::parse("local-macro").unwrap();
+        host.unit_shape.side = stow_types::public_cache::UnitSide::Host;
+        let program = stow_types::records::LocalProcMacro {
+            node: slice.row_node(&host),
+            dependency_task_ids: host.dependency_task_ids,
+            dependency_c_metadata_json: host.dependency_c_metadata_json,
+            compile_key: "a".repeat(64),
+            c_metadata: host.c_metadata,
+            unit_shape: host.unit_shape,
+        };
+        slice.rows[0]
+            .dependency_task_ids
+            .push(program.verified_task_id().unwrap());
+        slice.local_programs.push(program);
+        let blob = stow_shim::encode_index(&slice).unwrap();
+        let digest = generation_digest(1);
+        commit_slice(&dir, &digest, blob, 1).await.unwrap();
+
+        assert!(
+            load_cached(&dir, IndexChannel::Live, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let missing = ensure_slice(&config, TARGET, RUSTC).await.unwrap_err();
+        assert!(!missing.is_transport());
+        assert!(missing.to_string().contains("pull manifest"), "{missing}");
+        let previous = read_pointer(&dir).await.unwrap();
+        assert_eq!(previous.as_ref().unwrap().manifest_digest, digest);
+
+        let (next, blob) = generation_slice(2);
+        let index = ArtifactIndex::decode(&blob).unwrap();
+        commit_download(&dir, previous, (blob, next.clone(), index))
+            .await
+            .unwrap()
+            .unwrap();
+        let fetched = ensure_slice(&config, TARGET, RUSTC).await.unwrap();
+        assert_eq!(fetched.manifest_digest, Some(next));
+        assert_eq!(fetched.index.header.generation, 2);
     }
 
     #[tokio::test]
