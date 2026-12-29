@@ -299,7 +299,7 @@ fn wrong_macho_platform(
 
 /// A minimal relocatable object holding one empty `.text` section —
 /// fixtures are built by the tests that need them, never committed.
-#[cfg(test)]
+#[cfg(any(test, feature = "mock-compile"))]
 pub fn relocatable_object(format: object::BinaryFormat, architecture: Architecture) -> Vec<u8> {
     let mut object = object::write::Object::new(format, architecture, object::Endianness::Little);
     let text = object.section_id(object::write::StandardSection::Text);
@@ -309,7 +309,7 @@ pub fn relocatable_object(format: object::BinaryFormat, architecture: Architectu
 
 /// A minimal Mach-O relocatable object tagged with an `LC_BUILD_VERSION`
 /// load command for `platform` (`object::macho::PLATFORM_*`).
-#[cfg(test)]
+#[cfg(any(test, feature = "mock-compile"))]
 pub fn macho_object_with_platform(
     architecture: Architecture,
     platform: macho::Platform,
@@ -355,57 +355,52 @@ pub fn fat_macho(slices: &[(macho::CpuType, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// A GNU `ar` archive holding the named members — written by hand
-/// because no archive-writer crate is in the tree.
-#[cfg(test)]
-pub fn gnu_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
-    // A name too long for the 16-byte header field goes through the `//`
-    // names-table member — each long name one `name/\n` entry — and the
-    // member's header names it by byte offset, `/<offset>`.
-    let mut names_table = Vec::new();
-    let rendered: Vec<String> = members
+#[cfg(any(test, feature = "mock-compile"))]
+fn archive(members: &[(&str, &[u8])], thin: bool) -> Vec<u8> {
+    use ar_archive_writer::{
+        ArchiveKind, DEFAULT_OBJECT_READER, NewArchiveMember, write_archive_to_stream,
+    };
+    let members: Vec<_> = members
         .iter()
-        .map(|(name, _)| {
-            if name.len() < 16 {
-                format!("{name}/")
-            } else {
-                let offset = names_table.len();
-                names_table.extend_from_slice(name.as_bytes());
-                names_table.extend_from_slice(b"/\n");
-                format!("/{offset}")
-            }
+        .map(|(name, data)| {
+            NewArchiveMember::new(*data, &DEFAULT_OBJECT_READER, (*name).to_owned())
         })
         .collect();
-    let mut archive = b"!<arch>\n".to_vec();
-    if !names_table.is_empty() {
-        write_archive_member(&mut archive, "//", &names_table);
-    }
-    for ((_, data), name) in members.iter().zip(&rendered) {
-        write_archive_member(&mut archive, name, data);
-    }
-    archive
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, thin, None)
+        .expect("write fixture archive");
+    bytes.into_inner()
 }
 
-/// Append one `ar` member to `archive`: the 60-byte header — name(16)
-/// mtime(12) uid(6) gid(6) mode(8) size(10), then the `\x60\n` trailer —
-/// then the data, padded to even.
 #[cfg(test)]
-fn write_archive_member(archive: &mut Vec<u8>, name: &str, data: &[u8]) {
-    archive.extend_from_slice(
-        format!(
-            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            name,
-            0,
-            0,
-            0,
-            "100644",
-            data.len()
+pub fn gnu_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+    archive(members, false)
+}
+
+#[cfg(feature = "mock-compile")]
+impl ExpectedArch {
+    /// An unpacked Rust library carries one object per codegen unit and
+    /// on Linux a matching DWARF member. Use the runner's object format.
+    pub fn mock_debug_archive(self, unit: &str) -> Vec<u8> {
+        let object = format!("{unit}.o");
+        self.macho_platform.map_or_else(
+            || {
+                let bytes = relocatable_object(object::BinaryFormat::Elf, self.architecture);
+                archive(
+                    &[(&object, &bytes), (&format!("{unit}.dwo"), &bytes)],
+                    false,
+                )
+            },
+            |platform| {
+                let tag = match platform {
+                    MachOPlatform::MacOs => macho::PLATFORM_MACOS,
+                    MachOPlatform::Ios => macho::PLATFORM_IOS,
+                    MachOPlatform::IosSimulator => macho::PLATFORM_IOSSIMULATOR,
+                };
+                let bytes = macho_object_with_platform(self.architecture, tag);
+                archive(&[(&object, &bytes)], false)
+            },
         )
-        .as_bytes(),
-    );
-    archive.extend_from_slice(data);
-    if data.len() % 2 == 1 {
-        archive.push(b'\n');
     }
 }
 
@@ -555,8 +550,7 @@ mod tests {
 
     #[test]
     fn a_thin_archive_is_refused() {
-        let mut thin = b"!<thin>\n".to_vec();
-        super::write_archive_member(&mut thin, "external.o/", b"");
+        let thin = super::archive(&[("external.o", b"")], true);
         let expected = ExpectedArch::of_triple("aarch64-unknown-linux-gnu").unwrap();
         let error = check(&thin, "libthin.a", expected)
             .expect_err("a thin archive referencing external files must be refused");
