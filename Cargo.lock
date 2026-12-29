@@ -9766,6 +9766,7 @@ dependencies = [
  "axoupdater",
  "base64 0.23.1",
  "blake3",
+ "blocking",
  "cargo-config2",
  "cargo-lock",
  "clap",

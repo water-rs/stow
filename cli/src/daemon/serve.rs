@@ -160,6 +160,7 @@ pub async fn run(
     given_dir: Option<PathBuf>,
     #[cfg(unix)] inherited: Option<Inherited>,
 ) -> Result<()> {
+    crate::build_script_cache::BuildScriptRuntime::configure_blocking_workers()?;
     let logs = SessionLogs::default();
     let (run_dir, log) = blocking({
         let logs = logs.clone();

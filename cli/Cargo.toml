@@ -46,6 +46,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-chrome = "0.7"
 async-process = "2"
 async-fs = "2"
+blocking = { version = "1.7.0", default-features = false }
 futures-lite = "2"
 futures-util = "0.3"
 smol = "2"
