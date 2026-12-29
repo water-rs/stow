@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/water-rs/stow/compare/v0.33.8...v0.34.0) - 2026-12-29
+
+### Added
+
+- *(edge)* share configured profiles across queued nodes and snapshots
+- *(build)* reconstruct and verify configured compiler inputs and debug outputs
+- *(admin)* preheat a pinned project with its locked profiles
+
+### Fixed
+
+- *(edge)* admit authenticated project requests ahead of bulk operations
+- *(build)* verify each MSVC debug database against the exact linked macro
+- *(build)* anchor mock PDB paths independently of the phase directory
+- *(types)* check the Apple platform of every proc macro debug object
+- *(build)* capture and verify proc macro debug files on both sides of publication
+- *(types)* [**breaking**] verify and restore the debug files named by linked proc macros
+- *(build)* isolate task graph profiles from runner overrides
+- *(cli)* [**breaking**] preserve native profile sharing and recover the owning debug objects
+- *(admin)* bound and retry interrupted Rust channel downloads
+
+### Other
+
+- *(edge)* pack resident node fields and graph lookup slots
+- Merge main and retain source evidence for configured units
+- Merge pull request #2481 from water-rs/fix/host-debug-2474
+- *(build)* report the unequal logical streams of repeated PDBs
+- Merge the preheat archive writer for host debug capture
+- *(build)* compare MSVC macro debug outputs across compile directories
+
 ## [0.33.8](https://github.com/water-rs/stow/compare/v0.33.7...v0.33.8) - 2026-12-29
 
 ### Fixed
