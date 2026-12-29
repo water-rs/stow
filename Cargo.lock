@@ -4708,7 +4708,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "heel"
 version = "0.10.9"
-source = "git+https://github.com/May-Agent/heel?branch=main#3d68584716750608b43c953cc510523fc0c118f3"
+source = "git+https://github.com/May-Agent/heel?branch=main#84d7a27998cd556b6d1557ee34c3a3a0dfc42d9d"
 dependencies = [
  "askama 0.12.1",
  "async-channel",
@@ -4751,7 +4751,7 @@ dependencies = [
 [[package]]
 name = "heel-shim"
 version = "0.2.0"
-source = "git+https://github.com/May-Agent/heel?branch=main#3d68584716750608b43c953cc510523fc0c118f3"
+source = "git+https://github.com/May-Agent/heel?branch=main#84d7a27998cd556b6d1557ee34c3a3a0dfc42d9d"
 dependencies = [
  "blocking",
  "clap",
