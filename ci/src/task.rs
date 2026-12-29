@@ -1300,12 +1300,7 @@ async fn compile_task(
     // dir inside it could never run the build scripts it compiles. `run_dir`
     // is held by the returned `BuiltWorkspace` so the scan can still read the
     // outputs.
-    // ld resolves dependency archives to real paths. Give the compiler
-    // the same spelling for its own objects so one -oso_prefix covers both.
-    #[cfg(target_os = "macos")]
-    let run_dir = TempDir::new_in(async_fs::canonicalize(std::env::temp_dir()).await?)?;
-    #[cfg(not(target_os = "macos"))]
-    let run_dir = TempDir::new()?;
+    let run_dir = sandbox_tempdir().await?;
     let (collector, capture_command) = CaptureCollector::channel();
 
     let setup = PhaseSetup {
@@ -1326,6 +1321,12 @@ async fn compile_task(
     // The grant set below is identical for all phases anyway: the only
     // per-phase path is `CARGO_TARGET_DIR`, and every phase's target dir
     // sits under `run_dir`, which the grant covers.
+    #[cfg(windows)]
+    let msvc = {
+        let target = task.target.clone();
+        smol::unblock(move || MsvcToolchain::resolve(target.as_str())).await?
+    };
+    #[cfg(not(windows))]
     let msvc = MsvcToolchain::resolve(task.target.as_str())?;
     let sandbox = phase_sandbox(&setup, run_dir.path(), &msvc).await?;
     let ipc_endpoint = sandbox
@@ -2480,6 +2481,15 @@ fn toolchain_env_names(target: &str, names: impl Iterator<Item = String>) -> Vec
         .filter(|name| {
             !env_name::eq(name, "CARGO_TARGET_DIR")
                 && (env_name::eq_any(name, EXACT)
+                    || (target.ends_with("-windows-msvc")
+                        && env_name::eq_any(
+                            name,
+                            &[
+                                "CMAKE_GENERATOR",
+                                "CMAKE_GENERATOR_INSTANCE",
+                                "CMAKE_TOOLCHAIN_FILE",
+                            ],
+                        ))
                     || (android && env_name::eq_any(name, ANDROID_ROOT_VARS))
                     || env_name::starts_with_any(name, PREFIXES))
         })
@@ -2601,6 +2611,15 @@ impl MsvcToolchain {
         }
         let mut env = stow_cli::msvc::developer_environment()?;
         let mut grants = stow_cli::msvc::toolchain_grants(&lookups);
+        for (name, path) in &env {
+            if stow_types::env_name::eq(name, "CMAKE_TOOLCHAIN_FILE") {
+                grants.push((
+                    PathBuf::from(path),
+                    Access::READ,
+                    "the host Visual Studio generator instance",
+                ));
+            }
+        }
         // clang-sys loads the host DLL even for ARM64 bindings. The
         // resource headers live beside bin, outside the MSVC search paths.
         if let Some(bin) = resolve_on_path("libclang.dll") {
@@ -2816,9 +2835,26 @@ pub fn cargo_subcommand() -> stow_types::error::Result<CargoSubcommand> {
     }
 }
 
+async fn sandbox_tempdir() -> std::io::Result<TempDir> {
+    smol::unblock(|| {
+        let root = std::env::temp_dir();
+        // ld resolves archives to real paths. Use the same spelling for the
+        // compiler's own objects so a single -oso_prefix covers both.
+        #[cfg(target_os = "macos")]
+        let root = root.canonicalize()?;
+        // MSBuild expands short components of its working directory on
+        // startup. Do that on the host, where the user's ancestors are
+        // visible, instead of granting the sandbox access to them.
+        #[cfg(windows)]
+        let root = normpath::PathExt::expand(root.as_path())?;
+        TempDir::new_in(root)
+    })
+    .await
+}
+
 async fn create_workspace_root() -> stow_types::error::Result<(Option<TempDir>, PathBuf)> {
     let Some(path) = std::env::var_os(STOW_BUILD_WORKSPACE_ROOT_ENV) else {
-        let tempdir = TempDir::new()?;
+        let tempdir = sandbox_tempdir().await?;
         let workspace_root = tempdir.path().to_path_buf();
         return Ok((Some(tempdir), workspace_root));
     };
@@ -4644,7 +4680,7 @@ checksum = "33"
     #[test]
     fn a_build_script_compiles_inside_the_phase_sandbox() {
         smol::block_on(async {
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -4661,7 +4697,7 @@ checksum = "33"
             )
             .expect("write build script");
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let host = host_triple();
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             let cargo_home = cargo_home().expect("cargo home");
@@ -4683,7 +4719,7 @@ checksum = "33"
                 .expect("nonblocking loopback listener");
             let addr = listener.local_addr().expect("listener addr");
 
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -4700,7 +4736,7 @@ checksum = "33"
             )
             .expect("write build script");
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let host = host_triple();
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             let cargo_home = cargo_home().expect("cargo home");
@@ -4771,7 +4807,7 @@ checksum = "33"
             // dependency's build script canonicalizes sit under it.
             let registry_source = registry_source_dir(&cargo_home);
 
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -4800,7 +4836,7 @@ checksum = "33"
             )
             .expect("write build script");
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let host = host_triple();
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             cargo_build_probe(
@@ -4935,9 +4971,21 @@ checksum = "33"
         assert_eq!(
             toolchain_env_names(
                 "x86_64-pc-windows-msvc",
-                ["VisualStudioVersion".to_owned()].into_iter()
+                [
+                    "VisualStudioVersion",
+                    "CMAKE_GENERATOR",
+                    "CMAKE_GENERATOR_INSTANCE",
+                    "CMAKE_TOOLCHAIN_FILE"
+                ]
+                .into_iter()
+                .map(str::to_owned)
             ),
-            ["VisualStudioVersion"]
+            [
+                "VisualStudioVersion",
+                "CMAKE_GENERATOR",
+                "CMAKE_GENERATOR_INSTANCE",
+                "CMAKE_TOOLCHAIN_FILE"
+            ]
         );
     }
 
@@ -5129,7 +5177,7 @@ checksum = "33"
         smol::block_on(async {
             const TARGET: &str = "aarch64-pc-windows-msvc";
             let cargo_home = cargo_home().expect("cargo home");
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -5147,46 +5195,38 @@ checksum = "33"
                 "#[unsafe(no_mangle)]\npub extern \"C\" fn stow_probe() -> u32 {\n    7\n}\n",
             )
             .expect("write lib");
-            std::fs::write(
-                root.join("probe.c"),
-                "#include <stdint.h>\n#include <string.h>\nuint32_t probe(const char *s) { return (uint32_t)strlen(s); }\n",
-            )
-            .expect("write probe.c");
-            // The build script asks the lookup the `cc` crate asks for
-            // the target's compiler, compiles the probe with it, and
-            // parks the object where the test can check what machine it
-            // was built for.
-            std::fs::write(
-                root.join("build.rs"),
-                r#"fn main() {
-    let target = std::env::var("TARGET").expect("TARGET is not set");
-    let generator = find_msvc_tools::find_vs_version().expect("detect the sandbox Visual Studio generator");
-    assert_eq!(format!("{generator:?}"), std::env::var("STOW_PROBE_GENERATOR").expect("host generator"));
-    let mut compiler = find_msvc_tools::find_tool(&target, "cl.exe")
-        .unwrap_or_else(|| panic!("no cl.exe found for {target}"))
-        .to_command();
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is not set");
-    let object = std::path::Path::new(&out_dir).join("probe.obj");
-    compiler
-        .args(["/nologo", "/c", "probe.c"])
-        .arg(format!("/Fo{}", object.display()));
-    let output = compiler
-        .output()
-        .unwrap_or_else(|error| panic!("run {compiler:?}: {error}"));
-    assert!(
-        output.status.success(),
-        "{compiler:?} failed:\nstderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout),
-    );
-    let probe = std::env::var("STOW_PROBE_OBJECT").expect("STOW_PROBE_OBJECT is not set");
-    std::fs::copy(&object, &probe).expect("copy the probe object");
-}
-"#,
-            )
-            .expect("write build script");
+            for (file, contents) in [
+                ("probe.c", include_str!("../tests/fixtures/msvc/probe.c")),
+                ("build.rs", include_str!("../tests/fixtures/msvc/build.rs")),
+                (
+                    "CMakeLists.txt",
+                    include_str!("../tests/fixtures/msvc/CMakeLists.txt"),
+                ),
+            ] {
+                std::fs::write(root.join(file), contents).expect("write the MSVC probe");
+            }
+            let control = TempDir::new().expect("host CMake build directory");
+            let host = async_process::Command::new("cmake")
+                .arg("-S")
+                .arg(root)
+                .arg("-B")
+                .arg(control.path())
+                .args(["-A", "ARM64", "-Thost=x64"])
+                .output()
+                .await
+                .expect("run CMake on the host");
+            assert!(host.status.success(), "host CMake failed: {host:?}");
+            let read_host = |file| {
+                std::fs::read_to_string(control.path().join(file))
+                    .expect("read CMake host selection")
+            };
+            let instance = read_host("instance");
+            assert!(
+                !instance.is_empty(),
+                "host CMake did not select an instance"
+            );
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let probe_object = target_dir.path().join("probe.obj");
             let msvc =
                 super::MsvcToolchain::resolve(TARGET).expect("resolve the arm64 MSVC toolchain");
@@ -5206,6 +5246,10 @@ checksum = "33"
                         ),
                     ),
                     (
+                        "STOW_PROBE_CMAKE_GENERATOR".to_owned(),
+                        read_host("generator"),
+                    ),
+                    (
                         "STOW_PROBE_OBJECT".to_owned(),
                         super::path_arg(&probe_object).expect("utf8 probe path"),
                     ),
@@ -5218,6 +5262,16 @@ checksum = "33"
                 coff_object_machine(&probe_object),
                 IMAGE_FILE_MACHINE_ARM64,
                 "probe.obj must be an ARM64 COFF object"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target_dir.path().join("instance"))
+                    .expect("sandbox CMake instance"),
+                instance
+            );
+            assert_eq!(
+                coff_object_machine(&target_dir.path().join("cmake.obj")),
+                IMAGE_FILE_MACHINE_ARM64,
+                "CMake must also compile for ARM64"
             );
             let dll = target_dir
                 .path()
@@ -5327,8 +5381,8 @@ checksum = "33"
     #[test]
     fn sandboxed_process_cannot_read_host_checkout_or_parent_env() {
         smol::block_on(async {
-            let workspace_root = TempDir::new().expect("workspace root");
-            let target_dir = TempDir::new().expect("target dir");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let tools_dir = TempDir::new().expect("tools dir");
 
             let workspace = BuildWorkspace {

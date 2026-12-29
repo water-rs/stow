@@ -75,6 +75,7 @@ libc = { version = "0.2.189", default-features = false }
 # maintainers, which is where `cc::windows_registry` now lives.
 [target.'cfg(windows)'.dependencies]
 find-msvc-tools = "0.1.9"
+normpath = { version = "1.5.2", default-features = false }
 
 [dev-dependencies]
 url = "2"

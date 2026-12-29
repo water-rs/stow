@@ -6154,8 +6154,8 @@ async fn run_cargo_passthrough_sandboxed(
         allow_loopback_outbound: is_test_action,
         test_pure_writes,
     };
+    envs.extend(crate::sandbox::prepare_toolchain().await?);
     let sandbox = crate::sandbox::BuildSandbox::create(request).await?;
-    envs.extend(crate::sandbox::toolchain_envs()?);
     envs.push((
         OsString::from("CARGO_TARGET_DIR"),
         target_dir.into_os_string(),
@@ -6667,11 +6667,13 @@ async fn sandboxed_cargo_run(
         allow_loopback_outbound: is_test_action,
         test_pure_writes,
     };
+    launch
+        .envs
+        .extend(crate::sandbox::prepare_toolchain().await?);
     let sandbox = crate::sandbox::BuildSandbox::create(request).await?;
     let endpoint = sandbox.ipc_endpoint().ok_or_else(|| {
         stow_types::stow_error!("the build sandbox's IPC server exposed no endpoint")
     })?;
-    launch.envs.extend(crate::sandbox::toolchain_envs()?);
     // The env passthrough filters `CARGO_TARGET_DIR` — the target dir is
     // a grant the sandbox resolves itself, so it is spelled out here
     // rather than inherited (stow#779).

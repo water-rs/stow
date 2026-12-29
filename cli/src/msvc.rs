@@ -36,6 +36,14 @@ use stow_types::env_name;
 /// The host linker is outside the Visual Studio 2017+ layout or the
 /// host cannot identify the Visual Studio generator.
 pub fn developer_environment() -> stow_types::error::Result<Vec<(OsString, OsString)>> {
+    let mut envs = compiler_environment()?;
+    if let Some(file) = crate::vs_instance::toolchain(&envs)? {
+        envs.push(("CMAKE_TOOLCHAIN_FILE".into(), file.into_os_string()));
+    }
+    Ok(envs)
+}
+
+fn compiler_environment() -> stow_types::error::Result<Vec<(OsString, OsString)>> {
     if std::env::var_os("VCINSTALLDIR").is_some() {
         return Ok(generator_version()?.into_iter().collect());
     }

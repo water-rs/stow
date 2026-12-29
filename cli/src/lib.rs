@@ -63,6 +63,8 @@ mod report;
 mod resolve;
 mod retry;
 mod rustc_args;
+#[cfg(any(windows, test))]
+mod vs_instance;
 pub use rustc_args::PreparedRustcArgs;
 mod sandbox;
 mod session_env;
