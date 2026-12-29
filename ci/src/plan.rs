@@ -386,6 +386,10 @@ fn expected_object_arch(
         return Ok(None);
     }
     Ok(Some(match artifact.unit_shape.side {
+        #[cfg(feature = "mock-compile")]
+        UnitSide::Host if crate::mock_compile::enabled() => {
+            ExpectedArch::of_triple(crate::mock_compile::runner_host(&artifact.target)?)?
+        }
         UnitSide::Host => ExpectedArch::of_host()?,
         UnitSide::Target => ExpectedArch::of_triple(&artifact.target)?,
     }))
@@ -453,6 +457,7 @@ const fn output_media_type(
     artifact_kind: &ArtifactKind,
 ) -> &'static str {
     match output_kind {
+        ParsedFileKind::ProcMacroDebug(format) => format.media_type(),
         ParsedFileKind::Rlib => STOW_RLIB_MEDIA_TYPE,
         ParsedFileKind::Cdylib => stow_types::bundle::STOW_CDYLIB_MEDIA_TYPE,
         ParsedFileKind::Staticlib => stow_types::bundle::STOW_STATICLIB_MEDIA_TYPE,

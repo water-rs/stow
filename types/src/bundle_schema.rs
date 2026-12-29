@@ -15,6 +15,7 @@ use crate::bundle::{
     STOW_STATICLIB_MEDIA_TYPE,
 };
 use crate::public_cache::stable_c_metadata_for_compile_key;
+use crate::rustc::ProcMacroDebug;
 
 /// An assembled bundle failed schema or identity validation.
 #[derive(Debug, thiserror::Error)]
@@ -73,9 +74,11 @@ pub fn validate_library_outputs<'a, 'e>(
             matches!(
                 f.media_type.as_str(),
                 STOW_CDYLIB_MEDIA_TYPE | STOW_STATICLIB_MEDIA_TYPE
-            )
+            ) || ProcMacroDebug::from_media_type(&f.media_type).is_some()
         }) {
-            return Err(BundleSchemaError("undeclared C library".into()));
+            return Err(BundleSchemaError(
+                "undeclared library or macro debug file".into(),
+            ));
         }
         return Ok(());
     }
@@ -115,7 +118,15 @@ pub fn validate_library_outputs<'a, 'e>(
             "library requested no restorable output".into(),
         ));
     }
+    // A stored manifest carries a normalized profile, so it cannot recover
+    // an omitted debug flag. Publication and injection check the exact
+    // requirement against the task and rustc arguments respectively.
+    let mut companion = link && types == [RustCrateType::ProcMacro];
     for file in files {
+        if companion && ProcMacroDebug::from_media_type(&file.media_type).is_some() {
+            companion = false;
+            continue;
+        }
         if !expected.remove(file.media_type.as_str()) {
             return Err(BundleSchemaError(format!(
                 "unexpected library output {}",
@@ -248,6 +259,12 @@ fn classify_bundle_output(
         STOW_CDYLIB_MEDIA_TYPE | STOW_DYLIB_MEDIA_TYPE | STOW_PROC_MACRO_MEDIA_TYPE => {
             crate::rustc::dynamic_library_naming(config.target.as_str())
                 .map_err(BundleSchemaError)?
+        }
+        media if ProcMacroDebug::from_media_type(media).is_some() => {
+            let format = ProcMacroDebug::for_host(config.target.as_str())
+                .filter(|format| format.media_type() == media)
+                .ok_or_else(|| malformed_output(&output.file_name))?;
+            ("", format.extension())
         }
         STOW_STATICLIB_MEDIA_TYPE => {
             crate::rustc::staticlib_naming(config.target.as_str()).map_err(BundleSchemaError)?

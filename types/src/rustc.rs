@@ -12,6 +12,8 @@ use crate::platform::{PanicStrategy, Profile, StripLevel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod debug_files;
+#[cfg(all(feature = "proc-macro-debug", not(target_arch = "wasm32")))]
+pub mod macro_files;
 
 /// The keyed linker option used by Stow's Linux GNU builds and clients.
 pub const MOLD_LINK_ARG: &str = "link-arg=-fuse-ld=mold";
@@ -243,6 +245,57 @@ pub(crate) fn linked_image(kind: &str) -> bool {
     matches!(kind, "proc-macro" | "dylib" | "cdylib" | "bin")
 }
 
+/// The additional signed output a linked host procedural macro needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ProcMacroDebug {
+    /// The Mach-O objects named by the linker's debug map.
+    AppleObjects,
+    /// The program database identified by the DLL's `CodeView` record.
+    MsvcPdb,
+}
+
+impl ProcMacroDebug {
+    /// The only supported separate debug output for this host.
+    #[must_use]
+    pub fn for_host(host: &str) -> Option<Self> {
+        if host.ends_with("-apple-darwin") {
+            Some(Self::AppleObjects)
+        } else if host.ends_with("-windows-msvc") {
+            Some(Self::MsvcPdb)
+        } else {
+            None
+        }
+    }
+
+    /// The file suffix inside the signed bundle.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::AppleObjects => "rcgu",
+            Self::MsvcPdb => "pdb",
+        }
+    }
+
+    /// Media type of the debug file, distinct from the loadable image.
+    #[must_use]
+    pub const fn media_type(self) -> &'static str {
+        match self {
+            Self::AppleObjects => crate::bundle::STOW_PROC_MACRO_OBJECTS_MEDIA_TYPE,
+            Self::MsvcPdb => crate::bundle::STOW_PROC_MACRO_PDB_MEDIA_TYPE,
+        }
+    }
+
+    /// Recognize only a supported companion file.
+    #[must_use]
+    pub fn from_media_type(media: &str) -> Option<Self> {
+        match media {
+            crate::bundle::STOW_PROC_MACRO_OBJECTS_MEDIA_TYPE => Some(Self::AppleObjects),
+            crate::bundle::STOW_PROC_MACRO_PDB_MEDIA_TYPE => Some(Self::MsvcPdb),
+            _ => None,
+        }
+    }
+}
+
 struct DebugOutputs<'a> {
     target: &'a str,
     split: &'a str,
@@ -251,6 +304,19 @@ struct DebugOutputs<'a> {
 }
 
 impl DebugOutputs<'_> {
+    fn proc_macro<'a>(&self, kinds: impl Iterator<Item = &'a str>) -> Option<ProcMacroDebug> {
+        if !self.requested || self.stripped || !kinds.eq(["proc-macro"]) {
+            return None;
+        }
+        let format = ProcMacroDebug::for_host(self.target)?;
+        match (format, self.split) {
+            (ProcMacroDebug::AppleObjects, "unpacked") | (ProcMacroDebug::MsvcPdb, "packed") => {
+                Some(format)
+            }
+            _ => None,
+        }
+    }
+
     fn archived<'a>(&self, mut kinds: impl Iterator<Item = &'a str> + Clone) -> bool {
         self.requested
             && self.split == "unpacked"
@@ -263,6 +329,9 @@ impl DebugOutputs<'_> {
         &self,
         mut kinds: impl Iterator<Item = &'a str> + Clone,
     ) -> Option<UncachedReason> {
+        if self.proc_macro(kinds.clone()).is_some() {
+            return None;
+        }
         let linked = kinds.clone().any(linked_image);
         let split = self.split;
         let separated = matches!(split, "packed" | "unpacked");
@@ -324,6 +393,17 @@ impl crate::node_profile::UnitSettings {
     ) -> bool {
         self.debug_outputs(target)
             .archived(kinds.iter().map(crate::artifact::RustCrateType::as_str))
+    }
+
+    /// Debug companion of the linked unit requested by this Cargo profile.
+    #[must_use]
+    pub fn proc_macro_debug(
+        &self,
+        target: &str,
+        kinds: &[crate::artifact::RustCrateType],
+    ) -> Option<ProcMacroDebug> {
+        self.debug_outputs(target)
+            .proc_macro(kinds.iter().map(crate::artifact::RustCrateType::as_str))
     }
 
     /// Check the linked outputs that Cargo's profile would request.
@@ -897,6 +977,16 @@ impl ParsedRustcArgs {
             requested: !matches!(self.debuginfo.as_deref(), None | Some("0" | "none")),
             stripped: matches!(self.strip.as_deref(), Some("debuginfo" | "symbols")),
         }
+    }
+
+    /// The debug companion required by this exact compiler invocation.
+    #[must_use]
+    pub fn proc_macro_debug(&self, host: &str) -> Option<ProcMacroDebug> {
+        if !self.emits_link() {
+            return None;
+        }
+        self.debug_outputs(self.target.as_deref().unwrap_or(host))
+            .proc_macro(self.crate_types.iter().map(String::as_str))
     }
 
     /// Identify auxiliary outputs the cache cannot materialize.
@@ -4918,6 +5008,60 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
+    fn proc_macro_companions_are_scoped_to_exact_link_flags() {
+        use super::ProcMacroDebug::{AppleObjects, MsvcPdb};
+        let mac = "aarch64-apple-darwin";
+        let win = "x86_64-pc-windows-msvc";
+        for (host, split, debug, strip, companion, local) in [
+            (mac, "unpacked", "1", "none", Some(AppleObjects), false),
+            (mac, "unpacked", "2", "none", Some(AppleObjects), false),
+            (mac, "unpacked", "0", "none", None, false),
+            (mac, "unpacked", "2", "symbols", None, true),
+            (mac, "packed", "1", "none", None, true),
+            (mac, "off", "2", "none", None, false),
+            (win, "packed", "2", "none", Some(MsvcPdb), false),
+            (
+                "aarch64-pc-windows-msvc",
+                "packed",
+                "1",
+                "none",
+                Some(MsvcPdb),
+                false,
+            ),
+            (win, "packed", "0", "none", None, false),
+            (win, "packed", "1", "debuginfo", None, false),
+            (win, "unpacked", "2", "none", None, true),
+            (
+                "x86_64-unknown-linux-gnu",
+                "unpacked",
+                "2",
+                "none",
+                None,
+                true,
+            ),
+        ] {
+            let mut unit = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "derive",
+                "--crate-type=proc-macro",
+                "--emit=dep-info,link",
+                &format!("-Cdebuginfo={debug}"),
+                &format!("-Cstrip={strip}"),
+                &format!("-Csplit-debuginfo={split}"),
+            ]))
+            .unwrap();
+            assert_eq!(unit.proc_macro_debug(host), companion);
+            assert_eq!(unit.uncacheable_sidecar_reason(host).is_some(), local);
+            unit.emit = std::collections::BTreeSet::from(["metadata".into()]);
+            assert!(unit.proc_macro_debug(host).is_none());
+            assert!(unit.uncacheable_sidecar_reason(host).is_none());
+            unit.emit.clear();
+            unit.crate_types = vec!["bin".into()];
+            assert!(unit.proc_macro_debug(host).is_none());
+        }
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn sidecar_rejection_and_apple_dylib_gates() {
         let parse_with = |extra: &[&str]| {
@@ -4973,7 +5117,7 @@ libfoo.d: src/lib.rs\n\
             UnitClass::Keyed { .. }
         ));
 
-        // macOS: linked dylib/proc-macro with debuginfo + unpacked/packed fails closed.
+        // macOS: linked dylib with debuginfo + unpacked/packed fails closed.
         for (mode, expected) in [
             ("unpacked", "apple-split-debuginfo-unpacked"),
             ("packed", "apple-dsym"),
@@ -5017,13 +5161,12 @@ libfoo.d: src/lib.rs\n\
             );
         }
 
-        // Windows MSVC: proc-macro with debuginfo=2 emits .pdb -> refused;
-        // without debuginfo (Cargo's default) -> cacheable; lib/rlib with debuginfo=2 -> cacheable.
+        // The linked macro and its PDB are one restorable compilation.
         let win_pm_dbg = parse_with(&["--crate-type", "proc-macro", "-C", "debuginfo=2"]);
-        assert_eq!(
+        assert!(matches!(
             win_pm_dbg.unit_class(Ok(test_source()), false, "x86_64-pc-windows-msvc"),
-            UnitClass::Uncached(UncachedReason::UncapturedSidecar("msvc-pdb".to_owned()))
-        );
+            UnitClass::Keyed { .. }
+        ));
         let win_pm_nodebug = parse_with(&["--crate-type", "proc-macro"]);
         assert!(matches!(
             win_pm_nodebug.unit_class(Ok(test_source()), false, "x86_64-pc-windows-msvc"),

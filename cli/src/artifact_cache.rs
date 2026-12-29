@@ -3006,7 +3006,7 @@ pub async fn record_materialized_closure_outputs(
     let instance =
         outputs_instance_digest(bundle.outputs.iter().map(|output| output.sha256.as_str()));
     let mut paths = Vec::with_capacity(bundle.outputs.len());
-    for file in &bundle.outputs {
+    for file in crate::inject::closure_outputs(bundle) {
         let path = crate::inject::closure_output_path(out_dir, bundle, file)?;
         paths.push((path, file.sha256.as_str()));
     }

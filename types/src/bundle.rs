@@ -35,6 +35,11 @@ pub const STOW_RMETA_MEDIA_TYPE: &str = "application/vnd.stow.rmeta.v1";
 pub const STOW_DYLIB_MEDIA_TYPE: &str = "application/vnd.stow.dylib.v1";
 /// Media type of a proc-macro dynamic library inside a bundle.
 pub const STOW_PROC_MACRO_MEDIA_TYPE: &str = "application/vnd.stow.proc-macro.v1";
+/// Mach-O codegen objects for a procedural macro with unpacked debug information.
+pub const STOW_PROC_MACRO_OBJECTS_MEDIA_TYPE: &str =
+    "application/vnd.stow.proc-macro-objects.v1+ar";
+/// MSVC program database paired with a procedural macro.
+pub const STOW_PROC_MACRO_PDB_MEDIA_TYPE: &str = "application/vnd.stow.proc-macro-pdb.v1";
 /// Media type of a C-ABI dynamic library (`lib*.so` / `lib*.dylib` / `*.dll`) inside a local cache entry.
 pub const STOW_CDYLIB_MEDIA_TYPE: &str = "application/vnd.stow.cdylib.v1";
 /// Media type of a staticlib archive (`lib*.a` / `*.lib`) inside a local cache entry.

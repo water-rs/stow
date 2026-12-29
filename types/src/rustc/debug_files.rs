@@ -118,7 +118,7 @@ fn read_units<'a>(
 // rustc's non-incremental codegen unit is <crate>.<stable-crate-id>-cgu.<index>.
 // rustc formats the 64-bit stable crate ID in hexadecimal without padding.
 // The index's padding depends on the codegen unit count.
-fn codegen_id<'a>(unit: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn codegen_id<'a>(unit: &'a str, name: &str) -> Option<&'a str> {
     let (id, index) = unit
         .strip_prefix(name)?
         .strip_prefix('.')?

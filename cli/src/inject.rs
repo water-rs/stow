@@ -12,7 +12,7 @@ use crate::rustc_args::ParsedRustcArgs;
 
 // A semantic hit can carry a linked library for a metadata-only request.
 // Select the same files for Cargo, stable aliases and the dependency catalog.
-pub fn requested_outputs<'a>(
+fn requested_files<'a>(
     parsed: &'a ParsedRustcArgs,
     bundle: &'a CachedArtifactBundle,
 ) -> impl Iterator<Item = &'a ArtifactBundleFile> {
@@ -25,6 +25,23 @@ pub fn requested_outputs<'a>(
                 parsed.emits_link()
             }
     })
+}
+
+// Only compiler products are referenced by --extern. The signed debug
+// archive is unpacked once for its owner and never staged as a dependency.
+fn compiler_product(file: &ArtifactBundleFile) -> bool {
+    stow_types::rustc::ProcMacroDebug::from_media_type(&file.media_type).is_none()
+}
+
+pub fn requested_outputs<'a>(
+    parsed: &'a ParsedRustcArgs,
+    bundle: &'a CachedArtifactBundle,
+) -> impl Iterator<Item = &'a ArtifactBundleFile> {
+    requested_files(parsed, bundle).filter(|file| compiler_product(file))
+}
+
+pub fn closure_outputs(bundle: &CachedArtifactBundle) -> impl Iterator<Item = &ArtifactBundleFile> {
+    bundle.outputs.iter().filter(|file| compiler_product(file))
 }
 
 pub async fn write_artifacts(
@@ -67,9 +84,15 @@ pub async fn write_artifacts_with_tracked_files_gated(
         stow_types::bundle_schema::validate_library_outputs(
             &crate::parsed_crate_types(parsed)?,
             &parsed.emit,
-            requested_outputs(parsed, bundle),
+            requested_files(parsed, bundle),
         )
         .map_err(|e| stow_types::stow_error!("{e}"))?;
+    }
+    if let Some(files) = stow_types::rustc::macro_files::MacroFiles::required(
+        parsed.proc_macro_debug(host),
+        requested_files(parsed, bundle),
+    )? {
+        debug_files::restore_macro(parsed, bundle, files, host).await?;
     }
     let mut materialized_outputs = BTreeSet::new();
     for file in requested_outputs(parsed, bundle) {
@@ -154,7 +177,7 @@ pub async fn materialize_original_outputs_gated(
     #[cfg(unix)] copies: Option<&closure::ClosureCopies>,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
-    for file in &bundle.outputs {
+    for file in closure_outputs(bundle) {
         let source_path = bundle.output_source_path(file);
         if !source_path.exists() {
             return Err(stow_types::stow_error!(
