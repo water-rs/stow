@@ -80,6 +80,13 @@ pub async fn write_artifacts_with_tracked_files_gated(
         .await
         .wrap_err_with(|| format!("create rustc out dir {}", out_dir.display()))?;
 
+    if parsed.is_proc_macro()
+        && let Some(reason) = parsed.uncacheable_sidecar_reason(host)
+    {
+        return Err(stow_types::stow_error!(
+            "unsupported proc-macro debug outputs: {reason:?}"
+        ));
+    }
     if !parsed.is_binary() {
         stow_types::bundle_schema::validate_library_outputs(
             &crate::parsed_crate_types(parsed)?,
@@ -1775,6 +1782,59 @@ pub mod tests {
                 assert_eq!(metadata.permissions().mode() & 0o111, 0o111);
             }
         });
+    }
+
+    #[test]
+    fn missing_macro_debug_output_never_installs_the_program() {
+        use stow_types::bundle::STOW_PROC_MACRO_MEDIA_TYPE;
+        for (host, image) in [
+            ("aarch64-apple-darwin", "libitoa-0123456789abcdef.dylib"),
+            ("x86_64-pc-windows-msvc", "itoa-0123456789abcdef.dll"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let out = root.path().join("deps");
+            let cache = root.path().join("cache");
+            let mut parsed = semantic_test_parsed_args(&out);
+            parsed.target = None;
+            parsed.emit = ["link".into()].into();
+            parsed.crate_types = vec!["proc-macro".into()];
+            parsed.debuginfo = Some("1".into());
+            std::fs::create_dir_all(cache.join("files")).unwrap();
+            std::fs::write(cache.join("files").join(image), b"test").unwrap();
+            let mut bundle = semantic_test_bundle(cache, root.path(), image);
+            bundle.target = host.into();
+            bundle.c_metadata = "0123456789abcdef".into();
+            bundle.kind = ArtifactKind::ProcMacro;
+            bundle.crate_types = vec![stow_types::artifact::RustCrateType::ProcMacro];
+            bundle.outputs[0].media_type = STOW_PROC_MACRO_MEDIA_TYPE.into();
+            if host.ends_with("-apple-darwin") {
+                let error = smol::block_on(write_artifacts(&parsed, &bundle, host)).unwrap_err();
+                assert!(
+                    error.to_string().contains("unsupported proc-macro"),
+                    "{error}"
+                );
+                assert!(std::fs::read_dir(&out).unwrap().next().is_none());
+            }
+            parsed.extra_codegen.push(format!(
+                "-C split-debuginfo={}",
+                stow_types::rustc::cargo_default_split_debuginfo(host)
+            ));
+            let error = smol::block_on(write_artifacts(&parsed, &bundle, host)).unwrap_err();
+            assert!(error.to_string().contains("missing debug file"), "{error}");
+            assert!(std::fs::read_dir(&out).unwrap().next().is_none());
+            let mut debug = bundle.outputs[0].clone();
+            let format = parsed.proc_macro_debug(host).unwrap();
+            debug.file_name =
+                stow_types::rustc::macro_files::companion_name(format, image).unwrap();
+            debug.media_type = format.media_type().into();
+            std::fs::write(bundle.output_source_path(&debug), b"changed").unwrap();
+            bundle.outputs.push(debug);
+            assert_eq!(super::closure_outputs(&bundle).count(), 1);
+            assert_eq!(super::requested_outputs(&parsed, &bundle).count(), 1);
+            let error = smol::block_on(write_artifacts(&parsed, &bundle, host)).unwrap_err();
+            assert!(error.to_string().contains("digest mismatch"), "{error}");
+            assert!(std::fs::read_dir(&out).unwrap().next().is_none());
+        }
     }
 
     #[test]

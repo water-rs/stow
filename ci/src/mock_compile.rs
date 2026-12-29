@@ -32,7 +32,9 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use stow_types::rustc::ParsedRustcArgs;
+use stow_types::rustc::{ParsedRustcArgs, ProcMacroDebug};
+
+mod macro_debug;
 
 /// The switch the local CI sets for a mock-compile run. The build stage
 /// inherits it, and the sandboxed phases receive it explicitly.
@@ -187,7 +189,10 @@ fn replaces(args: &[OsString], parsed: &ParsedRustcArgs) -> bool {
 /// # Errors
 /// Returns an error when an output cannot be written, or a requested
 /// output has no name the invocation determines.
-pub fn compile(args: &[OsString]) -> stow_types::error::Result<Option<Vec<u8>>> {
+pub async fn compile(
+    rustc: &std::ffi::OsStr,
+    args: &[OsString],
+) -> stow_types::error::Result<Option<Vec<u8>>> {
     if !enabled() {
         return Ok(None);
     }
@@ -200,10 +205,21 @@ pub fn compile(args: &[OsString]) -> stow_types::error::Result<Option<Vec<u8>>> 
         return Ok(None);
     }
     let host = emulated_host()?;
-    let outputs = planned_outputs(&parsed, &host)?;
+    let rustc = rustc.to_owned();
+    smol::unblock(move || emit(&rustc, &parsed, &host))
+        .await
+        .map(Some)
+}
+
+pub fn emit(
+    rustc: &std::ffi::OsStr,
+    parsed: &ParsedRustcArgs,
+    host: &str,
+) -> stow_types::error::Result<Vec<u8>> {
+    let outputs = planned_outputs(parsed, host)?;
     let mut stderr = Vec::new();
     for output in &outputs {
-        write_output(output, &parsed)?;
+        write_output(output, parsed, rustc, host)?;
         if parsed.requests_json_artifact_notifications() {
             serde_json::to_writer(
                 &mut stderr,
@@ -216,8 +232,8 @@ pub fn compile(args: &[OsString]) -> stow_types::error::Result<Option<Vec<u8>>> 
             stderr.push(b'\n');
         }
     }
-    materialize_build_script_run_alias(&parsed, &host)?;
-    Ok(Some(stderr))
+    materialize_build_script_run_alias(parsed, host)?;
+    Ok(stderr)
 }
 
 /// Restore the executable name the local cargo runs when the emulated
@@ -250,6 +266,7 @@ struct PlannedOutput {
 enum OutputKind {
     DepInfo,
     DebugLibrary(crate::object_arch::ExpectedArch),
+    DebugMacro(ProcMacroDebug),
     Data,
     Executable,
 }
@@ -294,7 +311,13 @@ fn planned_outputs(
                     };
                     (format!("lib{stem}.rlib"), kind)
                 }
-                "proc-macro" | "dylib" | "cdylib" => (naming.dynamic(&stem), OutputKind::Data),
+                "proc-macro" => (
+                    naming.dynamic(&stem),
+                    parsed
+                        .proc_macro_debug(host)
+                        .map_or(OutputKind::Data, OutputKind::DebugMacro),
+                ),
+                "dylib" | "cdylib" => (naming.dynamic(&stem), OutputKind::Data),
                 "staticlib" => (naming.static_lib(&stem), OutputKind::Data),
                 "bin" => (
                     format!("{stem}{}", naming.exe_suffix),
@@ -419,26 +442,38 @@ impl Naming {
     }
 }
 
+// One codegen unit under the invocation's actual stable names.
+fn codegen_unit(parsed: &ParsedRustcArgs) -> stow_types::error::Result<String> {
+    let name = &parsed.crate_name;
+    let suffix = &parsed.extra_filename;
+    let id = parsed
+        .c_metadata
+        .as_deref()
+        .ok_or_else(|| stow_types::stow_error!("missing metadata for mock library {name}"))?;
+    Ok(format!("{name}{suffix}.{name}.{id}-cgu.0.rcgu"))
+}
+
 /// Emit the contents read by Cargo, publication and cache consumers.
-fn write_output(output: &PlannedOutput, parsed: &ParsedRustcArgs) -> stow_types::error::Result<()> {
+fn write_output(
+    output: &PlannedOutput,
+    parsed: &ParsedRustcArgs,
+    rustc: &std::ffi::OsStr,
+    host: &str,
+) -> stow_types::error::Result<()> {
     if let Some(parent) = output.path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    if let OutputKind::DebugMacro(format) = output.kind {
+        return macro_debug::link(&output.path, parsed, rustc, host, format);
     }
     let mut file = std::fs::File::create(&output.path).map_err(|error| {
         stow_types::stow_error!("mock compile: create {}: {error}", output.path.display())
     })?;
     match output.kind {
         OutputKind::DebugLibrary(arch) => {
-            // Model one rustc codegen unit. Its owner and stable ID are
-            // derived from this invocation, including stable alias rewrites.
-            let name = &parsed.crate_name;
-            let suffix = &parsed.extra_filename;
-            let id = parsed.c_metadata.as_deref().ok_or_else(|| {
-                stow_types::stow_error!("missing metadata for mock library {name}")
-            })?;
-            let unit = format!("{name}{suffix}.{name}.{id}-cgu.0.rcgu");
-            file.write_all(&arch.mock_debug_archive(&unit))?;
+            file.write_all(&arch.mock_debug_archive(&codegen_unit(parsed)?)?)?;
         }
+        OutputKind::DebugMacro(_) => unreachable!("linked above"),
         OutputKind::Data => {}
         OutputKind::DepInfo => {
             let input = parsed
@@ -558,7 +593,7 @@ mod tests {
             let [output] = &outputs[..] else {
                 panic!("one linked archive")
             };
-            super::write_output(output, &parsed).unwrap();
+            super::write_output(output, &parsed, "rustc".as_ref(), host).unwrap();
             let bytes = std::fs::read(&output.path).unwrap();
             let name = output.path.file_name().unwrap().to_str().unwrap();
             check(&bytes, name, ExpectedArch::of_triple(target).unwrap()).unwrap();

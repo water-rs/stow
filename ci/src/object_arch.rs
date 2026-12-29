@@ -355,8 +355,8 @@ pub fn fat_macho(slices: &[(macho::CpuType, &[u8])]) -> Vec<u8> {
     out
 }
 
-#[cfg(any(test, feature = "mock-compile"))]
-fn archive(members: &[(&str, &[u8])], thin: bool) -> Vec<u8> {
+/// Archive the supplied objects in the given order with deterministic headers.
+pub fn archive(members: &[(&str, &[u8])], thin: bool) -> stow_types::error::Result<Vec<u8>> {
     use ar_archive_writer::{
         ArchiveKind, DEFAULT_OBJECT_READER, NewArchiveMember, write_archive_to_stream,
     };
@@ -367,21 +367,24 @@ fn archive(members: &[(&str, &[u8])], thin: bool) -> Vec<u8> {
         })
         .collect();
     let mut bytes = std::io::Cursor::new(Vec::new());
-    write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, thin, None)
-        .expect("write fixture archive");
-    bytes.into_inner()
+    write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, thin, None)?;
+    Ok(bytes.into_inner())
 }
 
 #[cfg(test)]
 pub fn gnu_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
-    archive(members, false)
+    archive(members, false).unwrap()
 }
 
 #[cfg(feature = "mock-compile")]
 impl ExpectedArch {
+    pub(crate) const fn architecture(self) -> Architecture {
+        self.architecture
+    }
+
     /// An unpacked Rust library carries one object per codegen unit and
     /// on Linux a matching DWARF member. Use the runner's object format.
-    pub fn mock_debug_archive(self, unit: &str) -> Vec<u8> {
+    pub fn mock_debug_archive(self, unit: &str) -> stow_types::error::Result<Vec<u8>> {
         let object = format!("{unit}.o");
         self.macho_platform.map_or_else(
             || {
@@ -550,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_thin_archive_is_refused() {
-        let thin = super::archive(&[("external.o", b"")], true);
+        let thin = super::archive(&[("external.o", b"")], true).unwrap();
         let expected = ExpectedArch::of_triple("aarch64-unknown-linux-gnu").unwrap();
         let error = check(&thin, "libthin.a", expected)
             .expect_err("a thin archive referencing external files must be refused");
