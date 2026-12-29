@@ -67,7 +67,10 @@ impl fmt::Display for RustcVersion {
 }
 
 /// Compilation profile settings observed from actual rustc arguments.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     /// `-C opt-level` value as rustc saw it (`"0"`–`"3"`, `"s"`, `"z"`).
     pub opt_level: String,
@@ -151,7 +154,19 @@ impl Profile {
 }
 
 /// Panic strategy used during compilation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
 pub enum PanicStrategy {
     /// `panic=unwind` — rustc's default.
     Unwind,
@@ -182,7 +197,18 @@ impl fmt::Display for PanicStrategy {
 /// so this is part of the compile identity rather than a reason to exclude
 /// an invocation.
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum StripLevel {

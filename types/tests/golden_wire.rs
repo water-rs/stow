@@ -138,11 +138,11 @@ fn a_dev_log_row_serializes_as_it_did_before_profiles() {
 /// An absent field is dev, and another profile is written and read back.
 #[test]
 fn only_another_profile_is_written() {
-    let release = NodeProfile::Release;
+    const RELEASE: NodeProfile = NodeProfile::Release;
     for (dev, other) in [
-        (json(&record(DEV)), json(&record(release))),
-        (json(&submit(DEV)), json(&submit(release))),
-        (json(&report(DEV)), json(&report(release))),
+        (json(&record(DEV)), json(&record(RELEASE))),
+        (json(&submit(DEV)), json(&submit(RELEASE))),
+        (json(&report(DEV)), json(&report(RELEASE))),
     ] {
         assert!(
             !dev.contains("profile\":\"") && !dev.contains("_profile"),
@@ -150,8 +150,8 @@ fn only_another_profile_is_written() {
         );
         assert!(other.contains("\"release\""), "{other}");
     }
-    let back: ArtifactRecord = serde_json::from_str(&json(&record(release))).unwrap();
-    assert_eq!(back.node_profile, release);
+    let back: ArtifactRecord = serde_json::from_str(&json(&record(RELEASE))).unwrap();
+    assert_eq!(back.node_profile, RELEASE);
     let back: ArtifactRecord = serde_json::from_str(GOLDEN_RECORD).unwrap();
     assert_eq!(back.node_profile, DEV);
 }

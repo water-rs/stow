@@ -160,7 +160,7 @@ pub struct KeyInputs<'a> {
 /// the build and the drain's memo check call.
 pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     let mut hasher = Hasher::new();
-    hasher.update(b"stow-lockfile-graph-cache-v13");
+    hasher.update(b"stow-lockfile-graph-cache-v14");
     hasher.update(project.action.as_bytes());
     hasher.update(&[0]);
     for arg in normalized_args(project.action, project.cargo_args) {
@@ -215,6 +215,7 @@ pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
                 "CARGO_BUILD_RUSTC",
             ],
         )
+        .or_else(|| env_name::matching(key, &stow_types::node_profile::DeploymentTargets::NAMES))
         .map(str::to_owned);
         let prefixed = (env_name::starts_with(key, "CARGO_TARGET_")
             && !env_name::eq(key, "CARGO_TARGET_DIR"))
@@ -541,6 +542,10 @@ mod tests {
         }
 
         // Graph inputs: different values, different keys.
+        for name in stow_types::node_profile::DeploymentTargets::NAMES {
+            assert_ne!(key(&[(name, "12.0")], &[]), key(&[(name, "12.1")], &[]));
+            assert_ne!(key(&[(name, "12.0")], &[]), key(&[], &[]));
+        }
         assert_ne!(
             key(&[("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu")], &[]),
             key(&[("CARGO_BUILD_TARGET", "aarch64-unknown-linux-gnu")], &[]),

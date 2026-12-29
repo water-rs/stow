@@ -60,14 +60,11 @@ pub const DEFAULT_RELEASE_PRIORITY_PERCENT: u32 = 10;
 /// A node's weight in the claim rank: its profile's share of
 /// [`PRIORITY_SCALE`], `release_percent` being the operator's release
 /// multiplier.
-pub const fn profile_weight(
-    profile: stow_types::node_profile::NodeProfile,
-    release_percent: u32,
-) -> u32 {
-    use stow_types::node_profile::NodeProfile as P;
-    match profile {
-        P::Dev => PRIORITY_SCALE,
-        P::Release => release_percent,
+pub const fn profile_weight(release: bool, release_percent: u32) -> u32 {
+    if release {
+        release_percent
+    } else {
+        PRIORITY_SCALE
     }
 }
 

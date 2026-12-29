@@ -78,7 +78,7 @@ impl Miss {
                     target: dep.target.clone(),
                     rustc_version: dep.rustc_version.clone(),
                     host_side: dep.host_side,
-                    profile: dep.profile,
+                    profile: dep.profile.clone(),
                     dependency_identity: dep.dependency_identity.clone(),
                     explicit_spelling: dep.explicit_spelling,
                 }

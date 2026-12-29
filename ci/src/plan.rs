@@ -80,7 +80,7 @@ pub async fn build_upload_plan(
             target: target_typed,
             rustc_version: rustc_version_typed,
             profile: artifact.profile.clone(),
-            node_profile,
+            node_profile: node_profile.clone(),
             emit: artifact.emit.clone(),
             oci_reference: oci_reference(&key, &artifact.c_metadata),
             kind: artifact.kind.clone(),

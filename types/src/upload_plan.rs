@@ -157,7 +157,7 @@ pub fn build_artifact_records(
                 target: plan.target.clone(),
                 rustc_version: plan.rustc_version.clone(),
                 profile: plan.profile.clone(),
-                node_profile: plan.node_profile,
+                node_profile: plan.node_profile.clone(),
                 emit: plan.emit.clone(),
                 crate_name: plan.crate_name.clone(),
                 version: plan.crate_version.clone(),
@@ -244,6 +244,8 @@ pub struct CompileKeyInputs<'a> {
     /// not model. Empty for a stock invocation — hashed only when
     /// non-empty, so every published crates.io key is byte-identical.
     pub extra_codegen: &'a [String],
+    /// Platform environment shared with the build script.
+    pub deployment: &'a crate::node_profile::DeploymentTargets,
 }
 
 /// The git-source identity inputs hashed into a compile key under the
@@ -345,6 +347,13 @@ pub fn compute_compile_key(inputs: &CompileKeyInputs<'_>) -> crate::error::Resul
     if let Some(path_source) = inputs.path_source {
         update_str(&mut hasher, "path-source");
         update_str(&mut hasher, path_source);
+    }
+    if !inputs.deployment.is_empty() {
+        update_str(&mut hasher, "deployment-targets");
+        for (name, version) in inputs.deployment.iter() {
+            update_str(&mut hasher, name);
+            update_str(&mut hasher, version);
+        }
     }
     if !inputs.extra_codegen.is_empty() {
         update_str(&mut hasher, "extra-codegen");
@@ -489,13 +498,13 @@ impl BuildScriptInputs {
 /// The compile inputs a consumer's own invocation carries, apart from its
 /// build script's output (stow#1047).
 ///
-/// Published nodes are built in the dev profile with no extra flags, so
-/// none of these are ever part of one. A semantic match stands a published
+/// A semantic match stands a published
 /// artifact in for a request and must prove it was compiled with the same
 /// ones: [`candidate_compile_key`] recomputes the candidate's key under
 /// these inputs and the match holds only when it is the key the candidate
 /// carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsumerInputs {
     /// `-Z embed-metadata`, when the invocation carried the flag.
     pub embed_metadata: Option<bool>,
@@ -504,6 +513,12 @@ pub struct ConsumerInputs {
     /// The `-C`/`-Z` options the registry identity does not model, in
     /// argv order.
     pub extra_codegen: Vec<String>,
+    /// Exact deployment targets in the compiler environment.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::node_profile::DeploymentTargets::is_empty"
+    )]
+    pub deployment: crate::node_profile::DeploymentTargets,
     /// Non-feature `--cfg` values in argv order, build-script output
     /// removed.
     pub cfgs: Vec<String>,
@@ -527,6 +542,7 @@ impl ConsumerInputs {
             embed_metadata: parsed.embed_metadata,
             embed_bitcode: parsed.embed_bitcode,
             extra_codegen: parsed.extra_codegen_for(target),
+            deployment: parsed.deployment.clone(),
             cfgs: without_each(&parsed.cfg_args, &own.cfgs),
             link_libs: without_each(&parsed.link_libs, &own.link_libs),
             link_options: without_each(&parsed.link_options, &own.link_args),
@@ -541,18 +557,45 @@ impl ConsumerInputs {
             embed_metadata: None,
             embed_bitcode: true,
             extra_codegen: Vec::new(),
+            deployment: crate::node_profile::DeploymentTargets::EMPTY,
             cfgs: Vec::new(),
             link_libs: Vec::new(),
             link_options: Vec::new(),
         }
     }
 
-    /// Whether the inputs have a shape a published node can have: no cfg
+    /// Whether this node could have produced the consumer's cfgs and
+    /// compiler options. The signed compile key still has to match after
+    /// applying the candidate's own script directives.
+    #[must_use]
+    pub fn matches_node(
+        &self,
+        profile: &crate::node_profile::NodeProfile,
+        link: bool,
+        script: bool,
+    ) -> bool {
+        profile.effective().map_or_else(
+            || self.is_publishable_shape(),
+            |profile| {
+                profile.unit(script).is_some_and(|unit| {
+                    self.embed_metadata.is_none()
+                        && self.deployment == unit.deployment
+                        && self.cfgs.iter().map(String::as_str).eq(unit.cfgs())
+                        && self.extra_codegen == unit.extra_codegen(link, script)
+                })
+            },
+        )
+    }
+
+    /// Whether the inputs have a default profile's shape: no cfg
     /// of the consumer's own, no extra codegen, no `embed-metadata` flag.
     /// A request that does not can only be answered by a local build.
     #[must_use]
     pub const fn is_publishable_shape(&self) -> bool {
-        self.cfgs.is_empty() && self.extra_codegen.is_empty() && self.embed_metadata.is_none()
+        self.deployment.is_empty()
+            && self.cfgs.is_empty()
+            && self.extra_codegen.is_empty()
+            && self.embed_metadata.is_none()
     }
 }
 
@@ -593,6 +636,16 @@ pub struct CandidateIdentity<'a> {
     pub emit: &'a [String],
 }
 
+impl CandidateIdentity<'_> {
+    /// Whether this unit runs the linker, including a build-script binary.
+    #[must_use]
+    pub fn links_image(&self) -> bool {
+        self.crate_types
+            .iter()
+            .any(|kind| crate::rustc::linked_image(kind.as_str()))
+    }
+}
+
 /// The compile key `candidate` would carry had it been compiled with the
 /// consumer's inputs and `build_script`'s output.
 ///
@@ -613,13 +666,7 @@ pub fn candidate_compile_key(
     cfgs.extend(build_script.cfgs.iter().cloned());
     cfgs.sort();
     cfgs.dedup();
-    let links = candidate.crate_types.iter().any(|crate_type| {
-        matches!(
-            crate_type,
-            RustCrateType::ProcMacro | RustCrateType::Dylib | RustCrateType::Cdylib
-        )
-    });
-    let link_options = if links {
+    let link_options = if candidate.links_image() {
         let mut raw = consumer.link_options.clone();
         raw.extend(build_script.link_args.iter().cloned());
         crate::rustc::canonical_link_options(&raw)
@@ -647,6 +694,7 @@ pub fn candidate_compile_key(
         git_source: None,
         path_source: None,
         extra_codegen: &consumer.extra_codegen,
+        deployment: &consumer.deployment,
     })
 }
 

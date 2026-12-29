@@ -354,6 +354,40 @@ pub async fn write_build_output(
     Ok(())
 }
 
+/// Resolve a plan path only after checking its content address.
+async fn read_verified_blob(
+    dir: &Path,
+    reference: &str,
+    output: &mut PlannedArtifactOutput,
+) -> stow_types::error::Result<Vec<u8>> {
+    let relative = output.path.as_path();
+    let expected_name = blob_name(output)?;
+    if relative != PathBuf::from(BLOBS_DIR).join(&expected_name) {
+        return Err(stow_types::stow_error!(
+            "planned output {} for {} is not the content-addressed blob path {}/{}",
+            relative.display(),
+            reference,
+            BLOBS_DIR,
+            expected_name
+        ));
+    }
+    let absolute = dir.join(relative);
+    let bytes = read(&absolute)
+        .await
+        .wrap_err_with(|| format!("read build output blob {}", absolute.display()))?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != output.bundle_file.sha256 {
+        return Err(stow_types::stow_error!(
+            "build output blob {} hashes to {actual}, but the plan records {} for {}",
+            absolute.display(),
+            output.bundle_file.sha256,
+            output.bundle_file.file_name
+        ));
+    }
+    output.path = absolute;
+    Ok(bytes)
+}
+
 /// Read a build output directory back. Every planned output path must be a
 /// single `blobs/<sha256>` component pair, the blob's bytes must hash to
 /// both that name and the digest the plan records for it, and every object
@@ -378,35 +412,27 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
             Some(ExpectedArch::of_triple(artifact.target.as_str())?)
         };
         for output in &mut artifact.outputs {
-            let relative = output.path.clone();
-            let expected_name = blob_name(output)?;
-            if relative != PathBuf::from(BLOBS_DIR).join(&expected_name) {
-                return Err(stow_types::stow_error!(
-                    "planned output {} for {} is not the content-addressed blob path {}/{}",
-                    relative.display(),
-                    artifact.oci_reference,
-                    BLOBS_DIR,
-                    expected_name
-                ));
-            }
-            let absolute = dir.join(&relative);
-            let bytes = read(&absolute)
-                .await
-                .wrap_err_with(|| format!("read build output blob {}", absolute.display()))?;
-            let actual = hex::encode(Sha256::digest(&bytes));
-            if actual != output.bundle_file.sha256 {
-                return Err(stow_types::stow_error!(
-                    "build output blob {} hashes to {actual}, but the plan records {} for {}",
-                    absolute.display(),
-                    output.bundle_file.sha256,
-                    output.bundle_file.file_name
-                ));
-            }
+            let bytes = read_verified_blob(dir, &artifact.oci_reference, output).await?;
             // Enforce the machine check on the trusted publish side as well as
             // the untrusted plan stage — the bytes are already in memory here.
             if let Some(expected) = expected_arch {
                 object_arch::check(&bytes, &output.bundle_file.file_name, expected)
                     .wrap_err_with(|| format!("artifact {}", artifact.oci_reference))?;
+            }
+            // The client restores loose debug objects from the rlib.
+            // Prove the archive has them while its verified bytes are here.
+            if output.bundle_file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
+                && artifact.node_profile.effective().is_some_and(|profile| {
+                    profile
+                        .library()
+                        .archived_debug_files(artifact.target.as_str(), &artifact.crate_types)
+                })
+            {
+                stow_types::rustc::debug_files::unpacked(
+                    &output.bundle_file.file_name,
+                    &bytes,
+                    artifact.target.as_str(),
+                )?;
             }
             if output_conflict.is_none()
                 && artifact.kind != stow_types::artifact::ArtifactKind::BuildScript
@@ -416,11 +442,10 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
                 output_conflict = Some(Box::new(OutputConflict {
                     peer: None,
                     compile_key: artifact.compile_key.clone(),
-                    output_sha256: actual,
+                    output_sha256: output.bundle_file.sha256.clone(),
                     path_sha256,
                 }));
             }
-            output.path = absolute;
         }
     }
 
@@ -1194,6 +1219,80 @@ mod tests {
                 error.contains(expected_needle),
                 "names the offending machine or platform ({target}): {error}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_profile_requires_its_own_unpacked_debug_files() {
+        use crate::object_arch::{gnu_archive, relocatable_object};
+        use object::{Architecture, BinaryFormat};
+        use stow_types::node_profile::{
+            DeploymentTargets, NodeProfile, SplitDebuginfo, UnitSettings,
+        };
+        use stow_types::public_cache::UnitInvocation;
+
+        let object = relocatable_object(BinaryFormat::Elf, Architecture::X86_64);
+        let unit = "demo-0123456789abcdef.demo.8870dfb74b0e45b-cgu.0.rcgu.o";
+        let dwarf = "demo-0123456789abcdef.demo.8870dfb74b0e45b-cgu.0.rcgu.dwo";
+        let foreign = "other-0123456789abcdef.other.0123456789abcdef-cgu.0.rcgu.o";
+        for (members, expected) in [
+            (vec!["native.o"], Some("no codegen units")),
+            (vec![foreign], Some("no codegen units")),
+            (vec![unit, dwarf, foreign], None),
+            (
+                vec![unit, dwarf, "demo-4321123456789abc.demo.a-cgu.0.rcgu.o"],
+                Some("unexpected codegen unit"),
+            ),
+            (
+                vec![unit, dwarf, "demo-0123456789abcdef.demo.f-cgu.1.rcgu.o"],
+                Some("unexpected codegen unit"),
+            ),
+            (vec![unit], Some("missing or unexpected DWARF")),
+            (vec![unit, dwarf, dwarf], Some("empty or duplicate")),
+            (vec![unit, dwarf], None),
+        ] {
+            let bytes = gnu_archive(
+                &members
+                    .iter()
+                    .map(|&name| (name, object.as_slice()))
+                    .collect::<Vec<_>>(),
+            );
+            let source = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let file = "libdemo-0123456789abcdef.rlib";
+            let path = source.path().join(file);
+            std::fs::write(&path, &bytes).unwrap();
+            let mut artifact = planned(path, &bytes);
+            artifact.outputs[0].bundle_file.file_name = file.to_owned();
+            artifact.profile.debuginfo = 1;
+            let settings = UnitSettings {
+                profile: artifact.profile.clone(),
+                codegen_units: None,
+                split_debuginfo: Some(SplitDebuginfo::Unpacked),
+                rustflags: vec![],
+                deployment: DeploymentTargets::EMPTY,
+            };
+            let mut target = task();
+            target.profile =
+                NodeProfile::from_units(false, false, UnitInvocation::Native, settings, None)
+                    .unwrap();
+            artifact.node_profile = target.profile.clone();
+            write_build_output(
+                dir.path(),
+                &target,
+                &EMPTY_SCAN,
+                &[artifact],
+                TEST_RUSTC_FULL,
+            )
+            .await
+            .unwrap();
+            let output = read_build_output(dir.path()).await;
+            if let Some(message) = expected {
+                let error = output.expect_err("incomplete archive accepted").to_string();
+                assert!(error.contains(message), "{members:?}: {error}");
+            } else {
+                assert_eq!(output.unwrap().plan.len(), 1);
+            }
         }
     }
 

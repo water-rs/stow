@@ -28,7 +28,7 @@ use crate::units::{StowSide, StowUnit, StowUnitKind};
 /// task identities (stow#588). `profile` is the profile every unit of
 /// this projection builds under: the resolve fixes the feature graph,
 /// and each profile projects that graph onto its own nodes (stow#1012).
-fn lean_unit(unit: &StowUnit, profile: NodeProfile) -> TaskUnit {
+pub(crate) fn lean_unit(unit: &StowUnit, profile: NodeProfile) -> TaskUnit {
     TaskUnit {
         key: lean_key(&unit.key),
         name: unit.name.clone(),
@@ -79,9 +79,12 @@ fn lean_key(key: &crate::units::StowUnitKey) -> TaskUnitKey {
 pub fn resolved_task_graph(
     units: &[StowUnit],
     rustc_version: &WireRustcVersion,
-    profile: NodeProfile,
+    profile: &NodeProfile,
 ) -> CargoResult<ResolvedTaskGraph> {
-    let lean: Vec<TaskUnit> = units.iter().map(|unit| lean_unit(unit, profile)).collect();
+    let lean: Vec<TaskUnit> = units
+        .iter()
+        .map(|unit| lean_unit(unit, profile.clone()))
+        .collect();
     stow_types::unit_graph::resolved_task_graph(&lean, rustc_version)
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -119,7 +122,7 @@ pub fn request_plan_parts(
 ) -> CargoResult<RequestPlanParts> {
     // A request is served at the dev profile; the release nodes of a
     // source enter through the preheat lanes (stow#1012).
-    let graph = resolved_task_graph(units, rustc_version, NodeProfile::Dev)?;
+    let graph = resolved_task_graph(units, rustc_version, &NodeProfile::Dev)?;
     let root_key = roots.iter().find(|key| key.kind == StowUnitKind::Lib);
     let root_task_id = root_key
         .map(|key| {
@@ -171,7 +174,7 @@ pub fn enqueue_requests_from_output(
     rustc_version: &WireRustcVersion,
     source: EnqueueSource,
     downloads: u64,
-    profile: NodeProfile,
+    profile: &NodeProfile,
 ) -> CargoResult<(Vec<EnqueueRequest>, BTreeSet<String>)> {
     let graph = resolved_task_graph(units, rustc_version, profile)?;
     enqueue_requests_inner(&graph, &BTreeSet::new(), source, downloads)
@@ -221,7 +224,7 @@ pub fn enqueue_requests_inner(
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
             preserve_lockfile: false,
             host_side: node.identity.host_side,
-            profile: node.identity.profile,
+            profile: node.identity.profile.clone(),
             explicit_spelling: node.explicit_spelling,
         });
     }

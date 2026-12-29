@@ -411,7 +411,7 @@ impl ArtifactIndex {
             &self.header.target,
             &self.header.rustc_version,
             row.unit_shape.side,
-            row.node_profile,
+            row.node_profile.clone(),
         )
     }
 }
@@ -1094,7 +1094,7 @@ mod tests {
             rustc_version: slice.header.rustc_version.clone(),
             preserve_lockfile: false,
             host_side: false,
-            profile: owner.node_profile,
+            profile: owner.node_profile.clone(),
             explicit_spelling: crate::public_cache::ExplicitSpelling::default(),
             dependency_subgraph: crate::api::TaskSubgraph::default(),
         };

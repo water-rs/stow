@@ -495,6 +495,7 @@ const LOCAL_BUILD: u8 = 1 << 7;
 fn write_node(
     buf: &mut Vec<u8>,
     node: &Node,
+    profile: Option<u32>,
     state: Option<(&State, i64)>,
     extra: Option<&Extra>,
     demand: i64,
@@ -508,6 +509,9 @@ fn write_node(
     buf.push(node.rustc);
     buf.push(node.status as u8 | if node.local_build { LOCAL_BUILD } else { 0 });
     buf.push(node.flags.0);
+    if let Some(profile) = profile {
+        buf.extend_from_slice(&profile.to_le_bytes());
+    }
     if let Some((state, priority)) = state {
         // The slot is part of the record: the `node_digests` rows are
         // keyed by it, so a wake must give every state the slot it
@@ -689,6 +693,11 @@ impl SpanEncoder {
                     write_node(
                         buf,
                         node,
+                        node.flags.configured().then(|| {
+                            graph
+                                .profiles
+                                .id(u32::try_from(ix).expect("node indexes fit u32"))
+                        }),
                         state.map(|state| (state, graph.priorities.at(state.priority))),
                         extra,
                         graph.demand.get(node.state),
@@ -1212,6 +1221,14 @@ impl SnapshotLoader {
         let local_build = status_byte & LOCAL_BUILD != 0;
         let status = Status::from_byte(status_byte & !LOCAL_BUILD)?;
         let flags = Flags(bytes.u8()?);
+        if flags.configured() {
+            graph.profiles.load(
+                u32::try_from(graph.nodes.len()).map_err(|_| {
+                    QueueError::Invariant("snapshot node count overflows u32".into())
+                })?,
+                bytes.u32()?,
+            );
+        }
         let (state, demand) = if status.has_state() {
             let slot = bytes.u32()?;
             let first_requested = bytes.i64()?;
@@ -1384,6 +1401,7 @@ impl SnapshotLoader {
             )));
         }
         graph.intern.index();
+        graph.profiles.decode(&graph.intern, &graph.nodes)?;
         graph.clear_dirty_after_load();
         let needs = graph.rebuild_after_load()?;
         Ok((graph, needs))

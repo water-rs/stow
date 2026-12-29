@@ -16,7 +16,7 @@ use oci_client::manifest::OciImageManifest;
 use stow_types::api::{EnqueueRequest, SubmissionSource, SubmissionTree};
 use stow_types::identity::{CrateName, CrateVersion, TargetTriple, WireRustcVersion};
 use stow_types::index::{ArtifactIndexRow, STOW_INDEX_MEDIA_TYPE, index_tag};
-use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+use stow_types::public_cache::UnitInvocation;
 use stow_types::registry::{CacheRepository, cache_repository};
 use stow_types::stow_error;
 use stow_types::task_graph::TaskNodeIdentity;
@@ -40,6 +40,9 @@ pub struct ManualArgs {
     /// `[[project]] repo = "https://github.com/<owner>/<name>"`.
     #[arg(long)]
     pub projects: Option<PathBuf>,
+    /// Use a single project's exact commit and its unchanged Cargo.lock.
+    #[arg(long, requires = "projects", conflicts_with_all = ["crates", "dirs"], value_parser = stow_resolver::GitCommit::parse)]
+    locked_revision: Option<stow_resolver::GitCommit>,
     /// Pinned source trees (stow#558) for `--projects` entries whose
     /// git checkout does not carry every Rust input — see
     /// `preheat/source-trees.toml`. Only meaningful with `--projects`.
@@ -315,6 +318,7 @@ async fn resolve_sources(
     let targets = targets.to_vec();
     let rustc_version = rustc_version.clone();
     let projects = args.projects.clone();
+    let revision = args.locked_revision.clone();
     let source_trees = args.source_trees.clone();
     let dirs = args.dirs.clone();
     let (sources, non_additive, failures, unresolved_projects) =
@@ -362,6 +366,7 @@ async fn resolve_sources(
                     &mut pool,
                     path,
                     source_trees.as_ref(),
+                    revision.as_ref(),
                     &targets,
                     &rustc_version,
                     &mut sources,
@@ -425,6 +430,7 @@ fn resolve_projects_lane(
     pool: &mut crate::resolve::ResolvePool,
     projects: &Path,
     source_trees: Option<&PathBuf>,
+    revision: Option<&stow_resolver::GitCommit>,
     targets: &[TargetTriple],
     rustc_version: &WireRustcVersion,
     sources: &mut Vec<Vec<EnqueueRequest>>,
@@ -433,6 +439,11 @@ fn resolve_projects_lane(
 ) -> stow_types::error::Result<()> {
     let repos = tokio::runtime::Handle::current()
         .block_on(crate::projects::load_projects_file(projects))?;
+    if revision.is_some() && repos.len() != 1 {
+        return Err(stow_error!(
+            "--locked-revision requires exactly one project"
+        ));
+    }
     let trees = crate::source_trees::load_optional_source_trees(source_trees, &repos)?;
     let mut progress = SourceProgress::new(repos.len());
     pool.run(
@@ -444,6 +455,7 @@ fn resolve_projects_lane(
                 targets,
                 rustc_version,
                 trees.as_ref().and_then(|trees| trees.get(repo)),
+                revision,
             )
         },
         |_, repo, result| {
@@ -575,7 +587,7 @@ pub fn covered_slice_nodes<'a>(
             target: target.clone(),
             rustc_version: rustc_version.clone(),
             host_side,
-            profile: row.node_profile,
+            profile: row.node_profile.clone(),
         };
         shapes
             .entry((identity, dependency_identity))
@@ -602,7 +614,9 @@ pub fn covered_slice_nodes<'a>(
             // The flag the node's own request carries — rows for nodes
             // nothing asked about answer the historical two-shape rule.
             let spelling = spelling(&identity.task_id(context));
-            required_unit_shapes(identity.host_side, invocation, spelling)
+            identity
+                .profile
+                .required_shapes(identity.host_side, invocation, spelling)
                 .iter()
                 .all(|shape| served.contains(shape))
         })
@@ -828,6 +842,30 @@ pub async fn published_slice(
 mod tests {
     use super::*;
 
+    #[test]
+    fn locked_revision_requires_a_project_and_a_full_commit() {
+        use clap::Parser as _;
+        let parse = |lane: &str, revision: &str| {
+            crate::Cli::try_parse_from([
+                "stow-admin",
+                "preheat",
+                "manual",
+                "--rustc-version",
+                "1.99.0",
+                lane,
+                "input.toml",
+                "--locked-revision",
+                revision,
+            ])
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert!(parse("--crates", sha).is_err());
+        assert!(parse("--dirs", sha).is_err());
+        assert!(parse("--projects", "main").is_err());
+        assert!(parse("--projects", &sha[..8]).is_err());
+        assert!(parse("--projects", sha).is_ok());
+    }
+
     fn uncovered_count(
         trees: &[SubmissionTree],
         slices: &[stow_types::api::PublishedIndexSlice],
@@ -914,7 +952,7 @@ mod tests {
                         panic: PanicStrategy::Unwind,
                         strip: StripLevel::None,
                     },
-                    node_profile: node.profile,
+                    node_profile: node.profile.clone(),
                     emit: vec!["metadata".to_owned()],
                     unit_shape: UnitShape {
                         side: UnitSide::Target,

@@ -210,13 +210,12 @@ impl GeneratedConflict {
             || crate::identity::parse_rustc_full_version(&self.rustc_full_version)?.0
                 != self.node.rustc_version
             || !self.dependency_task_ids.windows(2).all(|w| w[0] < w[1])
-            || !crate::public_cache::required_unit_shapes(
-                self.node.host_side,
-                native,
-                self.spelling,
-            )
-            .iter()
-            .any(|s| s.invocation == self.invocation)
+            || !self
+                .node
+                .profile
+                .required_shapes(self.node.host_side, native, self.spelling)
+                .iter()
+                .any(|s| s.invocation == self.invocation)
             || self.verifier == 0
             || !hash(&self.path_sha256)
             || !self

@@ -348,15 +348,105 @@ fn validate_profile(
     task: &BuildTaskPayload,
     artifact: &PlannedArtifact,
 ) -> stow_types::error::Result<()> {
-    if artifact.node_profile == task.profile {
-        return Ok(());
+    use stow_types::artifact::ArtifactKind;
+    use stow_types::public_cache::{UnitInvocation, UnitKind, UnitSide};
+    use stow_types::upload_plan::{
+        BuildScriptInputs, CandidateIdentity, ConsumerInputs, candidate_compile_key,
+    };
+    if artifact.node_profile != task.profile {
+        return Err(stow_types::stow_error!(
+            "planned artifact {} was built under profile {} but the task requires {}",
+            artifact.oci_reference,
+            artifact.node_profile,
+            task.profile
+        ));
     }
-    Err(stow_types::stow_error!(
-        "planned artifact {} was built under profile {} but the task requires {}",
-        artifact.oci_reference,
-        artifact.node_profile,
-        task.profile
-    ))
+    let Some(profile) = task.profile.effective() else {
+        return Ok(());
+    };
+    let script = artifact.kind == ArtifactKind::BuildScript;
+    let unit = profile.unit(script).ok_or_else(|| {
+        stow_types::stow_error!("task {} has no configured build script", task.task_id)
+    })?;
+    let link = artifact.emit.iter().any(|mode| mode == "link");
+    let host = task.host_side || script;
+    if artifact.shared_invocations
+        || artifact.unit_shape.invocation != profile.invocation()
+        || (artifact.unit_shape.side == UnitSide::Host) != host
+        || (artifact.unit_shape.kind == UnitKind::Linked) != link
+        || (script && !link)
+    {
+        return Err(stow_types::stow_error!(
+            "configured artifact has the wrong unit shape for {}",
+            task.task_id
+        ));
+    }
+    if link
+        && let Some(reason) = unit.missing_sidecar(artifact.target.as_str(), &artifact.crate_types)
+    {
+        return Err(stow_types::stow_error!(
+            "configured artifact omits a required output for {}: {reason:?}",
+            task.task_id
+        ));
+    }
+    // The uploader receives no trusted compiler argv. Reconstruct the key
+    // from the dispatched profile, the proven closure and the directives
+    // that will travel in the bundle. A profile label alone proves nothing.
+    let identity = CandidateIdentity {
+        crate_name: artifact.crate_name.as_str(),
+        crate_version: &artifact.crate_version.to_string(),
+        target: artifact.target.as_str(),
+        rustc_version: artifact.rustc_version.as_str(),
+        features_json: &artifact.features_json.raw(),
+        dependency_c_metadata_json: &artifact.dependency_c_metadata_json.raw(),
+        kind: &artifact.kind,
+        profile: &artifact.profile,
+        crate_types: &artifact.crate_types,
+        emit: &artifact.emit,
+    };
+    let expected = stow_types::public_cache::artifact_profile(
+        unit.profile.clone(),
+        unit.profile.debuginfo != 0,
+        artifact.unit_shape.kind,
+        identity.links_image(),
+        script,
+    );
+    if artifact.profile != expected {
+        return Err(stow_types::stow_error!(
+            "configured compiler profile does not match task {}",
+            task.task_id
+        ));
+    }
+    let pinned = artifact.target.as_str().ends_with("-linux-gnu")
+        && (!host || profile.invocation() == UnitInvocation::Native);
+    let consumer = ConsumerInputs {
+        // Cargo's non-LTO profile requests object code without bitcode.
+        embed_bitcode: false,
+        cfgs: unit.cfgs().map(str::to_owned).collect(),
+        extra_codegen: unit.extra_codegen(link, script),
+        deployment: unit.deployment.clone(),
+        link_options: pinned
+            .then(|| stow_types::rustc::MOLD_LINK_ARG.to_owned())
+            .into_iter()
+            .collect(),
+        ..ConsumerInputs::stock()
+    };
+    let key = candidate_compile_key(
+        &identity,
+        &consumer,
+        &BuildScriptInputs::of(artifact.native.as_ref()),
+    )?;
+    if key != artifact.compile_key
+        || artifact.extra_filename.strip_prefix('-') != Some(artifact.c_metadata.as_str())
+        || stow_types::public_cache::stable_c_metadata_for_compile_key(&key)?
+            != artifact.c_metadata.as_str()
+    {
+        return Err(stow_types::stow_error!(
+            "configured compiler identity does not match task {}",
+            task.task_id
+        ));
+    }
+    Ok(())
 }
 
 /// Reject the plan unless every entry — and every cache-consumption claim —
@@ -755,7 +845,7 @@ fn pinned_target_twin(
         &input.target,
         &input.rustc_version,
         UnitSide::Target,
-        plan.node_profile,
+        plan.node_profile.clone(),
     );
     plan.kind == stow_types::artifact::ArtifactKind::Rlib
         && plan.unit_shape == explicit_host
@@ -1465,7 +1555,7 @@ pub mod tests {
             artifact_kind: ArtifactKind::BuildScript,
             crate_types: vec![RustCrateType::Bin],
             profile: library.profile.clone(),
-            node_profile: library.node_profile,
+            node_profile: library.node_profile.clone(),
             emit: library.emit.clone(),
             unit_shape: stow_types::public_cache::UnitShape {
                 side: stow_types::public_cache::UnitSide::Host,
@@ -2391,6 +2481,114 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn configured_profile_must_prove_the_actual_compiler_inputs() {
+        use stow_types::node_profile::{
+            CompilerFlag, DeploymentTargets, NodeProfile, SplitDebuginfo, UnitSettings,
+        };
+        use stow_types::public_cache::{
+            UnitInvocation, UnitSide, stable_unit_identity_for_package,
+        };
+        use stow_types::rustc::ParsedRustcArgs;
+
+        let mut task = task();
+        let mut row = planned("demo", "1.0.0");
+        let flags = [
+            "-C",
+            "symbol-mangling-version=v0",
+            "--cfg",
+            "workspace_client",
+        ]
+        .map(str::to_owned);
+        let mut args = [
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--emit=link",
+            "--out-dir",
+            "deps",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "codegen-units=16",
+            "-C",
+            "debuginfo=1",
+            "-C",
+            "split-debuginfo=unpacked",
+            "lib.rs",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        args.extend(flags.iter().map(std::ffi::OsString::from));
+        let mut parsed = ParsedRustcArgs::parse(&args).unwrap();
+        parsed.deployment = DeploymentTargets::read(|key| {
+            (key == "MACOSX_DEPLOYMENT_TARGET").then(|| Some("12.0".into()))
+        })
+        .unwrap();
+        let fingerprint = stable_unit_identity_for_package(
+            &parsed,
+            "demo",
+            "1.0.0",
+            task.target.as_str(),
+            task.rustc_version.as_str(),
+            &task.features_json.raw(),
+            &row.dependency_c_metadata_json.raw(),
+        )
+        .unwrap();
+        row.compile_key = fingerprint.compile_key;
+        row.c_metadata = CMetadata::parse(&fingerprint.c_metadata).unwrap();
+        row.extra_filename = fingerprint.extra_filename;
+        row.profile.debuginfo = 1;
+        let settings = UnitSettings {
+            profile: row.profile.clone(),
+            codegen_units: std::num::NonZeroU32::new(16),
+            split_debuginfo: Some(SplitDebuginfo::Unpacked),
+            rustflags: CompilerFlag::parse(&flags).unwrap(),
+            deployment: parsed.deployment,
+        };
+        let profile = |unit| {
+            NodeProfile::from_units(false, false, UnitInvocation::Native, unit, None).unwrap()
+        };
+        task.profile = profile(settings.clone());
+        row.node_profile = task.profile.clone();
+        super::validate_profile(&task, &row).unwrap();
+
+        let mut mismatched = row.clone();
+        mismatched.unit_shape.side = UnitSide::Host;
+        assert!(super::validate_profile(&task, &mismatched).is_err());
+        mismatched = row.clone();
+        mismatched.extra_filename.push('0');
+        assert!(super::validate_profile(&task, &mismatched).is_err());
+        mismatched = row.clone();
+        mismatched.shared_invocations = true;
+        assert!(super::validate_profile(&task, &mismatched).is_err());
+        for wrong in [
+            UnitSettings {
+                codegen_units: std::num::NonZeroU32::new(8),
+                ..settings.clone()
+            },
+            UnitSettings {
+                deployment: DeploymentTargets::EMPTY,
+                ..settings.clone()
+            },
+            UnitSettings {
+                split_debuginfo: None,
+                ..settings.clone()
+            },
+            UnitSettings {
+                rustflags: Vec::new(),
+                ..settings
+            },
+        ] {
+            // Relabel both the dispatched task and its untrusted row. The
+            // compiler key must still bind every one of these settings.
+            task.profile = profile(wrong);
+            row.node_profile = task.profile.clone();
+            assert!(super::validate_profile(&task, &row).is_err());
+        }
+    }
+
     fn planned(crate_name: &str, version: &str) -> PlannedArtifact {
         let mut artifact = PlannedArtifact {
             shared_invocations: false,
@@ -2488,7 +2686,7 @@ pub mod tests {
             &host.target,
             &host.rustc_version,
             UnitSide::Target,
-            host.node_profile,
+            host.node_profile.clone(),
         )
         .task_id(&target.dependency_identity);
         host.dependency_task_ids = vec![id];

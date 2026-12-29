@@ -421,11 +421,7 @@ fn source_reclamation_preserves_repeated_offline_resolution() {
     );
 }
 
-#[test]
-fn operator_lockfile_preservation_keeps_the_resolved_dependency_context() {
-    let scratch = tempfile::tempdir().unwrap();
-    let reg = scratch.path().join("registry");
-    std::fs::create_dir_all(&reg).unwrap();
+fn locked_dependency(reg: &Path) -> String {
     let fixture = |version| Fixture {
         name: "dep",
         version,
@@ -435,16 +431,24 @@ fn operator_lockfile_preservation_keeps_the_resolved_dependency_context() {
         yanked: false,
         proc_macro: false,
     };
-    let checksum = publish(&reg, &fixture("1.0.0"));
-    publish(&reg, &fixture("1.0.1"));
-    let (_home, resolver) = resolver_at(&reg);
-    let lock = toml_document(&json!({
+    let checksum = publish(reg, &fixture("1.0.0"));
+    publish(reg, &fixture("1.0.1"));
+    toml_document(&json!({
         "version": 4,
         "package": [
             { "name": "root", "version": "0.0.0", "dependencies": ["dep"] },
             { "name": "dep", "version": "1.0.0", "source": CRATES_IO, "checksum": checksum },
         ],
-    }));
+    }))
+}
+
+#[test]
+fn operator_lockfile_preservation_keeps_the_resolved_dependency_context() {
+    let scratch = tempfile::tempdir().unwrap();
+    let reg = scratch.path().join("registry");
+    std::fs::create_dir_all(&reg).unwrap();
+    let lock = locked_dependency(&reg);
+    let (_home, resolver) = resolver_at(&reg);
     let mut outputs = Vec::new();
     for preserve_lockfile in [true, false] {
         let dir = scratch
@@ -1200,7 +1204,7 @@ fn host_dependency_sharing_is_projected_per_profile() {
             pinned_rustc_version(),
             stow_types::api::EnqueueSource::CrateUpdate,
             0,
-            profile,
+            &profile,
         )
         .unwrap();
         let pm = requests
@@ -1350,7 +1354,7 @@ fn a_host_tasks_closure_pins_deduped_packages_at_target_sides() {
         pinned_rustc_version(),
         stow_types::api::EnqueueSource::CrateUpdate,
         0,
-        DEV,
+        &DEV,
     )
     .unwrap();
 
@@ -1888,6 +1892,64 @@ fn locked_project(dir: &Path, deps: &Value, packages: &Value) {
         toml_document(&json!({ "version": 3, "package": packages })),
     )
     .unwrap();
+}
+
+#[test]
+fn locked_revision_uses_the_selected_commits_dependencies() {
+    let work = tempfile::tempdir().unwrap();
+    let reg = work.path().join("registry");
+    std::fs::create_dir_all(&reg).unwrap();
+    let lock = locked_dependency(&reg);
+    let repo = work.path().join("project");
+    git_origin(&repo);
+    let url = repo_url(&repo);
+    project(&repo, &json!({"dep":"1"}));
+    let commit = |message: &str| {
+        git_in(&repo, &["add", "Cargo.toml", "src/lib.rs"]);
+        git_in(&repo, &["commit", "-qm", message]);
+        stow_resolver::GitCommit::parse(&git_head(&repo)).unwrap()
+    };
+    let missing = commit("no lockfile");
+    std::fs::write(repo.join("Cargo.lock"), lock).unwrap();
+    git_in(&repo, &["add", "Cargo.lock"]);
+    let pinned = commit("pinned");
+    project(&repo, &json!({"dep":"=1.0.1"}));
+    let stale = commit("manifest moved");
+    let targets = ["x86_64-unknown-linux-gnu".to_owned()];
+    let rustc = pinned_rustc_version();
+    let (_home, resolver) = resolver_at(&reg);
+    let resolve = |id| resolver.resolve_locked_git(url.as_str(), id, &targets, rustc, 0, None);
+    let check = |result: stow_resolver::ProjectResolve, version: &str| {
+        let source = result.into_resolved().unwrap();
+        assert_eq!(requested_crates(&source), ["dep"]);
+        for task in &source.targets[0].1 {
+            assert_eq!(task.version.to_string(), version);
+            assert!(!task.preserve_lockfile);
+        }
+    };
+    check(resolve(&pinned).unwrap(), "1.0.0");
+    check(
+        resolver
+            .resolve_git(url.as_str(), &pinned.to_hex(), &targets, rustc, 0, None)
+            .unwrap(),
+        "1.0.1",
+    );
+    let error = resolve(&missing).unwrap_err();
+    assert!(format!("{error:#}").contains("Cargo.lock"), "{error:#}");
+    let error = resolve(&stale).unwrap_err();
+    assert!(format!("{error:#}").contains("--locked"), "{error:#}");
+    let preparation = source_preparation(&stale.to_hex(), "vendor/sub", &url, &missing.to_hex());
+    let error = resolver
+        .resolve_locked_git(
+            url.as_str(),
+            &pinned,
+            &targets,
+            rustc,
+            0,
+            Some(&preparation),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("source-trees"), "{error:#}");
 }
 
 /// The lockfile's git-source string for a pinned sha
@@ -3135,7 +3197,7 @@ fn merkle_context_propagates_from_offline_resolve() {
     assert_eq!(dep_features(&unsafe_), vec!["unsafe".to_owned()]);
 
     let parent = |out: &[(String, stow_resolver::StowResolveOutput)]| {
-        let graph = stow_resolver::resolved_task_graph(&out[0].1.units, rustc, DEV).unwrap();
+        let graph = stow_resolver::resolved_task_graph(&out[0].1.units, rustc, &DEV).unwrap();
         let index = graph
             .nodes()
             .iter()
@@ -3231,7 +3293,7 @@ fn explicit_spelling_marks_proc_macro_closures() {
         )
         .unwrap();
     let graph =
-        stow_resolver::resolved_task_graph(&out[0].1.units, pinned_rustc_version(), DEV).unwrap();
+        stow_resolver::resolved_task_graph(&out[0].1.units, pinned_rustc_version(), &DEV).unwrap();
     let apart = stow_types::public_cache::ExplicitSpelling::KeysApart;
     let native = stow_types::public_cache::ExplicitSpelling::KeysAsNative;
     assert_eq!(
@@ -3367,7 +3429,7 @@ fn a_registry_crate_over_a_patched_package_mints_no_node() {
         pinned_rustc_version(),
         stow_types::api::EnqueueSource::CrateUpdate,
         0,
-        DEV,
+        &DEV,
     )
     .unwrap();
     let mut minted: Vec<&str> = requests

@@ -1651,7 +1651,7 @@ async fn submit_command(
                 &rustc_version,
                 stow_types::api::EnqueueSource::CacheMiss,
                 args.downloads,
-                stow_types::node_profile::NodeProfile::Dev,
+                &stow_types::node_profile::NodeProfile::Dev,
             )
             .map_err(|error| stow_error!("submit task graph: {error:#}"))?;
             for task in &mut tasks {

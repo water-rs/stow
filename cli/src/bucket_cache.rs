@@ -2133,6 +2133,7 @@ mod tests {
             unrecognized_flags: Vec::new(),
             embed_metadata: None,
             embed_bitcode: false,
+            deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
             extra_codegen: Vec::new(),
             link_options: Vec::new(),
             virtual_path_remaps: vec![

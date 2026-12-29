@@ -40,6 +40,7 @@ use tracing::{debug, info};
 
 use crate::emit::emit_units;
 use crate::enqueue::enqueue_requests_from_output;
+use crate::profiles::ProjectTarget;
 use crate::scope::ProjectResolve;
 use crate::select::select_ws_with_opts;
 use crate::units::{StowResolveOutput, StowUnitKind};
@@ -64,14 +65,15 @@ pub struct ResolveOptions {
     /// Contents of the root `Cargo.lock` the caller dropped — yanked
     /// admission + git pins. `None` when the tree never had a lockfile.
     pub dropped_lockfile: Option<String>,
-    /// Keep a published crate's bundled lockfile for an operator submit.
+    /// Keep a published crate's bundled lockfile. For a project, also
+    /// require Cargo to accept the checked-in lockfile without changes.
     pub preserve_lockfile: bool,
 }
 
 /// What an admin resolve lane learns about the source: publish-shape
 /// flags plus the per-target task batch — `worker_resolver::SourceResolve`
 /// parity.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SourceResolve {
     /// Whether the source ships a `[[bin]]` — the binaries lane's skip
     /// condition, taken from cargo's own target knowledge.
@@ -89,6 +91,14 @@ pub struct SourceResolve {
         ),
         stow_types::non_additive::FeatureEvidence,
     >,
+}
+
+#[derive(Clone, Copy)]
+struct GitProject<'a> {
+    url: &'a str,
+    git_ref: &'a str,
+    locked: bool,
+    preparation: Option<&'a crate::prepare::SourcePreparation>,
 }
 
 /// A native resolve session: toolchain facts, the isolated cargo home,
@@ -384,7 +394,7 @@ impl Resolver {
     /// highest-priority config source, so no ambient config can
     /// override them. Values go through `toml::Value`'s `Display` so
     /// Windows paths escape correctly; a non-UTF-8 path is an error.
-    fn gctx(&self, cwd: &Path, host: &str) -> CargoResult<GlobalContext> {
+    fn gctx(&self, cwd: &Path, host: &str, locked: bool) -> CargoResult<GlobalContext> {
         let shim = self
             .shims
             .get(host)
@@ -410,7 +420,7 @@ impl Resolver {
             false,
             None,
             false,
-            false,
+            locked,
             false,
             &target_dir,
             &[],
@@ -434,7 +444,7 @@ impl Resolver {
     /// # Errors
     /// Cargo cache tracking, locking or source removal fails.
     pub fn reclaim_sources(&mut self) -> CargoResult<()> {
-        let gctx = self.gctx(self.dir.path(), &self.host_triple)?;
+        let gctx = self.gctx(self.dir.path(), &self.host_triple, false)?;
         reclaim_sources(&gctx)
     }
 
@@ -455,6 +465,16 @@ impl Resolver {
         opts: &ResolveOptions,
         targets: &[String],
     ) -> CargoResult<Vec<(String, StowResolveOutput)>> {
+        self.resolve_with(manifest, opts, targets, |_, output| Ok(output))
+    }
+
+    fn resolve_with<T>(
+        &self,
+        manifest: &Path,
+        opts: &ResolveOptions,
+        targets: &[String],
+        mut emit: impl FnMut(ProjectTarget<'_, '_>, StowResolveOutput) -> CargoResult<T>,
+    ) -> CargoResult<Vec<(String, T)>> {
         // `default` inside the feature list is the lanes' spelling of
         // "the package's default feature set", which
         // `uses_default_features` already carries — the callers derive
@@ -485,9 +505,12 @@ impl Resolver {
                 .push(target.as_str());
         }
         let cwd = manifest.parent().context("manifest has no parent dir")?;
+        // Stripping dev-dependencies from a published crate can
+        // legitimately shorten its lockfile. A pinned project is intact.
+        let locked = opts.preserve_lockfile && !opts.members_are_crates_io;
         let gctxs: Vec<GlobalContext> = groups
             .keys()
-            .map(|host| self.gctx(cwd, host))
+            .map(|host| self.gctx(cwd, host, locked))
             .collect::<CargoResult<_>>()?;
         let wss: Vec<Workspace> = gctxs
             .iter()
@@ -541,14 +564,20 @@ impl Resolver {
                         host,
                         opts.members_are_crates_io,
                     )?;
-                    outputs.push((
-                        (*target).to_owned(),
-                        StowResolveOutput {
-                            units,
-                            roots,
-                            has_binary,
-                        },
-                    ));
+                    let input = ProjectTarget {
+                        workspace: &wss[index],
+                        packages: &selection.pkg_set,
+                        target,
+                        host,
+                        kind: kinds[0],
+                        cfg: target_data.cfg(kinds[0]),
+                    };
+                    let graph = StowResolveOutput {
+                        units,
+                        roots,
+                        has_binary,
+                    };
+                    outputs.push(((*target).to_owned(), emit(input, graph)?));
                 }
             }
         }
@@ -682,6 +711,64 @@ impl Resolver {
         downloads: u64,
         preparation: Option<&crate::prepare::SourcePreparation>,
     ) -> CargoResult<ProjectResolve> {
+        self.resolve_git_project(
+            GitProject {
+                url,
+                git_ref,
+                locked: false,
+                preparation,
+            },
+            targets,
+            rustc_version,
+            downloads,
+        )
+    }
+
+    /// Resolve a specific checkout with the same lockfile constraint
+    /// as Cargo's `--locked`. Only crates.io dependencies become nodes.
+    ///
+    /// # Errors
+    /// As for [`Self::resolve_git`], or if the revision, source
+    /// declaration or committed lockfile does not match.
+    pub fn resolve_locked_git(
+        &self,
+        url: &str,
+        revision: &crate::prepare::GitCommit,
+        targets: &[String],
+        rustc_version: &WireRustcVersion,
+        downloads: u64,
+        preparation: Option<&crate::prepare::SourcePreparation>,
+    ) -> CargoResult<ProjectResolve> {
+        anyhow::ensure!(
+            preparation.is_none_or(|source| source.commit() == revision),
+            "locked revision differs from the source-trees declaration"
+        );
+        self.resolve_git_project(
+            GitProject {
+                url,
+                git_ref: &revision.to_hex(),
+                locked: true,
+                preparation,
+            },
+            targets,
+            rustc_version,
+            downloads,
+        )
+    }
+
+    fn resolve_git_project(
+        &self,
+        project: GitProject<'_>,
+        targets: &[String],
+        rustc_version: &WireRustcVersion,
+        downloads: u64,
+    ) -> CargoResult<ProjectResolve> {
+        let GitProject {
+            url,
+            git_ref,
+            locked,
+            preparation,
+        } = project;
         let scratch = tempfile::Builder::new()
             .prefix("stow-src-git-")
             .tempdir()
@@ -696,6 +783,24 @@ impl Resolver {
         // declared source lands: an imported tree's manifest+lockfile
         // pair can never displace the manifest the project selects.
         let manifest_path = crate::fetch::select_manifest(&root)?;
+        if locked {
+            if preparation.is_none() {
+                let actual = crate::prepare::rev_parse_head(&root)?;
+                anyhow::ensure!(
+                    actual == git_ref,
+                    "locked revision {git_ref} checked out as {actual}"
+                );
+            }
+            let lock = manifest_path.with_file_name("Cargo.lock");
+            let metadata = lock.symlink_metadata().with_context(|| {
+                format!("locked revision {git_ref} requires {}", lock.display())
+            })?;
+            anyhow::ensure!(
+                metadata.is_file(),
+                "{} must be a regular file",
+                lock.display()
+            );
+        }
         if let Some(preparation) = preparation {
             crate::prepare::verify_project_commit(&root, preparation)?;
             crate::prepare::prepare_source_trees_with_cache(
@@ -709,18 +814,7 @@ impl Resolver {
         {
             return Ok(ProjectResolve::OutOfScope(out_of_scope));
         }
-        let tree = crate::fetch::prepare_selected_manifest(&manifest_path, true)?;
-        let opts = ResolveOptions {
-            members_are_crates_io: false,
-            dropped_lockfile: tree.dropped_lockfile,
-            ..ResolveOptions::default()
-        };
-        let outputs = self.resolve(&tree.manifest_path, &opts, targets)?;
-        Ok(ProjectResolve::Resolved(Self::source_resolve(
-            &outputs,
-            rustc_version,
-            downloads,
-        )?))
+        self.project_source(&manifest_path, targets, rustc_version, downloads, locked)
     }
 
     /// The admin local-dirs lane: a project tree already on disk. Its
@@ -745,49 +839,42 @@ impl Resolver {
         {
             return Ok(ProjectResolve::OutOfScope(out_of_scope));
         }
-        let tree = crate::fetch::prepare_selected_manifest(&manifest_path, true)?;
-        let opts = ResolveOptions {
-            members_are_crates_io: false,
+        self.project_source(&manifest_path, targets, rustc_version, downloads, false)
+    }
+
+    fn project_source(
+        &self,
+        manifest: &Path,
+        targets: &[String],
+        rustc: &WireRustcVersion,
+        downloads: u64,
+        preserve_lockfile: bool,
+    ) -> CargoResult<ProjectResolve> {
+        let tree = crate::fetch::prepare_selected_manifest(manifest, !preserve_lockfile)?;
+        let options = ResolveOptions {
+            preserve_lockfile,
             dropped_lockfile: tree.dropped_lockfile,
             ..ResolveOptions::default()
         };
-        let outputs = self.resolve(&tree.manifest_path, &opts, targets)?;
-        Ok(ProjectResolve::Resolved(Self::source_resolve(
-            &outputs,
-            rustc_version,
-            downloads,
-        )?))
+        let mut resolved = SourceResolve::default();
+        resolved.targets =
+            self.resolve_with(&tree.manifest_path, &options, targets, |target, output| {
+                resolved.record(&output);
+                target.requests(&output.units, rustc, downloads)
+            })?;
+        Ok(ProjectResolve::Resolved(resolved))
     }
 
-    /// `source_resolve` parity: per-target unit outputs → per-target
-    /// enqueue batches, plus the lane's publish-shape flags.
+    // Registry preheat compiles under the consumer defaults. A
+    // dependency's own workspace profiles never affect its users.
     fn source_resolve(
         outputs: &[(String, StowResolveOutput)],
         rustc_version: &WireRustcVersion,
         downloads: u64,
     ) -> CargoResult<SourceResolve> {
-        let mut has_binary = false;
-        let mut has_library = false;
-        let mut batches = Vec::with_capacity(outputs.len());
-        let mut non_additive_features = BTreeMap::new();
+        let mut resolved = SourceResolve::default();
         for (target, output) in outputs {
-            if output.roots.iter().any(|key| key.kind == StowUnitKind::Lib) {
-                has_library = true;
-            }
-            has_binary |= output.has_binary;
-            for unit in &output.units {
-                if unit.is_crates_io
-                    && let (Ok(name), Ok(ver)) = (
-                        stow_types::identity::CrateName::parse(&unit.name),
-                        unit.version.parse::<stow_types::identity::CrateVersion>(),
-                    )
-                {
-                    non_additive_features.insert((name, ver), unit.non_additive_features.clone());
-                }
-            }
-            // Every profile's nodes of the one resolved graph: the dev
-            // set and the release set a `--release` consumer is served
-            // from (stow#1012).
+            resolved.record(output);
             let mut requests = Vec::new();
             for profile in NodeProfile::ALL {
                 requests.extend(
@@ -796,19 +883,34 @@ impl Resolver {
                         rustc_version,
                         EnqueueSource::CrateUpdate,
                         downloads,
-                        profile,
+                        &profile,
                     )?
                     .0,
                 );
             }
-            batches.push((target.clone(), requests));
+            resolved.targets.push((target.clone(), requests));
         }
-        Ok(SourceResolve {
-            has_binary,
-            has_library,
-            targets: batches,
-            non_additive_features,
-        })
+        Ok(resolved)
+    }
+}
+
+impl SourceResolve {
+    fn record(&mut self, output: &StowResolveOutput) {
+        if output.roots.iter().any(|key| key.kind == StowUnitKind::Lib) {
+            self.has_library = true;
+        }
+        self.has_binary |= output.has_binary;
+        for unit in &output.units {
+            if unit.is_crates_io
+                && let (Ok(name), Ok(ver)) = (
+                    stow_types::identity::CrateName::parse(&unit.name),
+                    unit.version.parse::<stow_types::identity::CrateVersion>(),
+                )
+            {
+                self.non_additive_features
+                    .insert((name, ver), unit.non_additive_features.clone());
+            }
+        }
     }
 }
 

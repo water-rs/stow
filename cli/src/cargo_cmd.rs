@@ -291,11 +291,9 @@ async fn run_inner(
     // extra-codegen, so the workspace keeps its *local* cache and loses
     // only the remote half: every unit is local-only by construction
     // (stow#1006).
-    // Units compile for the target and, under `--target`, for the host.
-    let compiled_targets = project.facts.compiled_targets();
     if public_cache_mode.is_enabled()
         && let Some(divergence) =
-            crate::profile_guard::dev_profile_divergence(&project.facts, &compiled_targets).await?
+            crate::profile_guard::dev_profile_divergence(&project.facts).await?
     {
         let message = format!(
             "warning: stow public cache is disabled for this build because {divergence}; \
@@ -1330,16 +1328,6 @@ pub struct ProjectFacts {
 impl ProjectFacts {
     fn current_dir(&self) -> &Path {
         &self.current_dir
-    }
-
-    /// The targets units compile for: the consumer target and, under
-    /// `--target`, the host.
-    fn compiled_targets(&self) -> Vec<&str> {
-        if self.target_given {
-            vec![self.target.as_str(), self.host_target.as_str()]
-        } else {
-            vec![self.target.as_str()]
-        }
     }
 }
 
@@ -3172,7 +3160,7 @@ async fn expanded_graph(
         .map_or(project.target.as_str(), |family| family.host_triple());
     let graph = resolve_after_cargo_resolution(
         resolution_done,
-        workspace_deps::resolve_exact_dependency_graph(
+        workspace_deps::resolve_graph(
             manifest_path,
             &project.action,
             &project.cargo_args,
@@ -3182,6 +3170,7 @@ async fn expanded_graph(
             &stow_types::identity::WireRustcVersion::parse(project.rustc_version.as_str())
                 .wrap_err("parse rustc_version")?,
             env,
+            workspace_deps::FeatureMatching::Additive,
         ),
     )
     .await?;
@@ -8408,7 +8397,7 @@ mod tests {
                         format!("a-longer-feature-name-{index}"),
                     ],
                     profile: None,
-                    named: true,
+                    node_profile: Some(stow_types::node_profile::NodeProfile::Dev),
                 })
                 .collect(),
         }
@@ -9016,7 +9005,7 @@ mod tests {
                     host_side: true,
                     features: vec!["default".to_owned()],
                     profile: None,
-                    named: true,
+                    node_profile: Some(stow_types::node_profile::NodeProfile::Dev),
                 },
                 crate::unit_node::UnitNode {
                     requires_local: false,
@@ -9032,7 +9021,7 @@ mod tests {
                         panic: stow_types::platform::PanicStrategy::Unwind,
                         strip: stow_types::platform::StripLevel::None,
                     }),
-                    named: false,
+                    node_profile: None,
                 },
             ],
         };

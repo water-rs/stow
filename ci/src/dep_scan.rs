@@ -74,7 +74,7 @@ pub struct ProgramClaims {
     pub completed: Vec<stow_types::records::LocalProcMacro>,
     /// Dependency units compiled under a signed local-program declaration.
     pub compiled: Vec<stow_types::records::LocalProcMacro>,
-    /// This task's own manifest-relative build scripts, one per spelling
+    /// This task's own nonrelocatable build scripts, one per spelling
     /// that compiled one.
     pub local_scripts: Vec<LocalScript>,
 }
@@ -145,24 +145,23 @@ enum OutputOwner {
     Consumed(usize),
 }
 
-/// Manifest-relative build scripts remain local. Every other compiled
+/// Nonrelocatable build scripts remain local. Every other compiled
 /// script reaches the own-node check, so a dependency cache miss cannot
 /// silently compile a relocatable program again.
 fn scannable_captures(captures: &[CapturedRustcArtifact]) -> Vec<CapturedRustcArtifact> {
     captures
         .iter()
-        .filter(|captured| !is_manifest_relative_script(captured))
+        .filter(|captured| !is_local_script(captured))
         .cloned()
         .collect()
 }
 
-/// A compiled build script whose executable carries the builder's checkout
-/// path.
-fn is_manifest_relative_script(captured: &CapturedRustcArtifact) -> bool {
+/// A compiled build script whose path or debug outputs require local execution.
+fn is_local_script(captured: &CapturedRustcArtifact) -> bool {
     captured.restorable && captured.is_build_script() && captured.nonrelocatable_program
 }
 
-/// The manifest-relative build scripts among `captures` that belong to the
+/// The nonrelocatable build scripts among `captures` that belong to the
 /// task's own crate. They are planned nowhere, so this is the only record
 /// that the node's script was compiled under each spelling that owes it.
 fn own_local_scripts(
@@ -171,13 +170,10 @@ fn own_local_scripts(
     task: &BuildTaskPayload,
 ) -> stow_types::error::Result<Vec<LocalScript>> {
     let mut scripts = Vec::new();
-    for captured in captures
-        .iter()
-        .filter(|captured| is_manifest_relative_script(captured))
-    {
+    for captured in captures.iter().filter(|captured| is_local_script(captured)) {
         let package = package_for_capture(package_index, captured).ok_or_else(|| {
             stow_types::stow_error!(
-                "dep_scan could not attribute manifest-relative build script {} {} (c_metadata {}) to any package in cargo metadata",
+                "dep_scan could not attribute nonrelocatable build script {} {} (c_metadata {}) to any package in cargo metadata",
                 captured.package.as_deref().unwrap_or("<unknown>"),
                 captured.crate_version.as_deref().unwrap_or("<unknown>"),
                 captured.c_metadata
@@ -190,7 +186,7 @@ fn own_local_scripts(
         scripts.push(LocalScript {
             invocation: captured.invocation.ok_or_else(|| {
                 stow_types::stow_error!(
-                    "manifest-relative build script of {} (compile_key {}) carries no invocation stamp — the collector never saw it drain",
+                    "nonrelocatable build script of {} (compile_key {}) carries no invocation stamp — the collector never saw it drain",
                     package.name,
                     captured.compile_key
                 )
@@ -1466,6 +1462,18 @@ async fn build_scanned_artifact(
         ));
     }
     let build_script = artifact.artifact_kind == ArtifactKind::BuildScript;
+    let link = artifact.captured.emit.iter().any(|mode| mode == "link");
+    if !artifact
+        .captured
+        .consumer
+        .as_ref()
+        .is_some_and(|consumer| consumer.matches_node(&task.profile, link, build_script))
+    {
+        return Err(stow_types::stow_error!(
+            "captured cfgs or codegen inputs for {} do not match the task profile",
+            artifact.captured.crate_name
+        ));
+    }
     let resolved_artifact = resolve_artifact(cx, artifact_index)?;
     let dependencies = resolved_artifact.dependencies.clone();
     let (bundled, cargo_alias_paths) = bundled_outputs(&artifact.captured);
@@ -2504,6 +2512,7 @@ mod tests {
                 snapshot_path: None,
                 sha256: sha256.to_owned(),
             }],
+            consumer: Some(stow_types::upload_plan::ConsumerInputs::stock()),
             restorable: true,
             consumed: false,
             invocation: Some(stow_types::public_cache::UnitInvocation::Target),
@@ -3926,6 +3935,7 @@ mod tests {
                 snapshot_path: None,
                 sha256: "00".repeat(32),
             }],
+            consumer: Some(stow_types::upload_plan::ConsumerInputs::stock()),
             restorable: true,
             consumed: false,
             invocation: Some(stow_types::public_cache::UnitInvocation::Target),
@@ -4263,6 +4273,7 @@ mod tests {
                 snapshot_path: None,
                 sha256: "00".repeat(32),
             }],
+            consumer: Some(stow_types::upload_plan::ConsumerInputs::stock()),
             restorable: true,
             consumed: false,
             invocation: Some(stow_types::public_cache::UnitInvocation::Target),
@@ -4313,6 +4324,7 @@ mod tests {
                     snapshot_path,
                     sha256,
                 }],
+                consumer: Some(stow_types::upload_plan::ConsumerInputs::stock()),
                 restorable: true,
                 consumed: false,
                 invocation: Some(stow_types::public_cache::UnitInvocation::Target),

@@ -1984,7 +1984,7 @@ mod tests {
                     rustc_version: RUSTC,
                     dependency_identity: node.dependency_identity.as_str(),
                     host_side: node.host_side,
-                    profile: node.profile,
+                    profile: node.profile.clone(),
                 });
             node
         };

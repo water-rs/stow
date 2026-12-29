@@ -119,7 +119,7 @@ impl Inputs {
             target,
             rustc,
             row.unit_shape.side,
-            row.node_profile,
+            row.node_profile.clone(),
         );
         let task = identity.task_id(&row.dependency_identity()?);
         let explicit = !identity.host_side
@@ -338,7 +338,7 @@ impl Inputs {
                 target: node.target.clone(),
                 rustc_version: node.rustc_version.clone(),
                 host_side: node.host_side,
-                profile: node.profile,
+                profile: node.profile.clone(),
                 explicit_spelling: node.explicit_spelling,
                 dependency_subgraph: TaskSubgraph::from_resolved(&graph, ix)?,
                 preserve_lockfile: false,
@@ -389,7 +389,7 @@ impl Inputs {
                 target: identity.target.clone(),
                 rustc_version: identity.rustc_version.clone(),
                 host_side: identity.host_side,
-                profile: identity.profile,
+                profile: identity.profile.clone(),
                 explicit_spelling: input.explicit,
                 preserve_lockfile: false,
                 dependency_identity,
@@ -402,7 +402,11 @@ impl Inputs {
         // without changing offsets or the dependency indexes in the tree.
         let key = |ix: u32| {
             let node = &tree.nodes[ix as usize];
-            (node.target.as_str(), node.profile, node.task_id.as_str())
+            (
+                node.target.as_str(),
+                node.profile.clone(),
+                node.task_id.as_str(),
+            )
         };
         tree.roots.sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
         Ok(tree)
@@ -602,7 +606,7 @@ fn project_runner(
     units: &[stow_resolver::StowUnit],
     task: &BuildTaskPayload,
 ) -> Result<EnqueueRequest> {
-    let graph = stow_resolver::resolved_task_graph(units, &task.rustc_version, task.profile)
+    let graph = stow_resolver::resolved_task_graph(units, &task.rustc_version, &task.profile)
         .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))?;
     let expected = task.task_node_identity();
     let ix = graph
@@ -625,7 +629,7 @@ fn project_runner(
         source: EnqueueSource::CrateUpdate,
         dependency_subgraph: TaskSubgraph::from_resolved(&graph, ix)?,
         host_side: task.host_side,
-        profile: task.profile,
+        profile: task.profile.clone(),
         explicit_spelling: graph.nodes()[ix].explicit_spelling,
         preserve_lockfile: false,
     })
@@ -662,7 +666,7 @@ fn needs_script_resolution(
             && twin.features_json == host.features_json
             && twin.target == host.target
             && twin.rustc_version == host.rustc_version
-            && host.profile.host_can_share_target(twin.profile)
+            && host.profile.host_can_share_target(&twin.profile)
             && !host.deps.contains(&other)
     })
 }

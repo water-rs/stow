@@ -711,14 +711,14 @@ fn resolve_requests(cargo_home: &Path, manifest: &Path) -> Vec<EnqueueRequest> {
     resolve_requests_for_profile(
         cargo_home,
         manifest,
-        stow_types::node_profile::NodeProfile::Dev,
+        &stow_types::node_profile::NodeProfile::Dev,
     )
 }
 
 fn resolve_requests_for_profile(
     cargo_home: &Path,
     manifest: &Path,
-    profile: stow_types::node_profile::NodeProfile,
+    profile: &stow_types::node_profile::NodeProfile,
 ) -> Vec<EnqueueRequest> {
     let resolver = resolver_at(cargo_home);
     let host = host_triple();
@@ -803,7 +803,7 @@ fn payload_for(request: &EnqueueRequest) -> BuildTaskPayload {
         host_side: request.host_side,
         explicit_spelling: request.explicit_spelling,
         dependency_subgraph: request.dependency_subgraph.clone(),
-        profile: request.profile,
+        profile: request.profile.clone(),
     }
 }
 
@@ -1610,7 +1610,7 @@ fn metadata_replay_follows_reexports_and_ignores_build_script_dependencies() {
             &owner,
             &runtime,
             &capture,
-            &[task::CargoInvocation::Native; 2],
+            &[(task::CargoInvocation::Native, CargoSubcommand::Check); 2],
         )
         .await;
         let rows = records
@@ -1881,10 +1881,17 @@ async fn capture_task_invocation(
     capture: &Path,
     invocation: task::CargoInvocation,
 ) -> Vec<stow_types::capture::CapturedRustcArtifact> {
-    capture_task_invocations(cargo_home, reg, task, runtime, capture, &[invocation])
-        .await
-        .pop()
-        .expect("single invocation result")
+    capture_task_invocations(
+        cargo_home,
+        reg,
+        task,
+        runtime,
+        capture,
+        &[(invocation, CargoSubcommand::Check)],
+    )
+    .await
+    .pop()
+    .expect("single invocation result")
 }
 
 /// Run one or more invocations against the same workspace and a single
@@ -1897,7 +1904,7 @@ async fn capture_task_invocations(
     task: &BuildTaskPayload,
     runtime: &Path,
     capture: &Path,
-    invocations: &[task::CargoInvocation],
+    invocations: &[(task::CargoInvocation, CargoSubcommand)],
 ) -> Vec<Vec<stow_types::capture::CapturedRustcArtifact>> {
     let (_root, workspace) = wrapper_workspace(reg, task).await;
     let capture_dir = workspace.workspace_root().join(".stow-rustc-capture");
@@ -1911,6 +1918,7 @@ async fn capture_task_invocations(
     let wrappers = stow_shim::materialize_wrapper_shims(tools_dir.path(), runtime, capture)
         .expect("materialize wrapper shims");
     let (mut collector, capture_command) = CaptureCollector::channel();
+    let flags = stow_types::wrapper::task_rustflags(task);
     let setup = PhaseSetup {
         workspace: &workspace,
         cargo_home,
@@ -1918,7 +1926,7 @@ async fn capture_task_invocations(
         runtime_wrapper: runtime,
         capture_wrapper: capture,
         capture_command: &capture_command,
-        rustflags: "",
+        rustflags: &flags,
         target: task.target.as_str(),
         consume_store: None,
     };
@@ -1937,19 +1945,13 @@ async fn capture_task_invocations(
         msvc: &msvc,
     };
     let mut target_dirs = Vec::with_capacity(invocations.len());
-    for (index, &invocation) in invocations.iter().enumerate() {
+    for (index, &(invocation, phase)) in invocations.iter().enumerate() {
         let target_dir = run_dir.path().join(format!("target-{index}"));
-        let failure = run_sandboxed_phase(
-            &run,
-            task,
-            CargoSubcommand::Check,
-            invocation,
-            &target_dir,
-            &mut collector,
-        )
-        .await
-        .expect("sandboxed check phase");
-        assert!(failure.is_none(), "sandboxed check compiled successfully");
+        let failure =
+            run_sandboxed_phase(&run, task, phase, invocation, &target_dir, &mut collector)
+                .await
+                .expect("sandboxed Cargo phase");
+        assert!(failure.is_none(), "sandboxed {phase:?} failed: {failure:?}");
         target_dirs.push(target_dir);
     }
     let records = collector.into_records().expect("capture records");
@@ -2129,7 +2131,7 @@ fn platform_gated_dependencies_match_the_cargo_unit_graph() {
             let resolver_graph = stow_resolver::resolved_task_graph(
                 &out.units,
                 rustc,
-                stow_types::node_profile::NodeProfile::Dev,
+                &stow_types::node_profile::NodeProfile::Dev,
             )
             .unwrap_or_else(|error| panic!("{target} resolver graph: {error}"));
             let graph = stow_cli::resolve_exact_dependency_graph(
@@ -2518,6 +2520,15 @@ fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
                 md_host_units, 1,
                 "{label}: one host md task unit in the wrapper graph"
             );
+            for unit in units.iter().filter(|unit| {
+                unit.name == "md" && unit.key.kind == stow_types::unit_graph::TaskUnitKind::Lib
+            }) {
+                assert_eq!(
+                    unit.profile,
+                    stow_types::node_profile::NodeProfile::Dev,
+                    "{label}: Cargo's native sharing decision preserves the default identity"
+                );
+            }
             let edges = stow_types::unit_graph::self_twin_edges(&units).expect("sharing predicate");
             if *label == "o3" {
                 assert_eq!(
@@ -2593,7 +2604,7 @@ fn scriptless_library_rejects_a_spurious_target_pin() {
             version: host.version.clone(),
             features_json: host.features_json.clone(),
             host_side: false,
-            profile: host.profile,
+            profile: host.profile.clone(),
             keys_apart: false,
             deps: vec![],
         });
@@ -2696,7 +2707,7 @@ fn native_twin_contexts_preserve_each_profiles_host_settings() {
     );
     smol::block_on(async {
         for profile in stow_types::node_profile::NodeProfile::ALL {
-            let requests = resolve_requests_for_profile(cargo_home.path(), &manifest, profile);
+            let requests = resolve_requests_for_profile(cargo_home.path(), &manifest, &profile);
             let owners = requests
                 .iter()
                 .filter(|request| request.crate_name.as_str() == "owner")
@@ -2710,6 +2721,218 @@ fn native_twin_contexts_preserve_each_profiles_host_settings() {
                     .unwrap_or_else(|error| panic!("{profile} host={}: {error}", task.host_side));
                 assert_eq!(own.len(), if task.host_side { 4 } else { 2 });
             }
+        }
+    });
+}
+
+fn configured_project(reg: &Path, root: &Path, flags: &str) -> PathBuf {
+    for (name, deps, build_deps) in [
+        ("leaf", vec![], vec![]),
+        ("helper", vec![], vec![]),
+        (
+            "owner",
+            vec![("leaf", "1", &[][..])],
+            vec![("helper", "1", &[][..])],
+        ),
+    ] {
+        publish(
+            reg,
+            &Fixture {
+                name,
+                version: "1.0.0",
+                deps,
+                build_deps,
+                features: &[],
+                proc_macro: false,
+            },
+        );
+    }
+    let manifest = consumer_project(root, &json!({"owner":"1"}), &json!({}));
+    let mut doc = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    doc.insert(
+        "profile".to_owned(),
+        toml::Value::try_from(json!({
+            "dev": {
+                "codegen-units":16,"debug":1,"build-override":{"debug":1,"codegen-units":8},
+                "package":{"leaf":{"opt-level":3}}
+            }
+        }))
+        .unwrap(),
+    );
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        doc["profile"]["dev"]
+            .as_table_mut()
+            .unwrap()
+            .insert("split-debuginfo".into(), "unpacked".into());
+    }
+    std::fs::write(&manifest, toml::to_string(&doc).unwrap()).unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        toml::to_string(&json!({"build": {"rustflags": flags}, "env":{"MACOSX_DEPLOYMENT_TARGET":{"value":"12.0","force":true}}})).unwrap(),
+    )
+    .unwrap();
+    manifest
+}
+
+/// Check the compiler's actual inputs against the projected node, including
+/// the host script. Neither the check nor the link invocation may drift.
+#[test]
+fn configured_profile_captures_the_requested_compiler_inputs() {
+    let (home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    configured_project(
+        &reg,
+        root,
+        "-C symbol-mangling-version=v0 --cfg workspace_client",
+    );
+    let projection = resolver_at(home.path())
+        .resolve_project_dir(root, &[host_triple()], pinned_rustc_version(), 0)
+        .unwrap()
+        .into_resolved()
+        .unwrap();
+    let tasks = &projection.targets[0].1;
+    let owner = tasks
+        .iter()
+        .find(|r| r.crate_name.as_str() == "owner" && !r.profile.is_release())
+        .unwrap();
+    let task = payload_for(owner);
+    let (runtime, capture) = build_binaries();
+    let records = smol::block_on(capture_task_invocations(
+        home.path(),
+        &reg,
+        &task,
+        &runtime,
+        &capture,
+        &[
+            (task::CargoInvocation::Native, CargoSubcommand::Check),
+            (task::CargoInvocation::Native, CargoSubcommand::Build),
+        ],
+    ));
+    for (phase, rows) in records.iter().enumerate() {
+        for script in [false, true] {
+            let record = rows
+                .iter()
+                .find(|r| r.package.as_deref() == Some("owner") && r.is_build_script() == script)
+                .expect("own capture");
+            let link = script || phase != 0;
+            assert_eq!(record.emit.iter().any(|entry| entry == "link"), link);
+            let consumer = record.consumer.as_ref().expect("compiler inputs");
+            assert!(
+                consumer.matches_node(&task.profile, link, script),
+                "phase={phase} script={script} {consumer:?} {:?}",
+                task.profile
+            );
+            let unit = task.profile.effective().unwrap().unit(script).unwrap();
+            assert_eq!(
+                record.nonrelocatable_program,
+                unit.missing_sidecar(
+                    task.target.as_str(),
+                    &[if script {
+                        stow_types::artifact::RustCrateType::Bin
+                    } else {
+                        stow_types::artifact::RustCrateType::Lib
+                    }]
+                )
+                .is_some()
+            );
+        }
+    }
+}
+
+/// Resolve a real consumer through Cargo and give every projected node
+/// its own clean CI wrapper. Both phases have to reproduce its identity.
+#[test]
+fn configured_profiles_round_trip_through_cargo_and_the_publisher_graph() {
+    let (home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let flags = "-C symbol-mangling-version=v0 --cfg workspace_client";
+    let manifest = configured_project(&reg, root, flags);
+    let env = cargo_home_env(home.path());
+    let host = host_triple();
+    smol::block_on(async {
+        let graph = stow_cli::resolve_exact_dependency_graph(
+            &manifest,
+            "build",
+            &["--offline".into()],
+            None,
+            root,
+            &host,
+            pinned_rustc_version(),
+            &env,
+        )
+        .await
+        .unwrap();
+        let units = graph.task_units(None, &host).unwrap();
+        let graph =
+            stow_types::unit_graph::resolved_task_graph(&units, pinned_rustc_version()).unwrap();
+        let (requests, _) = stow_resolver::enqueue_requests_inner(
+            &graph,
+            &BTreeSet::new(),
+            stow_types::api::EnqueueSource::CacheMiss,
+            0,
+        )
+        .unwrap();
+        let stow_resolver::ProjectResolve::Resolved(preheat) = resolver_at(home.path())
+            .resolve_project_dir(root, std::slice::from_ref(&host), pinned_rustc_version(), 0)
+            .unwrap()
+        else {
+            panic!("the consumer is a stable Cargo workspace")
+        };
+        let mut expected = requests.clone();
+        for task in &mut expected {
+            task.source = stow_types::api::EnqueueSource::CrateUpdate;
+        }
+        let mut dev = preheat
+            .targets
+            .into_iter()
+            .flat_map(|(_, tasks)| tasks)
+            .filter(|task| !task.profile.is_release())
+            .collect::<Vec<_>>();
+        for tasks in [&mut expected, &mut dev] {
+            tasks.sort_by_cached_key(|r| r.crate_name.clone());
+        }
+        assert_eq!(dev, expected);
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            let task = payload_for(&request);
+            let name = task.crate_name.as_str();
+            let settings = task.profile.effective().expect("configured node");
+            assert_eq!(settings.library().profile.debuginfo, 1);
+            assert_eq!(
+                settings.library().profile.opt_level,
+                if name == "leaf" { "3" } else { "0" }
+            );
+            assert_eq!(
+                settings.library().codegen_units.unwrap().get(),
+                if task.host_side { 8 } else { 16 }
+            );
+            assert_eq!(
+                settings
+                    .build_script()
+                    .map(|unit| unit.codegen_units.unwrap().get()),
+                (name == "owner").then_some(8)
+            );
+            assert_eq!(stow_types::wrapper::task_rustflags(&task), flags);
+            assert_eq!(
+                task.profile.deployment().iter().collect::<Vec<_>>(),
+                [("MACOSX_DEPLOYMENT_TARGET", "12.0")]
+            );
+            assert!(
+                settings
+                    .build_script()
+                    .is_none_or(|s| s.deployment == settings.library().deployment)
+            );
+            let (_temp, workspace) = wrapper_workspace(&reg, &task).await;
+            let verified = verify(home.path(), &task, &workspace)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(verified.len(), 2);
         }
     });
 }
@@ -2794,8 +3017,8 @@ fn forwarded_cargo_flags_are_independent_of_phase_paths() {
         &runtime,
         &capture,
         &[
-            task::CargoInvocation::Native,
-            task::CargoInvocation::Explicit,
+            (task::CargoInvocation::Native, CargoSubcommand::Check),
+            (task::CargoInvocation::Explicit, CargoSubcommand::Check),
         ],
     ));
     let forwarded = phases
@@ -2871,8 +3094,11 @@ fn native_equivalent_library_produces_both_script_shapes_without_recompiling_its
             &runtime,
             &capture,
             &[
-                task::CargoInvocation::Task,
-                task::CargoInvocation::ExplicitCompileTime,
+                (task::CargoInvocation::Task, CargoSubcommand::Check),
+                (
+                    task::CargoInvocation::ExplicitCompileTime,
+                    CargoSubcommand::Check,
+                ),
             ],
         )
         .await;

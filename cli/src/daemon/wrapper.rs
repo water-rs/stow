@@ -178,8 +178,8 @@ impl Default for InvocationEnv {
 /// diagnostics and therefore participate in local/bucket fingerprints and
 /// public-cache gating (`stow#1878`, `stow#1879`).
 pub const RUSTC_PLATFORM_ENV_VARS: [&str; 5] = [
-    "MACOSX_DEPLOYMENT_TARGET",
-    "IPHONEOS_DEPLOYMENT_TARGET",
+    stow_types::node_profile::DeploymentTargets::NAMES[0],
+    stow_types::node_profile::DeploymentTargets::NAMES[1],
     "SDKROOT",
     "RUSTC_BOOTSTRAP",
     "SOURCE_DATE_EPOCH",
@@ -291,19 +291,24 @@ impl InvocationEnv {
             })
     }
 
-    /// Whether this invocation carries any explicit non-empty rustc-altering
-    /// platform environment variable (`RUSTC_BOOTSTRAP`,
-    /// `MACOSX_DEPLOYMENT_TARGET`, `IPHONEOS_DEPLOYMENT_TARGET`, `SDKROOT`,
-    /// `SOURCE_DATE_EPOCH`) that prevents serving from the canonical public
-    /// GHCR cache (`stow#1878`). Fails closed when the environment snapshot
-    /// was omitted (`stow#1922`).
+    /// Explicit deployment versions are safe only for the corresponding
+    /// configured node. Missing snapshots and other overrides stay local.
     #[must_use]
-    pub fn has_non_canonical_platform_env(&self) -> bool {
+    pub fn has_non_canonical_platform_env(
+        &self,
+        expected: &stow_types::node_profile::DeploymentTargets,
+    ) -> bool {
         if !self.has_env_snapshot() {
+            return true;
+        }
+        let deployment =
+            stow_types::node_profile::DeploymentTargets::read(|name| self.lookup_var(name));
+        if deployment.as_ref().ok() != Some(expected) {
             return true;
         }
         RUSTC_PLATFORM_ENV_VARS
             .iter()
+            .filter(|name| !stow_types::node_profile::DeploymentTargets::NAMES.contains(name))
             .any(|name| match self.lookup_var(name) {
                 None => false,
                 Some(Some(value)) => !value.is_empty(),
@@ -1145,7 +1150,9 @@ mod tests {
             "omitted vars snapshot must never match unset option_env!() entry"
         );
         assert!(
-            omitted.has_non_canonical_platform_env(),
+            omitted.has_non_canonical_platform_env(
+                &stow_types::node_profile::DeploymentTargets::EMPTY
+            ),
             "omitted vars snapshot must fail closed on platform env check"
         );
 
@@ -1163,7 +1170,11 @@ mod tests {
             name: "OPT_FLAG".to_owned(),
             value: None,
         }]));
-        assert!(!decoded.has_non_canonical_platform_env());
+        assert!(
+            !decoded.has_non_canonical_platform_env(
+                &stow_types::node_profile::DeploymentTargets::EMPTY
+            )
+        );
     }
 
     #[test]

@@ -2517,7 +2517,7 @@ mod eviction_tests {
                     crate_name: key.crate_name.clone(),
                     version: key.version.clone(),
                     features_json: key.features_json.clone(),
-                    node_profile: key.profile,
+                    node_profile: key.profile.clone(),
                     unit_shape,
                     dependency_identity: resolved.dependency_identity(at).unwrap().clone(),
                 });

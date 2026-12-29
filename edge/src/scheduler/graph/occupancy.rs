@@ -40,7 +40,7 @@ const fn set_bytes<T>(len: usize) -> usize {
 }
 
 /// Heap bytes of a `BTreeMap<K, V>` of `len` entries.
-const fn map_bytes<K, V>(len: usize) -> usize {
+pub(super) const fn map_bytes<K, V>(len: usize) -> usize {
     btree_bytes(len, size_of::<K>() + size_of::<V>())
 }
 
@@ -108,7 +108,7 @@ pub(in crate::scheduler) struct ResidentCounts {
     pub(in crate::scheduler) edges: usize,
     /// Interned strings.
     pub(in crate::scheduler) strings: usize,
-    /// Bytes of interned text.
+    /// Bytes of interned text and the sparse decoded profiles.
     pub(in crate::scheduler) text: usize,
     /// Entries of the ready queues.
     pub(in crate::scheduler) ready: usize,
@@ -130,7 +130,7 @@ pub(in crate::scheduler) struct Growth {
     pub(in crate::scheduler) edges: usize,
     /// Strings the interner does not hold yet.
     pub(in crate::scheduler) strings: usize,
-    /// Bytes of those strings.
+    /// Bytes of those strings and their sparse decoded profiles.
     pub(in crate::scheduler) text: usize,
 }
 
@@ -349,7 +349,7 @@ impl Graph {
             state: self.states.capacity() * size_of::<State>(),
             free_state: self.free_states.heap_bytes(),
             demand: self.demand.heap_bytes(),
-            intern: self.intern.heap_bytes(),
+            intern: self.intern.heap_bytes() + self.profiles.bytes(),
             priority: self.priorities.heap_bytes(),
             task_id_index: self.ids.heap_bytes(),
             identity_index: self.idents.heap_bytes(),
@@ -401,7 +401,7 @@ impl Graph {
             states: self.states.len(),
             edges: self.edges.len(),
             strings: self.intern.len(),
-            text: self.intern.text_len(),
+            text: self.intern.text_len() + self.profiles.bytes(),
             ready: self.ready_sets().map(BTreeSet::len).sum::<usize>()
                 + self.deferred.len()
                 + self.deferred_macos.len(),
@@ -464,6 +464,8 @@ impl Graph {
     ) -> Result<Growth, crate::errors::QueueError> {
         let super::ValidatedSubmission { tree, ids, covered } = validated;
         let mut growth = Growth::default();
+        let mut configured = 0;
+        let mut profiles = 0;
         let mut seen = std::collections::HashSet::new();
         let mut strings = std::collections::HashSet::new();
         for (sub, keys) in tree.nodes.iter().zip(ids) {
@@ -492,22 +494,35 @@ impl Graph {
             })?;
             // A target the graph has not held yet has its masks by the
             // same rule the merge derives them with.
-            let own = self.target_lookup(sub.target.as_str()).map_or_else(
-                || {
-                    super::node_published_mask(
-                        sub.host_side,
-                        sub.target.as_str(),
-                        sub.explicit_spelling,
-                    )
-                },
-                |target| {
-                    self.targets[usize::from(target)].own_masks[usize::from(sub.host_side)]
-                        [usize::from(explicit)]
-                },
-            );
+            let own = super::configured_mask(sub.host_side, &sub.profile).unwrap_or_else(|| {
+                self.target_lookup(sub.target.as_str()).map_or_else(
+                    || {
+                        super::node_published_mask(
+                            sub.host_side,
+                            sub.target.as_str(),
+                            sub.explicit_spelling,
+                        )
+                    },
+                    |target| {
+                        self.targets[usize::from(target)].own_masks[usize::from(sub.host_side)]
+                            [usize::from(explicit)]
+                    },
+                )
+            });
             if published & own != own {
                 growth.stateful += 1;
                 unpublished.push(sub.task_id.clone());
+            }
+            if let Some(encoded) = super::profiles::encode(&sub.profile) {
+                configured += 1;
+                if self.intern.get(&encoded).is_none() && strings.insert(encoded.clone()) {
+                    profiles += 1;
+                    growth.strings += 1;
+                    growth.text += encoded.len()
+                        + super::profiles::settings_bytes(
+                            sub.profile.effective().expect("encoded configured profile"),
+                        );
+                }
             }
             let version = sub.version.to_string();
             let features = sub.features_json.raw();
@@ -518,6 +533,7 @@ impl Graph {
                 }
             }
         }
+        growth.text += super::profiles::table_bytes(configured, profiles);
         Ok(growth)
     }
 

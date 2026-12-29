@@ -54,12 +54,9 @@ pub struct UnitNode {
     /// `None` when the node was re-split from a unit whose compile is
     /// the other side's (a merged native twin — stow#596).
     pub profile: Option<Profile>,
-    /// Whether the unit is a node. A unit under settings no named profile
-    /// defines is listed so a compile of its side resolves to it — and so
-    /// stays off the public remote cache instead of resolving to the package's
-    /// other side — while remaining eligible for the local cache
-    /// (`local-crates-io`).
-    pub named: bool,
+    /// The exact public identity, absent for a local-only unit. This
+    /// includes options that Cargo's basic profile fields omit.
+    pub node_profile: Option<stow_types::node_profile::NodeProfile>,
 }
 
 impl UnitNode {
@@ -71,7 +68,7 @@ impl UnitNode {
             host_side: self.host_side,
             features: &self.features,
             profile: self.profile.as_ref(),
-            named: self.named,
+            named: self.node_profile.is_some(),
         }
     }
 }
@@ -92,11 +89,33 @@ pub struct UnitNodeTable {
     /// spells neither, and side arbitration falls to the scan and the
     /// profile signal.
     pub consumer_spelled_target: bool,
-    /// The graph's lib nodes — one per `(crate, version, side)`.
+    /// The graph's lib nodes, sorted by name — one per `(crate, version, side)`.
+    #[serde(deserialize_with = "ordered_nodes")]
     pub nodes: Vec<UnitNode>,
 }
 
+fn ordered_nodes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<UnitNode>, D::Error> {
+    use serde::Deserialize;
+    let nodes = Vec::<UnitNode>::deserialize(deserializer)?;
+    if !nodes.is_sorted_by(|a, b| a.crate_name.as_str() <= b.crate_name.as_str()) {
+        return Err(serde::de::Error::custom(
+            "unit table is not sorted by package",
+        ));
+    }
+    Ok(nodes)
+}
+
 impl UnitNodeTable {
+    /// All versions and both sides for this package, without rescanning the
+    /// entire dependency graph for each compiler lookup.
+    pub fn package(&self, name: &str) -> &[UnitNode] {
+        let first = self.nodes.partition_point(|n| n.crate_name.as_str() < name);
+        let rest = &self.nodes[first..];
+        &rest[..rest.partition_point(|n| n.crate_name.as_str() == name)]
+    }
+
     /// Project once, before serializing the table into the build session.
     pub fn apply_evidence(&mut self, local: &LocalUnits) {
         if local.is_empty() {
@@ -107,8 +126,8 @@ impl UnitNodeTable {
             .map(|(package, host)| (&package.crate_name, &package.version, *host))
             .collect::<BTreeSet<_>>();
         for node in &mut self.nodes {
-            node.requires_local =
-                node.named && selected.contains(&(&node.crate_name, &node.version, node.host_side));
+            node.requires_local = node.node_profile.is_some()
+                && selected.contains(&(&node.crate_name, &node.version, node.host_side));
         }
     }
 
@@ -153,7 +172,7 @@ impl UnitNodeTable {
                         entry.host_side,
                     ))
                     .cloned(),
-                named: true,
+                node_profile: Some(entry.profile.clone()),
             })
             .collect::<Vec<_>>();
         let held = named
@@ -176,17 +195,20 @@ impl UnitNodeTable {
                 host_side: key.2,
                 features: unnamed_features.get(key).cloned().unwrap_or_default(),
                 profile: Some(profile.clone()),
-                named: false,
+                node_profile: None,
             })
             .collect::<Vec<_>>();
+        let mut nodes: Vec<_> = named.into_iter().chain(unnamed).collect();
+        nodes.sort_by(|a, b| a.crate_name.as_str().cmp(b.crate_name.as_str()));
         Self {
             consumer_spelled_target,
-            nodes: named.into_iter().chain(unnamed).collect(),
+            nodes,
         }
     }
 
     /// The nodes as borrowed coordinates, for [`resolve_unit_node`] and
     /// [`resolve_unit_features`].
+    #[cfg(test)]
     pub fn coordinates(&self) -> impl Iterator<Item = NodeCoordinates<'_>> {
         self.nodes.iter().map(UnitNode::coordinates)
     }
@@ -211,7 +233,9 @@ impl UnitNodeTable {
         build_script_features: &BuildScriptFeatures,
     ) -> stow_types::error::Result<ResolvedUnitFeatures<'_>> {
         resolve_unit_features(
-            self.coordinates(),
+            self.package(unit.crate_name)
+                .iter()
+                .map(UnitNode::coordinates),
             self.consumer_spelled_target,
             unit,
             build_script_features,
@@ -237,7 +261,7 @@ pub struct NodeCoordinates<'a> {
     /// target-side compile: it has no compile of its own in this build,
     /// so nothing on the invocation could prove it (stow#596).
     pub profile: Option<&'a Profile>,
-    /// Whether the unit is a node (see [`UnitNode::named`]).
+    /// Whether the unit is a node (see [`UnitNode::node_profile`]).
     pub named: bool,
 }
 

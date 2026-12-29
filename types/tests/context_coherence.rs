@@ -60,7 +60,7 @@ fn incoherence(graph: &ResolvedTaskGraph) -> Option<(ContextIncoherence, [String
         },
         |index| nodes[index].identity.host_side,
         |index| {
-            let profile = nodes[index].identity.profile;
+            let profile = &nodes[index].identity.profile;
             profile.host_can_share_target(profile)
         },
         |index, stack| stack.extend(nodes[index].dependencies.iter().copied()),
@@ -90,7 +90,7 @@ fn tree_of(graph: &ResolvedTaskGraph, roots: Vec<u32>) -> SubmissionTree {
             target: node.identity.target.clone(),
             rustc_version: node.identity.rustc_version.clone(),
             host_side: node.identity.host_side,
-            profile: node.identity.profile,
+            profile: node.identity.profile.clone(),
             explicit_spelling: node.explicit_spelling,
             preserve_lockfile: false,
             dependency_identity: graph.dependency_identity(index).unwrap().clone(),

@@ -4,6 +4,8 @@
 //! Field docs describe the wire meaning of each payload; the validated
 //! identity newtypes from [`crate::identity`] carry the invariants.
 
+mod dispatch_graph;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -191,6 +193,8 @@ pub struct BuildTaskPayload {
     /// re-derived by [`ResolvedTaskGraph::resolve`], and
     /// [`Self::verified_dependency_graph`] fails unless the derived root
     /// id equals `task_id`.
+    #[serde(with = "dispatch_graph")]
+    #[schema(value_type = dispatch_graph::Wire)]
     pub dependency_subgraph: TaskSubgraph,
 }
 
@@ -329,7 +333,7 @@ impl TaskSubgraph {
                 version: node.identity.version.clone(),
                 features_json: node.identity.features_json.clone(),
                 host_side: node.identity.host_side,
-                profile: node.identity.profile,
+                profile: node.identity.profile.clone(),
                 keys_apart: node.explicit_spelling
                     == crate::public_cache::ExplicitSpelling::KeysApart,
                 deps: node
@@ -401,7 +405,7 @@ impl TaskSubgraph {
                     })?,
                     rustc_version: root.rustc_version.clone(),
                     host_side: node.host_side,
-                    profile: node.profile,
+                    profile: node.profile.clone(),
                 },
                 explicit_spelling: if node.keys_apart {
                     crate::public_cache::ExplicitSpelling::KeysApart
@@ -433,7 +437,7 @@ impl BuildTaskPayload {
             target: self.target.clone(),
             rustc_version: self.rustc_version.clone(),
             host_side: self.host_side,
-            profile: self.profile,
+            profile: self.profile.clone(),
         }
     }
 
@@ -777,7 +781,7 @@ impl EnqueueDependency {
             target: self.target.clone(),
             rustc_version: self.rustc_version.clone(),
             host_side: self.host_side,
-            profile: self.profile,
+            profile: self.profile.clone(),
         }
         .task_id(&self.dependency_identity)
     }
@@ -794,7 +798,7 @@ impl EnqueueRequest {
             target: self.target.clone(),
             rustc_version: self.rustc_version.clone(),
             host_side: self.host_side,
-            profile: self.profile,
+            profile: self.profile.clone(),
         }
     }
 
@@ -854,7 +858,7 @@ impl EnqueueRequest {
                     target: node.identity.target.clone(),
                     rustc_version: node.identity.rustc_version.clone(),
                     host_side: node.identity.host_side,
-                    profile: node.identity.profile,
+                    profile: node.identity.profile.clone(),
                     dependency_identity: graph.dependency_identity(dep).cloned().ok_or_else(
                         || stow_error!("resolved dependency graph yields no digest for node {dep}"),
                     )?,
@@ -1020,7 +1024,7 @@ pub(crate) fn task_id_prefix(
     target: &str,
     rustc_version: &str,
 ) -> String {
-    let features_hash = blake3::hash(features_json.as_bytes()).to_hex().to_string();
+    let features_hash = blake3::hash(features_json.as_bytes()).to_hex();
     format!(
         "{}-{}-{}-{}-{}",
         crate_name,
@@ -2125,7 +2129,7 @@ pub fn request_id(
     features_json: &str,
     rustc_version: &str,
 ) -> String {
-    let features_hash = blake3::hash(features_json.as_bytes()).to_hex().to_string();
+    let features_hash = blake3::hash(features_json.as_bytes()).to_hex();
     format!(
         "req-{}-{}-{}-{}",
         crate_name,
@@ -2409,7 +2413,7 @@ impl PublishedSliceRow {
             target,
             rustc,
             self.unit_shape.side,
-            self.node_profile,
+            self.node_profile.clone(),
         );
         let task = owner.task_id(&self.dependency_identity);
         let valid = match proof.as_ref() {
@@ -6035,7 +6039,7 @@ impl SubmissionTree {
                     target: node.identity.target.clone(),
                     rustc_version: node.identity.rustc_version.clone(),
                     host_side: node.identity.host_side,
-                    profile: node.identity.profile,
+                    profile: node.identity.profile.clone(),
                     explicit_spelling: node.explicit_spelling,
                     preserve_lockfile,
                     dependency_identity,
@@ -6416,7 +6420,7 @@ impl SubmissionTree {
                 |index| submission_context_key(&self.nodes[index]),
                 |index| self.nodes[index].host_side,
                 |index| {
-                    let profile = self.nodes[index].profile;
+                    let profile = &self.nodes[index].profile;
                     profile.host_can_share_target(profile)
                 },
                 |index, stack| stack.extend(self.nodes[index].deps.iter().map(|&dep| dep as usize)),
@@ -6777,7 +6781,7 @@ impl PublishedIndexSlice {
                 crate_name: row.crate_name.clone(),
                 version: row.version.clone(),
                 features_json: row.features_json.clone(),
-                node_profile: row.node_profile,
+                node_profile: row.node_profile.clone(),
                 unit_shape: row.unit_shape,
                 dependency_task_ids: row.dependency_task_ids.clone(),
             })
@@ -6785,7 +6789,7 @@ impl PublishedIndexSlice {
                 crate_name: program.node.crate_name.clone(),
                 version: program.node.version.clone(),
                 features_json: program.node.features_json.clone(),
-                node_profile: program.node.profile,
+                node_profile: program.node.profile.clone(),
                 unit_shape: program.unit_shape,
                 dependency_task_ids: program.dependency_task_ids.clone(),
             }))
@@ -6825,7 +6829,7 @@ fn submission_context_key(node: &SubmissionNode) -> TaskNodeIdentity {
         target: node.target.clone(),
         rustc_version: node.rustc_version.clone(),
         host_side: false,
-        profile: node.profile,
+        profile: node.profile.clone(),
     }
 }
 
@@ -6868,7 +6872,7 @@ fn twin_pair_key(node: &SubmissionNode) -> TwinPairKey {
         node.version.clone(),
         node.target.clone(),
         node.rustc_version.clone(),
-        node.profile,
+        node.profile.clone(),
     )
 }
 
@@ -6932,7 +6936,7 @@ fn substitution_group_key(node: &SubmissionNode) -> SubstitutionGroupKey {
         node.target.clone(),
         node.rustc_version.clone(),
         node.host_side,
-        node.profile,
+        node.profile.clone(),
     )
 }
 
@@ -6979,7 +6983,7 @@ fn patch_twin_pair_serving(
             parent.version.clone(),
             parent.target.clone(),
             parent.rustc_version.clone(),
-            parent.profile,
+            parent.profile.clone(),
         );
         if parent.host_side {
             for dep in deps {
@@ -7006,7 +7010,7 @@ fn patch_twin_pair_serving(
                         dep.version.clone(),
                         dep.target.clone(),
                         dep.rustc_version.clone(),
-                        dep.profile,
+                        dep.profile.clone(),
                     ),
                     dep.features_json.features().to_vec(),
                 ))
@@ -7033,7 +7037,7 @@ fn patch_twin_pair_serving(
                 target: node.target.clone(),
                 rustc_version: node.rustc_version.clone(),
                 host_side: node.host_side,
-                profile: node.profile,
+                profile: node.profile.clone(),
             };
             let deps: Vec<TaskNodeIdentity> = node
                 .deps
@@ -7047,7 +7051,7 @@ fn patch_twin_pair_serving(
                         target: dep.target.clone(),
                         rustc_version: dep.rustc_version.clone(),
                         host_side: dep.host_side,
-                        profile: dep.profile,
+                        profile: dep.profile.clone(),
                     }
                 })
                 .collect();
@@ -7085,7 +7089,7 @@ fn patch_twin_pair_serving(
                     key.2.clone(),
                     key.3.clone(),
                     host_side,
-                    key.4,
+                    key.4.clone(),
                 ))
                 .map_or_default(|map| {
                     map.iter()
@@ -7114,7 +7118,7 @@ fn patch_twin_pair_serving(
                 key.2.clone(),
                 key.3.clone(),
                 host_side,
-                key.4,
+                key.4.clone(),
             )) && map.contains_key(&features)
             {
                 map.insert(features.clone(), joint.clone());
@@ -7135,7 +7139,7 @@ fn substitution_row_key(
         slice.target.clone(),
         slice.rustc_version.clone(),
         row.unit_shape.side == crate::public_cache::UnitSide::Host,
-        row.node_profile,
+        row.node_profile.clone(),
     )
 }
 
@@ -7149,7 +7153,7 @@ fn published_row_identity(slice: &PublishedNodeSlice, row: &PublishedNodeRow) ->
         &slice.target,
         &slice.rustc_version,
         row.unit_shape.side,
-        row.node_profile,
+        row.node_profile.clone(),
     )
 }
 
@@ -7388,7 +7392,7 @@ impl Substitution<'_> {
             |index| context_key(&self.arena[index].identity),
             |index| self.arena[index].identity.host_side,
             |index| {
-                let profile = self.arena[index].identity.profile;
+                let profile = &self.arena[index].identity.profile;
                 profile.host_can_share_target(profile)
             },
             |index, stack| stack.extend(self.arena[index].dependencies.iter().copied()),
@@ -7681,7 +7685,7 @@ impl Substitution<'_> {
                 target: node.target.clone(),
                 rustc_version: node.rustc_version.clone(),
                 host_side: node.host_side,
-                profile: node.profile,
+                profile: node.profile.clone(),
             },
             node.explicit_spelling,
             dependencies,
@@ -7837,7 +7841,7 @@ fn reemit_substituted_tree(
             target: node.identity.target.clone(),
             rustc_version: node.identity.rustc_version.clone(),
             host_side: node.identity.host_side,
-            profile: node.identity.profile,
+            profile: node.identity.profile.clone(),
             explicit_spelling: node.explicit_spelling,
             preserve_lockfile,
             dependency_identity,

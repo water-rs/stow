@@ -500,6 +500,7 @@ fn submit(edge: Option<&Edge>, args: &SubmitArgs, output: Output) -> stow_types:
                 &targets,
                 &rustc_version,
                 trees.as_ref().and_then(|trees| trees.get(repo)),
+                None,
             )
         },
         |_index, repo, result| {
@@ -1071,32 +1072,31 @@ pub fn normalize_repo_url(raw: &str) -> stow_types::error::Result<String> {
     Ok(format!("https://github.com/{tail}"))
 }
 
-/// Resolve one listed repository into its enqueue batch — the pool
-/// worker fetches the tree (depth-1, the declared commit when the
-/// project has a source-trees declaration, else `HEAD`) and runs
-/// cargo's own resolver on it, once per CI target: the committed
-/// lockfile's pins are dropped so the resolve lands on the latest
-/// semver-compatible version — a project contributes crate names and
-/// feature sets, never version pins.
+/// Scheduled preheats use current compatible dependencies. A manual
+/// request pinned to one revision uses that checkout's exact lockfile.
 pub fn resolve_repository(
     resolver: &stow_resolver::Resolver,
     repo: &str,
     targets: &[TargetTriple],
     rustc_version: &WireRustcVersion,
     preparation: Option<&stow_resolver::SourcePreparation>,
+    revision: Option<&stow_resolver::GitCommit>,
 ) -> Result<RepositoryResolve, String> {
-    let git_ref = stow_resolver::project_fetch_ref(preparation);
-    match resolver
-        .resolve_git(
-            repo,
-            &git_ref,
-            &crate::resolve::target_strings(targets),
-            rustc_version,
-            0,
-            preparation,
-        )
-        .map_err(|error| format!("resolve {repo}: {error:#}"))?
-    {
+    let targets = crate::resolve::target_strings(targets);
+    let result = revision.map_or_else(
+        || {
+            resolver.resolve_git(
+                repo,
+                &stow_resolver::project_fetch_ref(preparation),
+                &targets,
+                rustc_version,
+                0,
+                preparation,
+            )
+        },
+        |commit| resolver.resolve_locked_git(repo, commit, &targets, rustc_version, 0, preparation),
+    );
+    match result.map_err(|error| format!("resolve {repo}: {error:#}"))? {
         stow_resolver::ProjectResolve::Resolved(source) => {
             let tasks = source
                 .targets
