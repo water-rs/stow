@@ -262,7 +262,15 @@ pub fn analyze_dependency_graph(
         rustc_version,
         host_glibc,
         local_programs,
-        &BTreeMap::new(),
+        &entries
+            .iter()
+            .map(|entry| {
+                (
+                    (entry.crate_name.clone(), entry.version.clone()),
+                    BTreeSet::new().into(),
+                )
+            })
+            .collect(),
         &BTreeSet::new(),
     )
 }
@@ -278,7 +286,7 @@ pub fn analyze_dependency_graph_with_non_additive(
     rustc_version: &str,
     host_glibc: Option<GlibcVersion>,
     local_programs: &[stow_types::records::LocalProcMacro],
-    non_additive: &BTreeMap<(CrateName, Version), BTreeSet<String>>,
+    non_additive: &BTreeMap<(CrateName, Version), stow_types::non_additive::FeatureEvidence>,
     local_tasks: &BTreeSet<&str>,
 ) -> stow_types::error::Result<GraphAnalysis> {
     if entries.is_empty() && expanded_entries.is_empty() {
@@ -404,7 +412,7 @@ fn expanded_scheduler_plan<'a>(
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     servable: impl Fn(&ArtifactIndexRow) -> bool,
     local_programs: &[stow_types::records::LocalProcMacro],
-    non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
+    non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<ExpandedSchedulerPlan> {
     let cached = cached_artifacts(
         rows,
@@ -702,7 +710,7 @@ fn cached_artifacts<'a>(
     graph: &ExactExpandedGraph,
     servable: impl Fn(&ArtifactIndexRow) -> bool,
     local_programs: &[stow_types::records::LocalProcMacro],
-    non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
+    non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<CachedArtifacts> {
     let ExactExpandedGraph {
         feature_json_by_key,
@@ -815,7 +823,10 @@ fn resolve_reachable_cached_rows<'a>(
         dependency_identity_by_key,
         rows,
         local_programs,
-        &BTreeMap::new(),
+        &key_pairs
+            .iter()
+            .map(|(key, _)| (key.clone(), BTreeSet::new().into()))
+            .collect(),
     )
 }
 
@@ -825,7 +836,7 @@ fn resolve_reachable_cached_rows_with_non_additive<'a>(
     dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
     rows: &'a [ArtifactIndexRow],
     local_programs: &[stow_types::records::LocalProcMacro],
-    non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
+    non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<ReachableRows<'a>> {
     let row_refs: Vec<&'a ArtifactIndexRow> = rows.iter().collect();
     let mut canonical_cache = HashMap::new();
@@ -1209,7 +1220,7 @@ fn resolve_reachable_cached_row_refs<'a>(
     rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     local_programs: &[stow_types::records::LocalProcMacro],
-    non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
+    non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<ReachableRows<'a>> {
     let mut solver = ReachabilityIndex::build(
         key_pairs,
@@ -1395,7 +1406,7 @@ fn add_superset_candidates<'a>(
     rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
     rows_by_c_metadata: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
-    non_additive: &BTreeMap<PackageKey, BTreeSet<String>>,
+    non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<()> {
     let uncovered_packages: HashSet<(&str, &Version)> = key_pairs
         .iter()
@@ -1435,8 +1446,8 @@ fn add_superset_candidates<'a>(
         let Some(&requested) = requested_by_key.get(&(&key_pair.0, key_pair.1.as_str())) else {
             continue;
         };
-        let empty = BTreeSet::new();
-        let forbidden = non_additive.get(&key_pair.0).unwrap_or(&empty);
+        let unknown = stow_types::non_additive::FeatureEvidence::default();
+        let forbidden = non_additive.get(&key_pair.0).unwrap_or(&unknown);
         let Some(serving) = stow_types::feature_sets::smallest_containing_set_respecting(
             requested,
             pkg_rows.iter().map(|row| row.features_json.features()),
@@ -2842,7 +2853,7 @@ mod tests {
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
             allowed_supersets: BTreeSet::new(),
-            non_additive_features: BTreeSet::new(),
+            non_additive_features: BTreeSet::new().into(),
         };
         for (a, b, c) in [("0", "f", "e"), ("f", "0", "1")] {
             target.bundle_digest = format!("sha256:{}", a.repeat(64));
@@ -2888,7 +2899,7 @@ mod tests {
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
             allowed_supersets: std::collections::BTreeSet::new(),
-            non_additive_features: BTreeSet::new(),
+            non_additive_features: BTreeSet::new().into(),
         };
 
         let found = find_semantic_artifact(&rows, &request, None, None)
@@ -2939,7 +2950,7 @@ mod tests {
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
             allowed_supersets: std::collections::BTreeSet::new(),
-            non_additive_features: BTreeSet::new(),
+            non_additive_features: BTreeSet::new().into(),
         };
 
         assert!(
@@ -2972,7 +2983,7 @@ mod tests {
             &leaf_digests(&fc_pairs),
             &fontconfig_rows,
             &[],
-            &BTreeMap::from([(fc_key, BTreeSet::from(["dlopen".to_owned()]))]),
+            &BTreeMap::from([(fc_key, BTreeSet::from(["dlopen".to_owned()]).into())]),
         )
         .expect("reachability");
         assert!(
@@ -3059,7 +3070,7 @@ mod tests {
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
             allowed_supersets: std::collections::BTreeSet::new(),
-            non_additive_features: BTreeSet::new(),
+            non_additive_features: BTreeSet::new().into(),
         };
         let found = find_semantic_artifact(&rows, &request, None, host)
             .expect("lookup")

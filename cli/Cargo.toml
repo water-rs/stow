@@ -35,8 +35,8 @@ path = "src/bin/stow.rs"
 mock-verify = ["stow-oci/mock-verify"]
 
 [dependencies]
-litrs = { version = "1.1.0", default-features = false }
-proc-macro2 = { version = "1.0.107", default-features = false }
+litrs.workspace = true
+proc-macro2.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -68,7 +68,7 @@ hex.workspace = true
 tar = "0.4"
 flate2.workspace = true
 zstd = { version = "0.14", default-features = false }
-stow-types.workspace = true
+stow-types = { workspace = true, features = ["source-analysis"] }
 stow-shim = { workspace = true, features = ["zstd"] }
 stow-oci.workspace = true
 # Same `default-features = false` selection as stow-oci: `rustls-tls` pins

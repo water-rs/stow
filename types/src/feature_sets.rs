@@ -44,8 +44,9 @@ pub fn contains_all(candidate: &[String], requested: &[String]) -> bool {
 pub fn contains_additively(
     candidate: &[String],
     requested: &[String],
-    non_additive: &BTreeSet<String>,
+    non_additive: &crate::non_additive::FeatureEvidence,
 ) -> bool {
+    let active = requested;
     let mut requested = requested.iter().peekable();
     for member in candidate {
         match requested.peek() {
@@ -55,13 +56,13 @@ pub fn contains_additively(
                     requested.next();
                 }
                 std::cmp::Ordering::Greater => {
-                    if non_additive.contains(member.as_str()) {
+                    if non_additive.rejects(member.as_str(), active) {
                         return false;
                     }
                 }
             },
             None => {
-                if non_additive.contains(member.as_str()) {
+                if non_additive.rejects(member.as_str(), active) {
                     return false;
                 }
             }
@@ -80,7 +81,7 @@ pub fn smallest_containing_set<'a>(
     requested: &[String],
     candidates: impl IntoIterator<Item = &'a [String]>,
 ) -> Option<&'a [String]> {
-    smallest_containing_set_respecting(requested, candidates, &BTreeSet::new())
+    smallest_containing_set_respecting(requested, candidates, &BTreeSet::new().into())
 }
 
 /// [`smallest_containing_set`] refusing any candidate whose extra features
@@ -89,7 +90,7 @@ pub fn smallest_containing_set<'a>(
 pub fn smallest_containing_set_respecting<'a>(
     requested: &[String],
     candidates: impl IntoIterator<Item = &'a [String]>,
-    non_additive: &BTreeSet<String>,
+    non_additive: &crate::non_additive::FeatureEvidence,
 ) -> Option<&'a [String]> {
     candidates
         .into_iter()
@@ -110,7 +111,7 @@ pub fn smallest_containing_set_respecting<'a>(
 /// always finds a built set.
 #[must_use]
 pub fn serving_map(family: &BTreeSet<Vec<String>>) -> BTreeMap<Vec<String>, Vec<String>> {
-    serving_map_respecting(family, &BTreeSet::new())
+    serving_map_respecting(family, &BTreeSet::new().into())
 }
 
 /// [`serving_map`] refusing to serve across any feature in `non_additive`
@@ -118,7 +119,7 @@ pub fn serving_map(family: &BTreeSet<Vec<String>>) -> BTreeMap<Vec<String>, Vec<
 #[must_use]
 pub fn serving_map_respecting(
     family: &BTreeSet<Vec<String>>,
-    non_additive: &BTreeSet<String>,
+    non_additive: &crate::non_additive::FeatureEvidence,
 ) -> BTreeMap<Vec<String>, Vec<String>> {
     let built: Vec<&Vec<String>> = family
         .iter()
@@ -455,7 +456,7 @@ mod tests {
 
     #[test]
     fn non_additive_features_keep_disjoint_serving_partitions() {
-        let non_additive = BTreeSet::from(["dlopen".to_owned()]);
+        let non_additive = BTreeSet::from(["dlopen".to_owned()]).into();
         let family = sets(&[&[], &["a"], &["dlopen"], &["a", "dlopen"]]);
         let map = serving_map_respecting(&family, &non_additive);
         assert_eq!(map[&set(&[])], set(&["a"]));

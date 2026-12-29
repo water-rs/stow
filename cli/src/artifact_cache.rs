@@ -6422,7 +6422,7 @@ fn semantic_candidate_from_row(
     requested_version: &Version,
     requested_emit: &[String],
     requested_features: &[String],
-    non_additive_features: &std::collections::BTreeSet<String>,
+    non_additive_features: &stow_types::non_additive::FeatureEvidence,
 ) -> stow_types::error::Result<Option<SemanticCacheCandidate>> {
     let candidate_version = Version::parse(&row.crate_version)
         .wrap_err_with(|| format!("parse cached semantic crate version {}", row.crate_version))?;
@@ -7966,7 +7966,7 @@ pub mod tests {
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
             allowed_supersets: std::collections::BTreeSet::new(),
-            non_additive_features: std::collections::BTreeSet::new(),
+            non_additive_features: std::collections::BTreeSet::new().into(),
         };
         (bundle, request)
     }

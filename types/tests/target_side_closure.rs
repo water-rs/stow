@@ -11,6 +11,8 @@
 //! every target-side node at the task's own target, so the builder
 //! re-derived another id and refused the task.
 
+mod support;
+
 use stow_types::api::{
     BuildTaskPayload, SubmissionNode, SubmissionSource, SubmissionTree, TaskSubgraph,
 };
@@ -225,7 +227,7 @@ fn a_tree_holding_a_foreign_target_side_node_is_refused() {
                     which a node for wasm32-unknown-unknown cannot carry";
     let error = spliced.ensure_target_side_keys().unwrap_err().to_string();
     assert!(error.contains(expected), "{error}");
-    let error = SubmissionTree::substitute_contained_sets(&mut [spliced], &[])
+    let error = support::substitute_additive_sets(&mut [spliced])
         .unwrap_err()
         .to_string();
     assert!(error.contains(expected), "{error}");
@@ -248,7 +250,7 @@ fn superset_serving_keeps_a_native_subtree_out_of_a_wasm_closure() {
         tree_of(&native_graph(&payload)),
     ];
     let before = trees.clone();
-    SubmissionTree::substitute_contained_sets(&mut trees, &[]).unwrap();
+    support::substitute_additive_sets(&mut trees).unwrap();
     let impl_features = |tree: &SubmissionTree| {
         tree.nodes
             .iter()
@@ -303,7 +305,7 @@ fn superset_serving_still_moves_a_host_node_onto_a_cross_context_set() {
     .unwrap();
     let wider = ResolvedTaskGraph::resolve(wider).unwrap();
     let mut trees = vec![tree_of(&wasm), tree_of(&wider)];
-    SubmissionTree::substitute_contained_sets(&mut trees, &[]).unwrap();
+    support::substitute_additive_sets(&mut trees).unwrap();
     let impl_node = trees[0]
         .nodes
         .iter()

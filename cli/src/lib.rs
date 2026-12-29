@@ -9327,7 +9327,7 @@ async fn build_semantic_fetch_request(
         .and_then(stow_types::non_additive::enclosing_package_dir)
     {
         Some(dir) => cached_non_additive_features(config, dir).await,
-        None => std::collections::BTreeSet::new(),
+        None => stow_types::non_additive::FeatureEvidence::default(),
     };
     Ok(Some(fetch::SemanticFetchRequest {
         crate_name,
@@ -9350,7 +9350,7 @@ async fn build_semantic_fetch_request(
 async fn cached_non_additive_features(
     config: &StowConfig,
     dir: PathBuf,
-) -> std::collections::BTreeSet<String> {
+) -> stow_types::non_additive::FeatureEvidence {
     let cached = config
         .non_additive_cache
         .read()
@@ -12028,7 +12028,7 @@ mod tests {
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
             allowed_supersets: std::collections::BTreeSet::new(),
-            non_additive_features: std::collections::BTreeSet::new(),
+            non_additive_features: std::collections::BTreeSet::new().into(),
         };
 
         let mut tally = super::LookupTally::default();

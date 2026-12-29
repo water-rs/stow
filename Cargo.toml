@@ -26,6 +26,9 @@ license = "MIT"
 repository = "https://github.com/water-rs/stow"
 
 [workspace.dependencies]
+syn = { version = "3.0.12", default-features = false, features = ["full", "parsing"] }
+litrs = { version = "1.1.0", default-features = false }
+proc-macro2 = { version = "1.0.113", default-features = false }
 # `default-backend` also compiles `native-tls` (OpenSSL) on every platform
 # even though it is only used on Apple targets; selecting `hyper-backend` +
 # `rustls` directly gives every target the same TLS stack, verified against
