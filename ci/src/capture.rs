@@ -1884,7 +1884,7 @@ impl heel::IpcCommand for StowCaptureCommand {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -2492,126 +2492,34 @@ mod tests {
     }
 
     #[cfg(all(windows, target_env = "msvc"))]
-    fn pdb_changes(first: &[u8], second: &[u8]) -> Vec<(usize, String, String)> {
-        let text = |data: &[u8], index: usize| {
-            let start = index.saturating_sub(28);
-            let end = (index + 75).min(data.len());
-            data[start..end]
-                .iter()
-                .map(|c| {
-                    if c.is_ascii_graphic() {
-                        char::from(*c)
-                    } else {
-                        '.'
-                    }
-                })
-                .collect()
-        };
-        let mut next = 0;
-        first
-            .iter()
-            .zip(second)
-            .enumerate()
-            .filter_map(|(i, (a, b))| {
-                if i < next || a == b {
-                    return None;
-                }
-                next = i + 75;
-                Some((i, text(first, i), text(second, i)))
-            })
-            .take(4)
-            .collect()
-    }
-
-    #[cfg(all(windows, target_env = "msvc"))]
-    fn compare_streams(first: &[u8], second: &[u8]) -> Vec<String> {
-        use pdb2::{PDB, StreamIndex};
-        let mut left = PDB::open(std::io::Cursor::new(first)).unwrap();
-        let mut right = PDB::open(std::io::Cursor::new(second)).unwrap();
-        let mut differences = Vec::new();
-        for id in 0..u16::MAX {
-            let bytes = |stream: Result<_, _>| match stream {
-                Ok(Some(s)) => Some(s),
-                Err(pdb2::Error::StreamNotFound(_)) => None,
-                Err(e) => panic!("stream {id}: {e}"),
-                Ok(None) => unreachable!(),
-            };
-            let a = bytes(left.raw_stream(StreamIndex(id)));
-            let b = bytes(right.raw_stream(StreamIndex(id)));
-            let a = a.as_ref().map(|s| s.as_slice());
-            let b = b.as_ref().map(|s| s.as_slice());
-            if a != b {
-                let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
-                differences.push(format!(
-                    "stream {id} ({} vs {}), {:?}",
-                    a.len(),
-                    b.len(),
-                    pdb_changes(a, b)
-                ));
-            }
-        }
-        differences
-    }
-
-    #[cfg(all(windows, target_env = "msvc"))]
-    #[test]
-    fn msvc_proc_macro_links_identical_debug_outputs_across_unit_directories() {
-        let root = tempdir().unwrap();
-        let source = root.path().join("derive.rs");
-        std::fs::write(&source, "extern crate proc_macro; #[proc_macro] pub fn id(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }").unwrap();
-        let link = |name: &str, debug: u8| {
-            let out = root.path().join(format!("{name}-{debug}"));
-            std::fs::create_dir(&out).unwrap();
-            let mut unit = parsed_proc_macro("derive", out.clone(), "-0123456789abcdef");
-            unit.target = None;
-            unit.debuginfo = Some(debug.to_string());
-            unit.emit.insert("link".to_owned());
-            let host = "x86_64-pc-windows-msvc";
-            let mut args = Vec::new();
-            super::prepare_output_args(&mut args, &unit, host).unwrap();
-            let status = std::process::Command::new("rustc")
-                .args([
-                    "--crate-type=proc-macro",
-                    "-Cmetadata=0123456789abcdef",
-                    "-Cextra-filename=-0123456789abcdef",
-                ])
-                .arg(format!("-Cdebuginfo={debug}"))
-                .arg("--out-dir")
-                .arg(&out)
-                .args(args)
-                .arg(&source)
-                .status()
-                .unwrap();
-            assert!(status.success());
-            macro_pair(&unit, host)
-        };
-        let mut previous: Option<Vec<u8>> = None;
-        let mut mismatches = Vec::new();
-        for debug in [1, 2] {
-            let (pair, image, pdb) = link("native", debug);
-            let (other, _, also) = link("explicit", debug);
-            std::fs::remove_dir_all(root.path().join(format!("native-{debug}"))).unwrap();
-            let (repeated, _, third) = link("native", debug);
-            for (name, peer, bytes) in [("same", repeated, third), ("different", other, also)] {
-                assert_eq!(pair.image, peer.image);
-                if pair.debug != peer.debug {
-                    let differences = compare_streams(&pdb, &bytes);
-                    mismatches.push(format!(
-                        "debug {debug}, {name} directory, {} unequal streams",
-                        differences.len()
-                    ));
-                    mismatches.extend(differences.into_iter().take(10));
-                }
-            }
-            if let Some(previous) = previous.as_deref() {
-                assert!(
-                    pair.verify("x86_64-pc-windows-msvc", &image, previous)
-                        .is_err()
-                );
-            }
-            previous = Some(pdb);
-        }
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    pub(crate) fn link_msvc_macro(
+        out: &std::path::Path,
+        source: &std::path::Path,
+        host: &str,
+        debug: u8,
+    ) -> (stow_types::rustc::macro_files::MacroFiles, Vec<u8>, Vec<u8>) {
+        std::fs::create_dir(out).unwrap();
+        let mut unit = parsed_proc_macro("derive", out.to_owned(), "-0123456789abcdef");
+        unit.target = None;
+        unit.debuginfo = Some(debug.to_string());
+        unit.emit.insert("link".to_owned());
+        let mut args = Vec::new();
+        super::prepare_output_args(&mut args, &unit, host).unwrap();
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--crate-type=proc-macro",
+                "-Cmetadata=0123456789abcdef",
+                "-Cextra-filename=-0123456789abcdef",
+            ])
+            .arg(format!("-Cdebuginfo={debug}"))
+            .arg("--out-dir")
+            .arg(out)
+            .args(args)
+            .arg(source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        macro_pair(&unit, host)
     }
 
     #[test]

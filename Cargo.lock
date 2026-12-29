@@ -9748,7 +9748,6 @@ dependencies = [
  "http",
  "libc",
  "object 0.41.0",
- "pdb2",
  "reflink-copy",
  "rustls",
  "semver",
