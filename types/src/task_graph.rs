@@ -329,35 +329,40 @@ impl ResolvedTaskGraph {
         for (id, ix) in &before {
             let prior = &old.nodes[*ix];
             let next = &self.nodes[after[id]];
-            let mut remaining = prior
+            // Spelling determines the outputs we require, but isn't in the task id.
+            if prior.explicit_spelling != next.explicit_spelling {
+                return None;
+            }
+            let prior_edges = prior
                 .dependencies
                 .iter()
                 .map(|&dep| &old.nodes[dep].identity)
                 .collect::<BTreeSet<_>>();
-            let mut added = false;
-            for dep in next.dependencies.iter().copied() {
-                let child = &self.nodes[dep].identity;
-                if remaining.remove(child) {
-                    continue;
-                }
-                if added
-                    || !id.host_side
-                    || child.host_side
-                    || !id.profile.host_can_share_target(&child.profile)
-                    || id.crate_name != child.crate_name
-                    || id.version != child.version
-                    || id.features_json != child.features_json
-                    || id.target != child.target
-                    || id.rustc_version != child.rustc_version
-                {
-                    return None;
-                }
-                pins.push((*ix, before[child]));
-                added = true;
-            }
-            if !remaining.is_empty() {
+            let next_edges = next
+                .dependencies
+                .iter()
+                .map(|&dep| &self.nodes[dep].identity)
+                .collect::<BTreeSet<_>>();
+            if !prior_edges.is_subset(&next_edges) {
                 return None;
             }
+            let mut added = next_edges.difference(&prior_edges);
+            let Some(&child) = added.next() else {
+                continue;
+            };
+            if added.next().is_some()
+                || !id.host_side
+                || child.host_side
+                || !id.profile.host_can_share_target(&child.profile)
+                || id.crate_name != child.crate_name
+                || id.version != child.version
+                || id.features_json != child.features_json
+                || id.target != child.target
+                || id.rustc_version != child.rustc_version
+            {
+                return None;
+            }
+            pins.push((*ix, before[child]));
         }
         Some(pins)
     }
@@ -1230,7 +1235,6 @@ mod tests {
         )
     }
 
-    /// stow#588's shape: `alloc-stdlib` 0.3.0 [] sits over
     #[test]
     fn script_pins_require_an_exact_unambiguous_graph_pair() {
         let root = identity("cc", "1.13.0", &[], TARGET, RUSTC, true);
@@ -1247,6 +1251,18 @@ mod tests {
         assert!(new.adds_script_pins_to(&old));
         assert!(!old.adds_script_pins_to(&new));
         assert!(!new.adds_script_pins_to(&new));
+        for slot in 0..next.len() {
+            let mut changed = next.clone();
+            changed[slot].explicit_spelling = crate::public_cache::ExplicitSpelling::KeysApart;
+            let other = ResolvedTaskGraph::resolve(changed).unwrap();
+            assert_eq!(other.task_id(0), new.task_id(0));
+            assert!(!other.adds_script_pins_to(&old));
+        }
+        let mut repeated = next.clone();
+        repeated[0].dependencies.extend([2, 1]);
+        repeated[2].dependencies.push(1);
+        let repeated = ResolvedTaskGraph::resolve(repeated).unwrap();
+        assert_eq!(repeated.script_pins_to(&old), new.script_pins_to(&old));
         let mut changed = next.clone();
         changed[1].identity = identity("libc", "0.2.191", &["std"], TARGET, RUSTC, false);
         assert!(
@@ -1272,6 +1288,7 @@ mod tests {
         );
     }
 
+    /// stow#588's shape: `alloc-stdlib` 0.3.0 [] sits over
     /// `alloc-no-stdlib` 2.0.4 at [] in one consumer's graph and at
     /// `[unsafe]` in another's — the same seven-field tuple mints two task
     /// ids because the dependency subgraphs differ.

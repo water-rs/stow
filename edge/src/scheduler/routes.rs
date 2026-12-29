@@ -5347,6 +5347,93 @@ mod backlog_tests {
     }
 
     #[tokio::test]
+    async fn script_scan_considers_every_target_profile_in_either_order() {
+        use stow_types::api::script_scan::{Page, Scan};
+        use stow_types::node_profile::NodeProfile;
+
+        for reverse in [false, true] {
+            let db = test_db::memory_db().await.unwrap();
+            let owner = live();
+            let cell = owner.loaded().unwrap();
+            let (tree, request) = crate::scheduler::drives::script_pair().unwrap();
+            let mut root = request.replacement.unwrap();
+            root.host_side = false;
+            let deps = &mut root.dependency_subgraph;
+            deps.nodes[1].deps.clear();
+            let mut other = deps.nodes[0].clone();
+            other.profile = NodeProfile::Release;
+            deps.nodes.push(other);
+            deps.root_deps.push(2);
+            if reverse {
+                deps.nodes.swap(0, 2);
+            }
+            let version = root.rustc_version.clone();
+            let id = root.task_id().unwrap();
+            let mixed = SubmissionTree::from_enqueue_requests(tree.source, &[root]).unwrap();
+            let report = put(cell, &db, &SchedulerSettings::default(), &[mixed]).await;
+            assert_eq!(report.inserted, 4);
+            let (cold, _) = store::restore(&db, u64::MAX).await.unwrap();
+            let journal = GraphCell::default();
+            for active in [cell, journal.install(cold)] {
+                let scan = Scan::Resident {
+                    start: 0,
+                    version: version.clone(),
+                };
+                let Page::Resident { ids, next } = script_scan(active, &db, scan).await.unwrap()
+                else {
+                    panic!("expected resident page")
+                };
+                assert_eq!(ids, std::slice::from_ref(&id));
+                assert_eq!(next, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn script_migration_cannot_drop_explicit_outputs_on_either_handoff() {
+        use crate::scheduler::drives::script_pair;
+        use stow_types::api::PublishedScript;
+        use stow_types::public_cache::ExplicitSpelling;
+
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let (tree, _) = script_pair().unwrap();
+        let settings = SchedulerSettings::default();
+        let submitted = put(cell, &db, &settings, &[tree]).await;
+        assert_eq!(submitted.inserted, 3);
+        let before = cell.with(|g| g.shape_by_key());
+        let rows = store::log_page(&db, 0, 100).await.unwrap().len();
+        for published in [false, true] {
+            for root in [false, true] {
+                let (_, mut req) = script_pair().unwrap();
+                let next = req.replacement.as_mut().unwrap();
+                if root {
+                    next.explicit_spelling = ExplicitSpelling::KeysAsNative;
+                } else {
+                    next.dependency_subgraph.nodes[0].keys_apart = false;
+                }
+                req.published = published.then(|| PublishedScript {
+                    first_requested: HOST_NOW_MS,
+                    claim_generation: 0,
+                    slices: std::collections::BTreeMap::from([(next.target.to_string(), 1)]),
+                });
+                let error = migrate_script(cell, &db, &settings, req, "ops", HOST_NOW_MS)
+                    .await
+                    .unwrap_err();
+                let QueueError::Invariant(reason) = error else {
+                    panic!("expected an invalid replacement, got {error}");
+                };
+                assert_eq!(reason, "not an exact shared-script replacement");
+            }
+        }
+        assert_eq!(store::log_page(&db, 0, 100).await.unwrap().len(), rows);
+        assert_eq!(cell.with(|g| g.shape_by_key()), before);
+        let (cold, _) = store::restore(&db, u64::MAX).await.unwrap();
+        assert_eq!(cold.shape_by_key(), before);
+    }
+
+    #[tokio::test]
     async fn script_scan_respects_compiler_and_skips_already_pinned_roots() {
         use stow_types::api::script_scan::{Page, Scan};
         let db = test_db::memory_db().await.unwrap();
