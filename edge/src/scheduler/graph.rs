@@ -4128,13 +4128,16 @@ impl Graph {
         })
     }
 
-    fn script_candidate(&self, id: &str) -> Option<u32> {
-        let ix = self.node_ix(id)?;
+    fn script_candidate(&self, ix: u32) -> bool {
         let n = self.node(ix);
-        (matches!(n.status, Status::Pending | Status::Failed)
+        matches!(n.status, Status::Pending | Status::Failed)
             && !n.flags.preserve()
-            && self.error_of(ix) != Some(OPERATOR_CANCELLATION))
-        .then_some(ix)
+            && self.error_of(ix) != Some(OPERATOR_CANCELLATION)
+    }
+
+    fn script_owner(&self, id: &str) -> Option<u32> {
+        self.node_ix(id)
+            .filter(|&ix| self.script_candidate(ix) && self.node(ix).refs == 0)
     }
 
     pub(super) fn script_projection(
@@ -4144,7 +4147,7 @@ impl Graph {
     ) -> Result<stow_types::api::ScriptMigrationReport, QueueError> {
         let id = request.task_id.as_str();
         let mut report = stow_types::api::ScriptMigrationReport::default();
-        let Some(ix) = self.script_candidate(id) else {
+        let Some(ix) = self.node_ix(id).filter(|&ix| self.script_candidate(ix)) else {
             return Ok(report);
         };
         if self.node(ix).refs == 0 {
@@ -4189,8 +4192,7 @@ impl Graph {
 
     fn split_script(&mut self, original: &str) -> Result<(), QueueError> {
         let ix = self
-            .script_candidate(original)
-            .filter(|&ix| self.node(ix).refs == 0)
+            .script_owner(original)
             .ok_or_else(|| QueueError::Invariant(format!("invalid split owner {original}")))?;
         // Zero consumers means this frees the owner. release() only recurses
         // through published nodes. Stateful descendants keep their slots.
@@ -4199,32 +4201,43 @@ impl Graph {
         Ok(())
     }
 
-    pub(super) fn script_priority(&self, original: &str, replacement: &str) -> Option<i64> {
-        let ix = self.script_candidate(original)?;
-        if self.node(ix).refs != 0
-            || self.node_ix(replacement).is_some_and(|new| {
-                let n = self.node(new);
-                n.status != Status::Pending || n.flags.preserve()
-            })
-        {
-            return None;
+    fn accepts_script_handoff(&self, old: u32, new: u32) -> bool {
+        if old == new || !self.script_candidate(new) {
+            return false;
         }
-        Some(self.operand_of(ix))
+        if self.node(new).status == Status::Pending {
+            return true;
+        }
+        // A later, independently exhausted run can retain the failure for
+        // both identities. Never let a failed target absorb a live retry.
+        let exhausted = |ix| {
+            self.node(ix).status == Status::Failed
+                && u32::from(self.attempt_of(ix)) > queue::MAX_BUILD_ATTEMPTS
+                && self.run_id_of(ix) != 0
+        };
+        exhausted(old)
+            && exhausted(new)
+            && self.run_id_of(old) != self.run_id_of(new)
+            && self.state(old).updated < self.state(new).updated
     }
 
-    fn handoff_pair(&self, original: &str, replacement: &str) -> Option<(u32, u32)> {
-        let old = self.script_candidate(original)?;
-        let new = self.script_candidate(replacement)?;
-        (old != new && self.node(old).refs == 0 && self.node(new).status == Status::Pending)
-            .then_some((old, new))
+    pub(super) fn script_priority(&self, original: &str, replacement: &str) -> Option<i64> {
+        let old = self.script_owner(original)?;
+        self.node_ix(replacement)
+            .is_none_or(|new| self.accepts_script_handoff(old, new))
+            .then(|| self.operand_of(old))
     }
 
     fn handoff_script(&mut self, original: &str, replacement: &str) -> Result<(), QueueError> {
-        let (old, new) = self.handoff_pair(original, replacement).ok_or_else(|| {
-            QueueError::Invariant(format!(
-                "invalid script handoff {original} to {replacement}"
-            ))
-        })?;
+        let (old, new) = self
+            .script_owner(original)
+            .zip(self.node_ix(replacement))
+            .filter(|&(old, new)| self.accepts_script_handoff(old, new))
+            .ok_or_else(|| {
+                QueueError::Invariant(format!(
+                    "invalid script handoff {original} to {replacement}"
+                ))
+            })?;
         let saved = *self.state(old);
         let priority = self
             .priorities
@@ -11665,6 +11678,70 @@ pub(super) mod tests {
             .claim(&claim_settings(1, 16), 1_000, u32::MAX)
             .expect("claim");
         assert_eq!(claimed[0].task_id, id("ops"));
+    }
+
+    #[test]
+    fn script_handoff_requires_two_distinct_ordered_exhausted_runs() {
+        let (tree, request) = crate::scheduler::drives::script_pair().unwrap();
+        let original = request.task_id;
+        let next = request.replacement.unwrap();
+        let replacement = next.task_id().unwrap();
+        let other = SubmissionTree::from_enqueue_requests(tree.source, &[next]).unwrap();
+        let mut graph = Graph::default();
+        graph.merge(&tree, 0).unwrap();
+        graph.merge(&other, 1000).unwrap();
+        let old = graph.node_ix(&original).unwrap();
+        let new = graph.node_ix(&replacement).unwrap();
+        let exhausted = u8::try_from(queue::MAX_BUILD_ATTEMPTS + 1).unwrap();
+        let reject = |g: &mut Graph| {
+            assert!(g.script_priority(&original, &replacement).is_none());
+            assert!(g.handoff_script(&original, &replacement).is_err());
+        };
+        let record = |g: &mut Graph, ix, run| {
+            g.set_status(ix, Status::Failed);
+            g.edit_extra(ix, |extra| {
+                extra.attempt = exhausted;
+                extra.run_id = run;
+            });
+        };
+        record(&mut graph, new, 11);
+        reject(&mut graph);
+        record(&mut graph, old, 11);
+        reject(&mut graph);
+        record(&mut graph, old, 22);
+        for (ix, run) in [(old, 22), (new, 11)] {
+            graph.set_status(ix, Status::Running);
+            reject(&mut graph);
+            graph.set_status(ix, Status::Failed);
+            let flags = graph.node(ix).flags;
+            graph.node_mut(ix).flags = Flags::new(
+                flags.host(),
+                flags.explicit(),
+                true,
+                flags.lane(),
+                &graph.profile(ix),
+            );
+            reject(&mut graph);
+            graph.node_mut(ix).flags = flags;
+            graph.edit_extra(ix, |extra| extra.run_id = 0);
+            reject(&mut graph);
+            record(&mut graph, ix, run);
+            graph.edit_extra(ix, |extra| extra.attempt -= 1);
+            reject(&mut graph);
+            record(&mut graph, ix, run);
+            graph.edit_extra(ix, |extra| extra.error = Some(OPERATOR_CANCELLATION.into()));
+            reject(&mut graph);
+            graph.edit_extra(ix, |extra| extra.error = None);
+        }
+        graph.state_mut(old).touch(1000);
+        reject(&mut graph);
+        graph.state_mut(old).touch(2000);
+        reject(&mut graph);
+        graph.state_mut(old).touch(0);
+        assert!(graph.script_priority(&original, &replacement).is_some());
+        graph.handoff_script(&original, &replacement).unwrap();
+        assert_eq!(graph.run_id_of(new), 11);
+        assert_eq!(graph.node(new).status, Status::Failed);
     }
 
     #[test]

@@ -2574,6 +2574,115 @@ mod eviction_tests {
         }
     }
 
+    async fn exhaust_build(graph: LoadedGraph<'_>, db: &DurableDb, id: &str, start: i64) {
+        use stow_types::api::{DispatchBinding, DispatchClaim};
+        for attempt in 1..=queue::MAX_BUILD_ATTEMPTS {
+            let now = start + i64::from(attempt) * 1000;
+            let generation = u64::try_from(now).unwrap();
+            let run_id = generation.to_string();
+            let claim = DispatchClaim {
+                task_id: id.to_owned(),
+                generation,
+                attempt,
+            };
+            let binding = DispatchBinding {
+                task_id: id.to_owned(),
+                generation,
+                run_id: run_id.clone(),
+            };
+            let events = [
+                SchedulerEvent::Claims {
+                    claims: vec![claim],
+                },
+                SchedulerEvent::Bindings {
+                    bindings: vec![binding],
+                },
+                SchedulerEvent::RunFinished {
+                    run_id,
+                    task_id: id.to_owned(),
+                    success: false,
+                    cancelled: false,
+                    source_failure: None,
+                    error: Some(format!("failed run {generation}")),
+                    generation: Some(generation),
+                },
+            ];
+            commit(graph, db, &events, now).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn script_migration_retains_the_later_exhausted_run_across_evictions() {
+        use crate::scheduler::drives::script_pair;
+        use stow_types::api::{QueueTaskStatus, SubmissionSource};
+        let (db, owner) = seeded().await;
+        let graph = owner.loaded().unwrap();
+        let (mut tree, request) = script_pair().unwrap();
+        tree.source = SubmissionSource::CacheMiss;
+        let next = request.replacement.as_ref().unwrap();
+        let id = next.task_id().unwrap();
+        let replacement = SubmissionTree::from_enqueue_requests(
+            SubmissionSource::HumanRequest,
+            std::slice::from_ref(next),
+        )
+        .unwrap();
+        let selector = QueueSelector {
+            task_ids: tree
+                .nodes
+                .iter()
+                .chain(&replacement.nodes)
+                .map(|n| n.task_id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let later = HOST_NOW_MS + 60_000;
+        let now = later + 60_000;
+        commit_trees(graph, &db, &[tree], None, HOST_NOW_MS)
+            .await
+            .unwrap();
+        exhaust_build(graph, &db, &request.task_id, HOST_NOW_MS).await;
+        commit_trees(graph, &db, &[replacement], None, later)
+            .await
+            .unwrap();
+        exhaust_build(graph, &db, &id, later).await;
+        let restored = wake(&db).await;
+        let live = restored.loaded().unwrap();
+        let count = verify_rows(&db, live).await;
+        let mut rows = list_tasks(live, &db, &selector, now).await.unwrap();
+        assert_eq!(rows.len(), selector.task_ids.len());
+        let old = rows.remove(
+            rows.iter()
+                .position(|t| t.task_id == request.task_id)
+                .unwrap(),
+        );
+        let new = rows.iter_mut().find(|t| t.task_id == id).unwrap();
+        for row in [&old, &*new] {
+            assert_eq!(row.status, QueueTaskStatus::Failed);
+            assert_eq!(row.attempt, queue::MAX_BUILD_ATTEMPTS + 1);
+            assert_eq!(row.dispatch_attempts, queue::MAX_BUILD_ATTEMPTS);
+            assert!(row.github_run_id.is_some());
+        }
+        assert_ne!(old.github_run_id, new.github_run_id);
+        assert_ne!(old.error, new.error);
+        new.first_requested_at = old.first_requested_at;
+        new.created_at = old.created_at;
+        new.demand += old.demand;
+        let report = migrate_script(live, &db, &settings(), request, "ops", now)
+            .await
+            .unwrap();
+        assert_eq!(report.accepted.as_ref(), Some(&id));
+        let after = wake(&db).await;
+        rows.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        for cell in [live, after.loaded().unwrap()] {
+            let mut actual = list_tasks(cell, &db, &selector, now).await.unwrap();
+            actual.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+            assert_eq!(actual, rows);
+            assert_eq!(verify_rows(&db, cell).await, count - 1);
+        }
+    }
+
     #[tokio::test]
     async fn script_migration_keeps_rank_and_replays_once() {
         use crate::scheduler::drives::script_pair;
