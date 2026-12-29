@@ -1037,7 +1037,6 @@ async fn finish_rustc_compile(
                             &build.identity,
                             &alias_extra_filename,
                             base.host_target(),
-                            inject::OutputDirWriters::StowOnly,
                             &base.config.exec_write_gate,
                         )
                         .await,
@@ -7272,7 +7271,6 @@ async fn materialize_local_cached_bundle(
         parsed,
         &cached_bundle,
         request.target,
-        inject::OutputDirWriters::StowOnly,
         tracked_files,
         &config.exec_write_gate,
     )
@@ -8897,7 +8895,6 @@ async fn materialize_semantic_cached_bundle(
         parsed,
         &cached_bundle,
         &semantic_request.target,
-        inject::OutputDirWriters::StowOnly,
         tracked_files,
         &config.exec_write_gate,
     )
@@ -9119,7 +9116,6 @@ async fn materialize_downloaded_bundle(
         parsed,
         &cached_bundle,
         request.target,
-        inject::OutputDirWriters::StowOnly,
         None,
         &config.exec_write_gate,
     )

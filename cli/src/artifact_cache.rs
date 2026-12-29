@@ -2974,9 +2974,9 @@ pub async fn record_materialized_bundle_outputs(
         let original_path = crate::inject::closure_output_path(out_dir, bundle, file)?;
         let stable_output_path =
             crate::inject::expected_output_path(&stable_parsed, out_dir, file, host)?;
-        paths.push(output_path);
-        paths.push(original_path);
-        paths.push(stable_output_path);
+        for path in [output_path, original_path, stable_output_path] {
+            paths.push((path, file.sha256.as_str()));
+        }
     }
 
     record_materialized_outputs(
@@ -3007,7 +3007,8 @@ pub async fn record_materialized_closure_outputs(
         outputs_instance_digest(bundle.outputs.iter().map(|output| output.sha256.as_str()));
     let mut paths = Vec::with_capacity(bundle.outputs.len());
     for file in &bundle.outputs {
-        paths.push(crate::inject::closure_output_path(out_dir, bundle, file)?);
+        let path = crate::inject::closure_output_path(out_dir, bundle, file)?;
+        paths.push((path, file.sha256.as_str()));
     }
     record_materialized_outputs(
         &connection,
@@ -3080,22 +3081,24 @@ pub async fn record_materialized_local_build_outputs(
     let stable_parsed =
         parsed_with_stable_identity(parsed, &build.identity.c_metadata, &alias_extra_filename);
 
-    // The stable-named invocation is the same unit under another file
-    // name, so it names the same outputs: a shape present under one name
-    // and absent under the other is a broken rewrite, not a unit with
-    // fewer rows.
-    let cargo_named = materialized_output_paths(parsed, host)?;
-    let stable_named = materialized_output_paths(&stable_parsed, host)?;
-    if cargo_named.len() != stable_named.len() {
-        return Err(stow_types::stow_error!(
-            "stable parsed rustc args name {} outputs for crate {}, the invocation names {}",
-            stable_named.len(),
-            stable_parsed.crate_name,
-            cargo_named.len()
-        ));
+    // Match by source, independent of the order in which rustc reported
+    // the files. The alias suffix can change after resolving the entry key.
+    let mut paths = Vec::with_capacity(build.outputs.len() * 2);
+    for spec in local_build_output_specs(parsed, &stable_parsed, host)? {
+        let output = build
+            .outputs
+            .iter()
+            .find(|file| file.source == spec.source)
+            .ok_or_else(|| {
+                stow_types::stow_error!(
+                    "missing compiled output digest for {}",
+                    spec.source.display()
+                )
+            })?;
+        let alias = output.source.with_file_name(spec.file_name);
+        paths.push((output.source.clone(), output.sha256.as_str()));
+        paths.push((alias, output.sha256.as_str()));
     }
-    let mut paths = cargo_named;
-    paths.extend(stable_named);
     record_materialized_outputs(
         &connection,
         &paths,
@@ -3347,10 +3350,11 @@ pub async fn resolve_dependency_c_metadata_json(
         .iter()
         .map(|(_, output_path)| PathBuf::from(output_path))
         .collect();
+    let db = config.state_db.clone();
     let live_stamps = tokio::task::spawn_blocking(move || {
         stat_paths
             .into_iter()
-            .map(|path| materialized_file_stamp(&path))
+            .map(|path| stamp_with_digest(&path, || db.output_hashes().digest(&path)))
             .collect::<stow_types::error::Result<Vec<_>>>()
     })
     .await
@@ -3395,15 +3399,16 @@ pub async fn resolve_dependency_c_metadata_json(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MaterializedFileStamp {
+struct MaterializedFileStamp {
     file_size: i64,
     mtime_secs: i64,
     mtime_nanos: i64,
     file_id: String,
 }
 
-pub fn materialized_file_stamp(
+fn stamp_with_digest(
     path: &Path,
+    digest: impl FnOnce() -> stow_types::error::Result<String>,
 ) -> stow_types::error::Result<Option<MaterializedFileStamp>> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -3432,30 +3437,7 @@ pub fn materialized_file_stamp(
             }
         }
     });
-    #[cfg(unix)]
-    let file_id = {
-        use std::os::unix::fs::MetadataExt as _;
-        format!(
-            "{}:{}:{}:{}",
-            metadata.dev(),
-            metadata.ino(),
-            metadata.ctime(),
-            metadata.ctime_nsec()
-        )
-    };
-    #[cfg(windows)]
-    let file_id = {
-        use std::os::windows::fs::MetadataExt as _;
-        format!(
-            "{}:{}:{}",
-            metadata.creation_time(),
-            metadata.last_write_time(),
-            metadata.file_size()
-        )
-    };
-    #[cfg(not(any(unix, windows)))]
-    let file_id = format!("{file_size}:{mtime_secs}:{mtime_nanos}");
-
+    let file_id = digest()?;
     Ok(Some(MaterializedFileStamp {
         file_size,
         mtime_secs,
@@ -3464,11 +3446,29 @@ pub fn materialized_file_stamp(
     }))
 }
 
+/// The state database owns one memo for its extern lookups. Only settled
+/// file identities can avoid reading the current bytes.
+#[derive(Debug, Default)]
+pub struct OutputHashes(
+    crate::probe_memo::ProbeMemo<
+        crate::toolchain::FileStatKey,
+        String,
+        { crate::toolchain::MAX_CACHED_FILE_HASHES },
+    >,
+);
+
+impl OutputHashes {
+    fn digest(&self, path: &Path) -> stow_types::error::Result<String> {
+        let key = crate::toolchain::FileStatKey::settled_from_path(path)?;
+        self.0.probe(key, || Ok(sha256_file_bytes(path)?.0))
+    }
+}
+
 const MATERIALIZED_OUTPUT_BATCH_SIZE: usize = 100;
 
 async fn record_materialized_outputs(
     connection: &sqlx::SqlitePool,
-    paths: &[PathBuf],
+    paths: &[(PathBuf, &str)],
     c_metadata: &str,
     instance: &str,
     reach: stow_types::public_cache::Reach,
@@ -3477,16 +3477,25 @@ async fn record_materialized_outputs(
     if paths.is_empty() {
         return Ok(());
     }
-    let mut unique = BTreeSet::new();
-    for path in paths {
-        unique.insert(path_to_string(path)?);
+    // Store the digest that made the instance. Reading the path here
+    // could bind a concurrent replacement to the previous instance.
+    let mut unique = BTreeMap::new();
+    for (path, digest) in paths {
+        let key = path_to_string(path)?;
+        if let Some(previous) = unique.insert(key, (*digest).to_owned())
+            && previous != *digest
+        {
+            return Err(stow_types::stow_error!(
+                "conflicting output digests for {}",
+                path.display()
+            ));
+        }
     }
-    let unique: Vec<String> = unique.into_iter().collect();
     let stamped = tokio::task::spawn_blocking(move || {
         let mut out = Vec::with_capacity(unique.len());
-        for path_str in unique {
-            if let Some(stamp) = materialized_file_stamp(Path::new(&path_str))? {
-                out.push((path_str, stamp));
+        for (path, digest) in unique {
+            if let Some(stamp) = stamp_with_digest(Path::new(&path), || Ok(digest))? {
+                out.push((path, stamp));
             }
         }
         Ok::<_, stow_types::error::Error>(out)
@@ -8465,15 +8474,16 @@ pub mod tests {
             Vec::new(),
             vec!["lib".to_owned()],
         );
+        let mut artifact_bundle =
+            sample_bundle(stable_c_metadata, "libcolorchoice-0123456789abcdef.rmeta");
         std::fs::write(
             dependency
                 .output_rmeta_path()
                 .expect("dependency rmeta path"),
-            b"colorchoice-rmeta",
+            &artifact_bundle.files
+                [&bundle_file_path(&artifact_bundle.manifest.config.outputs[0].file_name)],
         )
         .expect("write dependency rmeta");
-        let mut artifact_bundle =
-            sample_bundle(stable_c_metadata, "libcolorchoice-0123456789abcdef.rmeta");
         artifact_bundle.manifest.config.compile_key =
             "0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210".to_owned();
         let bundle = remote_cached_bundle(&artifact_bundle, tempdir.path());
@@ -8540,13 +8550,14 @@ pub mod tests {
             Vec::new(),
             vec!["lib".to_owned()],
         );
-        std::fs::write(
-            served.output_rmeta_path().expect("served rmeta path"),
-            b"served-rmeta",
-        )
-        .expect("write served rmeta");
         let mut artifact_bundle =
             sample_bundle("0123456789abcdef", "libanstyle-0123456789abcdef.rmeta");
+        std::fs::write(
+            served.output_rmeta_path().expect("served rmeta path"),
+            &artifact_bundle.files
+                [&bundle_file_path(&artifact_bundle.manifest.config.outputs[0].file_name)],
+        )
+        .expect("write served rmeta");
         artifact_bundle.manifest.config.compile_key =
             "0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210".to_owned();
         let mut bundle = remote_cached_bundle(&artifact_bundle, tempdir.path());
@@ -9052,14 +9063,9 @@ pub mod tests {
             .await
             .expect("load served bundle")
             .expect("served entry present");
-        crate::inject::write_artifacts(
-            parsed,
-            &bundle,
-            "aarch64-apple-darwin",
-            crate::inject::OutputDirWriters::StowOnly,
-        )
-        .await
-        .expect("materialize served bundle");
+        crate::inject::write_artifacts(parsed, &bundle, "aarch64-apple-darwin")
+            .await
+            .expect("materialize served bundle");
         super::record_materialized_bundle_outputs(config, parsed, &bundle, "aarch64-apple-darwin")
             .await
             .expect("record served outputs");
@@ -9344,6 +9350,8 @@ pub mod tests {
             b"local-dep",
         )
         .expect("write local dep rmeta");
+        let served_dep = local_build_artifact(&local_dep_in_out, dep_stable);
+        assert_eq!(served_dep.instance(), dep_build.instance());
         let dependent = toml_dependent(
             &out_dir,
             local_dep_in_out.output_rmeta_path().expect("rmeta"),
@@ -9363,7 +9371,7 @@ pub mod tests {
             super::record_materialized_local_build_outputs(
                 &config,
                 &local_dep_in_out,
-                &dep_build,
+                &served_dep,
                 "aarch64-apple-darwin",
             )
             .await
@@ -11910,6 +11918,43 @@ pub mod tests {
     }
 
     #[test]
+    fn restored_mtime_cannot_rebind_an_extern_to_its_old_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let dependency = parsed_rustc_args(
+            "colorchoice",
+            "abc123",
+            dir.path().to_owned(),
+            Vec::new(),
+            vec!["lib".to_owned()],
+        );
+        let path = dependency.output_rmeta_path().unwrap();
+        std::fs::write(&path, b"first").unwrap();
+        let build = local_build_artifact(&dependency, "stable-colorchoice");
+        let consumer = consumer_parsed_args(dir.path(), path.clone());
+        run_async(async {
+            super::record_materialized_local_build_outputs(
+                &config,
+                &dependency,
+                &build,
+                "aarch64-apple-darwin",
+            )
+            .await
+            .unwrap();
+            let resolve = || super::resolve_dependency_c_metadata_json(&config, &consumer);
+            assert!(matches!(
+                resolve().await.unwrap(),
+                super::DependencyCMetadataResolution::Resolved(_)
+            ));
+            crate::inject::tests::rewrite_with_preserved_mtime(&path, b"other");
+            assert!(matches!(
+                resolve().await.unwrap(),
+                super::DependencyCMetadataResolution::Unrecorded(_)
+            ));
+        });
+    }
+
+    #[test]
     fn materialized_outputs_detects_external_overwrite_and_deletion() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path());
@@ -11966,7 +12011,8 @@ pub mod tests {
                 "external overwrite must return Unrecorded"
             );
 
-            // Re-record at the new stamp, then delete the file -> Unrecorded.
+            // Delayed bookkeeping for the original build cannot claim
+            // a file that another process has already replaced.
             super::record_materialized_local_build_outputs(
                 &config,
                 &dependency,
@@ -11975,6 +12021,21 @@ pub mod tests {
             )
             .await
             .expect("re-record outputs");
+            assert!(matches!(
+                super::resolve_dependency_c_metadata_json(&config, &consumer)
+                    .await
+                    .unwrap(),
+                super::DependencyCMetadataResolution::Unrecorded(_)
+            ));
+            let rebuilt = local_build_artifact(&dependency, "stable-colorchoice");
+            super::record_materialized_local_build_outputs(
+                &config,
+                &dependency,
+                &rebuilt,
+                "aarch64-apple-darwin",
+            )
+            .await
+            .unwrap();
             assert!(matches!(
                 super::resolve_dependency_c_metadata_json(&config, &consumer)
                     .await
@@ -12284,22 +12345,12 @@ pub mod tests {
         std::fs::create_dir_all(&shared_deps).expect("shared_deps");
         let target_a = parse_in(&shared_deps, "targetaaa");
         let target_b = parse_in(&shared_deps, "targetbbb");
-        crate::inject::write_artifacts(
-            &target_a,
-            &bundle_a,
-            target,
-            crate::inject::OutputDirWriters::StowOnly,
-        )
-        .await
-        .expect("write a");
-        crate::inject::write_artifacts(
-            &target_b,
-            &bundle_b,
-            target,
-            crate::inject::OutputDirWriters::StowOnly,
-        )
-        .await
-        .expect("write b");
+        crate::inject::write_artifacts(&target_a, &bundle_a, target)
+            .await
+            .expect("write a");
+        crate::inject::write_artifacts(&target_b, &bundle_b, target)
+            .await
+            .expect("write b");
 
         let alias_rlib_a = shared_deps.join(format!("libdemo-{}.rlib", key_a.as_str()));
         let alias_rlib_b = shared_deps.join(format!("libdemo-{}.rlib", key_b.as_str()));
