@@ -1214,7 +1214,7 @@ async fn discovered_toolchain_grants(
         .await;
     grants.extend(driver_probe_grants(&drivers, &results));
     #[cfg(windows)]
-    grants.extend(crate::msvc::toolchain_grants(&targets));
+    grants.extend(crate::msvc::toolchain_grants(&targets)?);
     Ok(grants)
 }
 

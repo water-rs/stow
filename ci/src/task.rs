@@ -2564,7 +2564,7 @@ impl MsvcToolchain {
             lookups.push(target);
         }
         let mut env = stow_cli::msvc::developer_environment()?;
-        let mut grants = stow_cli::msvc::toolchain_grants(&lookups);
+        let mut grants = stow_cli::msvc::toolchain_grants(&lookups)?;
         // clang-sys loads the host DLL even for ARM64 bindings. The
         // resource headers live beside bin, outside the MSVC search paths.
         if let Some(bin) = resolve_on_path("libclang.dll") {

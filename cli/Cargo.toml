@@ -137,6 +137,8 @@ windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    # Visual Studio Setup policy, including REG_EXPAND_SZ cache roots.
+    "Win32_System_Registry",
     # The daemon reads a connecting wrapper's process id from its pipe.
     "Win32_System_Pipes",
     "Win32_System_Threading",

@@ -1,9 +1,8 @@
 //! The MSVC toolchain a sandboxed Windows build sees, shared by the stow
 //! CLI's sandbox and the CI phase sandbox.
 //!
-//! Inside a sandbox rustc's and the `cc` crate's own MSVC discovery cannot
-//! run `vswhere.exe`, so the sandbox is handed the variables a Visual
-//! Studio developer prompt sets instead. `find_msvc_tools` — which both
+//! The compiler uses the variables a Visual Studio developer prompt
+//! sets. `find_msvc_tools` — which both
 //! rustc and `cc` use — reads them: when `VCINSTALLDIR` is set and
 //! `VSCMD_ARG_TGT_ARCH` names a different architecture from the one a
 //! tool is asked for, it derives that architecture's tool directory,
@@ -12,7 +11,8 @@
 //! inherited environment. One host-architecture environment therefore
 //! serves the host-side links of build scripts and proc macros and the
 //! target-side link of a `cdylib` alike, with no compiler or linker named
-//! in the cargo configuration or in `RUSTFLAGS`.
+//! in the cargo configuration or in `RUSTFLAGS`. CMake also enumerates instances
+//! through Visual Studio Setup, which reads its own installer records.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -88,7 +88,12 @@ fn generator_version() -> stow_types::error::Result<Option<(OsString, OsString)>
 /// targets, so each target — or architecture — is simply asked: a cross
 /// build passes both its target and its host, and gets the directories
 /// the lookup reads or runs from for each.
-pub fn toolchain_grants(targets: &[impl AsRef<str>]) -> Vec<(PathBuf, Access, &'static str)> {
+///
+/// # Errors
+/// Returns an error when an installed toolchain's Setup policy cannot be read.
+pub fn toolchain_grants(
+    targets: &[impl AsRef<str>],
+) -> stow_types::error::Result<Vec<(PathBuf, Access, &'static str)>> {
     let mut grants = Vec::new();
     for target in targets {
         for name in ["cl.exe", "link.exe"] {
@@ -121,6 +126,11 @@ pub fn toolchain_grants(targets: &[impl AsRef<str>]) -> Vec<(PathBuf, Access, &'
             }
         }
     }
+    if !grants.is_empty()
+        && let Some(dir) = instance_directory()?
+    {
+        grants.push((dir, Access::READ, "Visual Studio Setup instance metadata"));
+    }
     if let Some(sdk) = find_msvc_tools::find_windows_sdk(std::env::consts::ARCH) {
         for dir in sdk.path() {
             if dir.is_dir() {
@@ -141,7 +151,84 @@ pub fn toolchain_grants(targets: &[impl AsRef<str>]) -> Vec<(PathBuf, Access, &'
             }
         }
     }
-    grants
+    Ok(grants)
+}
+
+// Setup policy order and default CachePath:
+// https://learn.microsoft.com/visualstudio/install/configure-policies-for-enterprise-deployments
+fn instance_directory() -> stow_types::error::Result<Option<PathBuf>> {
+    use windows_sys::Win32::System::Registry::{RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY};
+    let setup = r"SOFTWARE\Microsoft\VisualStudio\Setup";
+    let policy = r"SOFTWARE\Policies\Microsoft\VisualStudio\Setup";
+    let mut cache = None;
+    for (key, view) in [
+        (policy, RRF_SUBKEY_WOW6464KEY),
+        (setup, RRF_SUBKEY_WOW6464KEY),
+        (setup, RRF_SUBKEY_WOW6432KEY),
+    ] {
+        if let Some(path) = cache_path(key, view)? {
+            cache = Some(path);
+            break;
+        }
+    }
+    let Some(root) = cache.or_else(|| {
+        std::env::var_os("ProgramData")
+            .map(|dir| PathBuf::from(dir).join(r"Microsoft\VisualStudio\Packages"))
+    }) else {
+        return Ok(None);
+    };
+    if !root.is_absolute() {
+        return Err(stow_types::stow_error!(
+            "relative Visual Studio Setup CachePath: {}",
+            root.display()
+        ));
+    }
+    // Setup enumerates this child to identify installed instances. Neither
+    // the package payloads nor the rest of ProgramData belong in the grant.
+    let dir = root.join("_Instances");
+    Ok(dir.try_exists()?.then_some(dir))
+}
+
+fn cache_path(key: &str, view: u32) -> std::io::Result<Option<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    let subkey: Vec<_> = key.encode_utf16().chain([0]).collect();
+    let read = |buffer: *mut std::ffi::c_void, size: &mut u32| {
+        // SAFETY: both names are NUL terminated. The first call asks for a
+        // byte count with a null buffer, the second supplies that many bytes.
+        // RegGetValueW expands REG_EXPAND_SZ on the host.
+        unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                windows_sys::w!("CachePath"),
+                view | RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                std::ptr::null_mut(),
+                buffer,
+                size,
+            )
+        }
+    };
+    let mut bytes = 0;
+    match read(std::ptr::null_mut(), &mut bytes) {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(None),
+        ERROR_SUCCESS => (),
+        code => return Err(std::io::Error::from_raw_os_error(code.cast_signed())),
+    }
+    let mut path = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
+    let result = read(path.as_mut_ptr().cast(), &mut bytes);
+    if result != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(result.cast_signed()));
+    }
+    path.truncate(bytes as usize / size_of::<u16>());
+    Ok(Some(PathBuf::from(OsString::from_wide(
+        path.strip_suffix(&[0]).unwrap_or(&path),
+    ))))
 }
 
 /// Returns only entries `find_msvc_tools` prepended to the host's value.
@@ -362,6 +449,24 @@ fn windows_sdk10_root(lib: &Path, version: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_instances_only_receive_read_access() {
+        let Some(instances) = instance_directory().unwrap() else {
+            return;
+        };
+        let grants = toolchain_grants(&[std::env::consts::ARCH]).unwrap();
+        assert!(
+            grants
+                .iter()
+                .any(|(dir, access, _)| dir == &instances && *access == Access::READ)
+        );
+        assert!(
+            !grants
+                .iter()
+                .any(|(dir, _, _)| dir != &instances && instances.starts_with(dir))
+        );
+    }
 
     #[test]
     fn added_entries_keeps_only_composed_paths_not_in_the_host() {
