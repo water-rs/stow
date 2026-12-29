@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0](https://github.com/water-rs/stow/compare/types/v0.36.2...types/v0.37.0) - 2026-12-29
+
+### Added
+
+- *(types)* [**breaking**] bind Cargo unit settings to task and compiler identities
+
+### Fixed
+
+- *(types)* [**breaking**] bind unsupported library outputs to the verified task graph
+- *(build)* supply and check the debug members of preheat libraries
+- *(cli)* [**breaking**] preserve native profile sharing and recover the owning debug objects
+
+### Other
+
+- Merge pull request #2481 from water-rs/fix/host-debug-2474
+- *(edge)* pack resident node fields and graph lookup slots
+- Merge main and retain source evidence for configured units
+
 ## [0.36.1](https://github.com/water-rs/stow/compare/types/v0.36.0...types/v0.36.1) - 2026-12-27
 
 ### Fixed

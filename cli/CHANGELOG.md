@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/water-rs/stow/compare/stow-cli/v0.29.7...stow-cli/v0.30.0) - 2026-12-29
+
+### Added
+
+- *(cli)* resolve effective unit profiles and restore archived debug files
+
+### Fixed
+
+- *(types)* [**breaking**] bind unsupported library outputs to the verified task graph
+- *(cli)* [**breaking**] preserve native profile sharing and recover the owning debug objects
+
+### Other
+
+- Merge pull request #2481 from water-rs/fix/host-debug-2474
+- *(cli)* compile signed fixtures under their public filenames
+- Merge main and retain source evidence for configured units
+
 ## [0.29.7](https://github.com/water-rs/stow/compare/stow-cli/v0.29.6...stow-cli/v0.29.7) - 2026-12-29
 
 ### Fixed
