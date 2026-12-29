@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.2](https://github.com/water-rs/stow/compare/oci/v0.36.1...oci/v0.36.2) - 2026-12-29
+
+### Fixed
+
+- *(oci)* bound stalled registry reads across publication and consumption
+
 ## [0.36.0](https://github.com/water-rs/stow/compare/oci/v0.35.2...oci/v0.36.0) - 2026-12-27
 
 ### Added

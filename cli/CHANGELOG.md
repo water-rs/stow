@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.7](https://github.com/water-rs/stow/compare/stow-cli/v0.29.6...stow-cli/v0.29.7) - 2026-12-29
+
+### Fixed
+
+- *(cli)* bind materialized dependencies to their verified output digests
+- *(cli)* handle contention on the first cache database open
+- *(cli)* count concurrent cache failures and profile rejections atomically
+
+### Other
+
+- Merge pull request #2460 from water-rs/fix/windows-output-stamps-2457
+- Merge pull request #2453 from water-rs/fix/atomic-counters-2450
+
 ## [0.29.6](https://github.com/water-rs/stow/compare/stow-cli/v0.29.5...stow-cli/v0.29.6) - 2026-12-28
 
 ### Fixed
