@@ -1264,12 +1264,7 @@ async fn compile_task(
     // dir inside it could never run the build scripts it compiles. `run_dir`
     // is held by the returned `BuiltWorkspace` so the scan can still read the
     // outputs.
-    // ld resolves dependency archives to real paths. Give the compiler
-    // the same spelling for its own objects so one -oso_prefix covers both.
-    #[cfg(target_os = "macos")]
-    let run_dir = TempDir::new_in(async_fs::canonicalize(std::env::temp_dir()).await?)?;
-    #[cfg(not(target_os = "macos"))]
-    let run_dir = TempDir::new()?;
+    let run_dir = sandbox_tempdir().await?;
     let (collector, capture_command) = CaptureCollector::channel();
 
     let setup = PhaseSetup {
@@ -2804,9 +2799,26 @@ pub fn cargo_subcommand() -> stow_types::error::Result<CargoSubcommand> {
     }
 }
 
+async fn sandbox_tempdir() -> std::io::Result<TempDir> {
+    smol::unblock(|| {
+        let root = std::env::temp_dir();
+        // ld resolves archives to real paths. Use the same spelling for the
+        // compiler's own objects so a single -oso_prefix covers both.
+        #[cfg(target_os = "macos")]
+        let root = root.canonicalize()?;
+        // MSBuild expands short components of its working directory on
+        // startup. Do that on the host, where the user's ancestors are
+        // visible, instead of granting the sandbox access to them.
+        #[cfg(windows)]
+        let root = normpath::PathExt::expand(root.as_path())?;
+        TempDir::new_in(root)
+    })
+    .await
+}
+
 async fn create_workspace_root() -> stow_types::error::Result<(Option<TempDir>, PathBuf)> {
     let Some(path) = std::env::var_os(STOW_BUILD_WORKSPACE_ROOT_ENV) else {
-        let tempdir = TempDir::new()?;
+        let tempdir = sandbox_tempdir().await?;
         let workspace_root = tempdir.path().to_path_buf();
         return Ok((Some(tempdir), workspace_root));
     };
@@ -4632,7 +4644,7 @@ checksum = "33"
     #[test]
     fn a_build_script_compiles_inside_the_phase_sandbox() {
         smol::block_on(async {
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -4649,7 +4661,7 @@ checksum = "33"
             )
             .expect("write build script");
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let host = host_triple();
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             let cargo_home = cargo_home().expect("cargo home");
@@ -4671,7 +4683,7 @@ checksum = "33"
                 .expect("nonblocking loopback listener");
             let addr = listener.local_addr().expect("listener addr");
 
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -4688,7 +4700,7 @@ checksum = "33"
             )
             .expect("write build script");
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let host = host_triple();
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             let cargo_home = cargo_home().expect("cargo home");
@@ -4759,7 +4771,7 @@ checksum = "33"
             // dependency's build script canonicalizes sit under it.
             let registry_source = registry_source_dir(&cargo_home);
 
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -4788,7 +4800,7 @@ checksum = "33"
             )
             .expect("write build script");
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let host = host_triple();
             let msvc = super::MsvcToolchain::resolve(&host).expect("MSVC toolchain");
             cargo_build_probe(
@@ -5129,7 +5141,7 @@ checksum = "33"
         smol::block_on(async {
             const TARGET: &str = "aarch64-pc-windows-msvc";
             let cargo_home = cargo_home().expect("cargo home");
-            let workspace_root = TempDir::new().expect("workspace root");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
             let root = workspace_root.path();
             std::fs::create_dir_all(root.join("src")).expect("src dir");
             std::fs::write(
@@ -5178,7 +5190,7 @@ checksum = "33"
                 "host CMake did not select an instance"
             );
 
-            let target_dir = TempDir::new().expect("target dir");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let probe_object = target_dir.path().join("probe.obj");
             let msvc =
                 super::MsvcToolchain::resolve(TARGET).expect("resolve the arm64 MSVC toolchain");
@@ -5333,8 +5345,8 @@ checksum = "33"
     #[test]
     fn sandboxed_process_cannot_read_host_checkout_or_parent_env() {
         smol::block_on(async {
-            let workspace_root = TempDir::new().expect("workspace root");
-            let target_dir = TempDir::new().expect("target dir");
+            let workspace_root = super::sandbox_tempdir().await.expect("workspace root");
+            let target_dir = super::sandbox_tempdir().await.expect("target dir");
             let tools_dir = TempDir::new().expect("tools dir");
 
             let workspace = BuildWorkspace {
