@@ -52,8 +52,8 @@ CREATE TABLE IF NOT EXISTS published (
 -- base64-encoded zlib over the event JSON. The tally measures
 -- the uncompressed bytes, as does the admission budget. `seq` is the arrival
 -- order and an entry's parts are consecutive; `lane` ranks the entry
--- points for admission (0 the human lane, 1 operations, 2 the CLI's
--- misses, 3 preheat) and FIFO holds within one lane by `seq`. `parts`
+-- points for admission (0 human, 4 priority operations, 1 operations,
+-- 2 CLI, 3 preheat) and FIFO holds within one lane by `seq`. `parts`
 -- is the entry's part count, on every row; `actor` is the verified
 -- run behind the first part's request. The count and bytes of the
 -- entries held live in `store_meta` (`backlog_entries_<lane>` and
