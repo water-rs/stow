@@ -3763,23 +3763,16 @@ async fn read_bounded_stream(
     };
     let mut reader = tokio::net::unix::pipe::Receiver::from_file(pipe)?;
     let mut captured = Vec::new();
-    let mut truncated = false;
-    let mut buf = [0u8; 8192];
-    loop {
-        let read = reader.read(&mut buf).await?;
-        if read == 0 {
-            break;
-        }
-        if !truncated {
-            if captured.len().saturating_add(read) <= limit {
-                captured.extend_from_slice(&buf[..read]);
-            } else {
-                captured.clear();
-                truncated = true;
-            }
-        }
+    // Read directly into the result. At the limit the child can still be
+    // writing, so drain to EOF before reporting a truncated stream.
+    let size = (&mut reader)
+        .take(limit as u64)
+        .read_to_end(&mut captured)
+        .await?;
+    if size == limit && tokio::io::copy(&mut reader, &mut tokio::io::sink()).await? != 0 {
+        return Ok((Vec::new(), true));
     }
-    Ok((captured, truncated))
+    Ok((captured, false))
 }
 
 fn lookup_env<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a OsStr> {
