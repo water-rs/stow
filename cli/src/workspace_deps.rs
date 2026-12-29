@@ -44,7 +44,7 @@ pub struct PackageKey {
 pub struct PackageNonAdditiveFeatures {
     pub crate_name: stow_types::identity::CrateName,
     pub version: Version,
-    pub features: BTreeSet<String>,
+    pub features: stow_types::non_additive::FeatureEvidence,
 }
 
 /// The units cargo compiles for the wrapped command — one
@@ -84,7 +84,10 @@ impl ExpandedDependencyGraph {
     #[must_use]
     pub fn non_additive_features(
         &self,
-    ) -> BTreeMap<(stow_types::identity::CrateName, semver::Version), BTreeSet<String>> {
+    ) -> BTreeMap<
+        (stow_types::identity::CrateName, semver::Version),
+        stow_types::non_additive::FeatureEvidence,
+    > {
         self.non_additive_features
             .iter()
             .map(|entry| {
@@ -873,20 +876,19 @@ fn collect_non_additive_features(graph: &UnitGraph<'_>) -> Vec<PackageNonAdditiv
         if !seen.insert(key) {
             continue;
         }
-        let Some(src_path) = unit.target.src_path.as_deref() else {
-            continue;
-        };
-        let Some(pkg_dir) = stow_types::non_additive::enclosing_package_dir(src_path) else {
-            continue;
-        };
-        let features = stow_types::non_additive::non_additive_features_in_package_dir(&pkg_dir);
-        if !features.is_empty() {
-            out.push(PackageNonAdditiveFeatures {
-                crate_name,
-                version: semver_ver,
-                features,
+        let features = unit
+            .target
+            .src_path
+            .as_deref()
+            .and_then(stow_types::non_additive::enclosing_package_dir)
+            .map_or_default(|dir| {
+                stow_types::non_additive::non_additive_features_in_package_dir(&dir)
             });
-        }
+        out.push(PackageNonAdditiveFeatures {
+            crate_name,
+            version: semver_ver,
+            features,
+        });
     }
     out
 }
@@ -5608,7 +5610,7 @@ mod unit_graph_tests {
         );
         assert_eq!(
             found.get(&key),
-            Some(&std::collections::BTreeSet::from(["dlopen".to_owned()])),
+            Some(&std::collections::BTreeSet::from(["dlopen".to_owned()]).into()),
             "precomputed non-additive features must survive JSON round-trip without re-walking disk"
         );
     }

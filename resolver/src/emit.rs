@@ -119,7 +119,8 @@ pub fn emit_units(
         .packages()
         .map(|pkg| (pkg.package_id(), pkg))
         .collect();
-    let mut non_additive_cache: HashMap<PackageId, BTreeSet<String>> = HashMap::new();
+    let mut non_additive_cache: HashMap<PackageId, stow_types::non_additive::FeatureEvidence> =
+        HashMap::new();
     let pkg_by_id = |id: PackageId| -> CargoResult<&Package> {
         package_map
             .get(&id)
@@ -307,7 +308,7 @@ pub fn emit_units(
                 })
                 .clone()
         } else {
-            BTreeSet::new()
+            stow_types::non_additive::FeatureEvidence::default()
         };
         let push_unit = |platform: String,
                          side: StowSide,

@@ -210,7 +210,16 @@ impl SourceProgress {
                     elapsed_s = self.started.elapsed().as_secs_f64(),
                     "resolved source"
                 );
-                non_additive.extend(source_non_additive);
+                for (key, evidence) in source_non_additive {
+                    match non_additive.entry(key) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(evidence);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            entry.get_mut().merge(evidence);
+                        }
+                    }
+                }
                 sources.push(tasks);
             }
             Err(error) => {
@@ -698,7 +707,7 @@ pub async fn substitute_against_published(
     non_additive: &crate::projects::NonAdditiveFeatures,
 ) -> stow_types::error::Result<PublishedCoverage> {
     let published = slices_for_trees(trees).await?;
-    SubmissionTree::substitute_contained_sets_with_non_additive(trees, &published, non_additive)?;
+    SubmissionTree::substitute_contained_sets(trees, &published, non_additive)?;
     PublishedCoverage::new(&published)
 }
 

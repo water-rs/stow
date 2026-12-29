@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.8](https://github.com/water-rs/stow/compare/v0.33.7...v0.33.8) - 2026-12-29
+
+### Fixed
+
+- *(ci)* verify every transitive output claimed by consumed bundles
+
+### Other
+
+- *(admin)* narrow waiting script scans before projecting Cargo tasks
+
 ## [0.33.7](https://github.com/water-rs/stow/compare/v0.33.6...v0.33.7) - 2026-12-28
 
 ### Fixed

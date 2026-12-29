@@ -26,6 +26,8 @@
 //! and published; its closure carries shadow and self-twin edges and
 //! keeps every rule.
 
+mod support;
+
 use stow_types::api::{BuildTaskPayload, SubmissionNode, SubmissionSource, SubmissionTree};
 use stow_types::identity::FeaturesJson;
 use stow_types::task_graph::{
@@ -345,7 +347,7 @@ fn superset_serving_keeps_darling_core_off_the_wide_syn_set() {
         ),
     ];
     let before = trees.clone();
-    SubmissionTree::substitute_contained_sets(&mut trees, &[]).unwrap();
+    support::substitute_additive_sets(&mut trees).unwrap();
     let syn_sets = |tree: &SubmissionTree| {
         tree.nodes
             .iter()
@@ -380,7 +382,7 @@ fn a_spliced_tree_is_refused_as_input() {
     let tree = tree_of(&graph, vec![0]);
     let error = tree.ensure_context_coherence().unwrap_err().to_string();
     assert!(error.contains("over two dependency contexts"), "{error}");
-    let error = SubmissionTree::substitute_contained_sets(&mut [tree], &[])
+    let error = support::substitute_additive_sets(&mut [tree])
         .unwrap_err()
         .to_string();
     assert!(error.contains("over two dependency contexts"), "{error}");

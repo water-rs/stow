@@ -89,7 +89,7 @@ pub struct SourceResolve {
             stow_types::identity::CrateName,
             stow_types::identity::CrateVersion,
         ),
-        std::collections::BTreeSet<String>,
+        stow_types::non_additive::FeatureEvidence,
     >,
 }
 
@@ -901,7 +901,7 @@ impl SourceResolve {
         }
         self.has_binary |= output.has_binary;
         for unit in &output.units {
-            if !unit.non_additive_features.is_empty()
+            if unit.is_crates_io
                 && let (Ok(name), Ok(ver)) = (
                     stow_types::identity::CrateName::parse(&unit.name),
                     unit.version.parse::<stow_types::identity::CrateVersion>(),

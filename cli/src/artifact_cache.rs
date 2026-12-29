@@ -4993,9 +4993,9 @@ async fn resident_bytes_across(
     pools: &[(CacheTier, sqlx::SqlitePool)],
     rustc_version: &str,
 ) -> stow_types::error::Result<ResidentBytes> {
-    let mut total = ResidentBytes::default();
-    for (_, connection) in pools {
-        let (logical, shared): (i64, i64) = sqlx::query_as(
+    // At most one query for each of CacheTier::ALL.
+    let totals = futures_util::future::try_join_all(pools.iter().map(async |(_, connection)| {
+        sqlx::query_as::<_, (i64, i64)>(
             "SELECT COALESCE(rustc.total_bytes, 0) + cc.total_bytes, \
                     COALESCE(rustc.shared_bytes, 0) + cc.shared_bytes \
              FROM cc_cache_totals AS cc \
@@ -5003,7 +5003,11 @@ async fn resident_bytes_across(
         )
         .bind(rustc_version)
         .fetch_one(connection)
-        .await?;
+        .await
+    }))
+    .await?;
+    let mut total = ResidentBytes::default();
+    for (logical, shared) in totals {
         total.logical = total
             .logical
             .saturating_add(db_int(logical, "artifact cache resident bytes")?);
@@ -5026,7 +5030,9 @@ async fn refresh_stale_shares_across(
         "share refresh cutoff",
     )?;
     let cc_dir = config.cc_cache_dir();
-    for (tier, connection) in pools {
+    // Each tier owns its catalog. The refresh has at most one job per
+    // tier and each query is bounded by EVICTION_BATCH.
+    futures_util::future::try_join_all(pools.iter().map(async |(tier, connection)| {
         let version_dir = config.tier_version_dir(*tier, rustc_version);
         let rustc_rows = sqlx::query_as::<_, (String, String, i64)>(
             "SELECT cache_key, relative_dir, shared_measured_ms FROM artifact_cache_entries \
@@ -5054,7 +5060,7 @@ async fn refresh_stale_shares_across(
         };
         let (rustc_rows, cc_rows) = tokio::try_join!(rustc_rows, cc_rows)?;
         if rustc_rows.is_empty() && cc_rows.is_empty() {
-            continue;
+            return Ok::<_, stow_types::error::Error>(());
         }
         let cc_dir_for_tier = cc_dir.clone();
         let measured = tokio::task::spawn_blocking(move || {
@@ -5076,8 +5082,9 @@ async fn refresh_stale_shares_across(
             .iter()
             .find(|(t, _)| t == tier)
             .expect("each catalog has both pools");
-        measured.commit(writer, rustc_version, now).await?;
-    }
+        measured.commit(writer, rustc_version, now).await
+    }))
+    .await?;
     Ok(())
 }
 
@@ -5444,6 +5451,69 @@ async fn open_tier_pools_for_scope(
     })
 }
 
+/// One automatic pass per cache directory. All tiers and compiler
+/// versions draw from the same C object budget.
+#[derive(Debug)]
+pub struct AutomaticEviction(tokio::sync::watch::Sender<PassState>);
+
+#[derive(Debug)]
+enum PassState {
+    Idle,
+    Measuring,
+    Checked(String),
+}
+
+impl Default for AutomaticEviction {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(PassState::Idle).0)
+    }
+}
+
+struct PassOwner<'a> {
+    coordinator: &'a AutomaticEviction,
+    checked: Option<String>,
+}
+
+impl Drop for PassOwner<'_> {
+    fn drop(&mut self) {
+        // Cancellation and errors wake the next store without certifying a pass.
+        self.coordinator.0.send_replace(
+            self.checked
+                .take()
+                .map_or(PassState::Idle, PassState::Checked),
+        );
+    }
+}
+
+impl AutomaticEviction {
+    /// A follower can reuse a completed measurement only for its own
+    /// compiler. It must still read the totals after its store.
+    async fn claim(&self, rustc_version: &str) -> Option<PassOwner<'_>> {
+        let mut changes = self.0.subscribe();
+        loop {
+            if self.0.send_if_modified(|state| {
+                if matches!(state, PassState::Measuring) {
+                    return false;
+                }
+                *state = PassState::Measuring;
+                true
+            }) {
+                return Some(PassOwner {
+                    coordinator: self,
+                    checked: None,
+                });
+            }
+            let finished = changes
+                .wait_for(|state| !matches!(state, PassState::Measuring))
+                .await
+                .expect("the coordinator owns the sender");
+            if matches!(&*finished, PassState::Checked(version) if version == rustc_version) {
+                return None;
+            }
+        }
+    }
+}
+
 async fn evict_entries(
     config: &StowConfig,
     rustc_version: &str,
@@ -5468,16 +5538,50 @@ async fn evict_entries_in_scope(
     metric: EvictionBudgetMetric,
     protected: &ProtectedEntry<'_>,
 ) -> stow_types::error::Result<()> {
-    let pools = open_tier_pools_for_scope(config, scope_tiers).await?;
-    let scope_pools = &pools.scope;
-    if scope_pools.is_empty()
-        || resident_bytes_across(scope_pools, rustc_version)
+    let mut pools = open_tier_pools_for_scope(config, scope_tiers).await?;
+    if pools.scope.is_empty()
+        || resident_bytes_across(&pools.scope, rustc_version)
             .await?
             .logical
             <= max_bytes
     {
         return Ok(());
     }
+    let mut owner = if metric == EvictionBudgetMetric::Reclaimable {
+        loop {
+            if let Some(pass) = config.state_db.eviction().claim(rustc_version).await {
+                break Some(pass);
+            }
+            // Another store may have created a tier, or written after the
+            // owner's final read. Reopen the scope and apply our own limit.
+            pools = open_tier_pools_for_scope(config, scope_tiers).await?;
+            if resident_bytes_across(&pools.scope, rustc_version)
+                .await?
+                .reclaimable()
+                <= max_bytes
+            {
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    trim_entries(config, rustc_version, max_bytes, metric, protected, &pools).await?;
+    if let Some(owner) = &mut owner {
+        owner.checked = Some(rustc_version.to_owned());
+    }
+    Ok(())
+}
+
+async fn trim_entries(
+    config: &StowConfig,
+    rustc_version: &str,
+    max_bytes: u64,
+    metric: EvictionBudgetMetric,
+    protected: &ProtectedEntry<'_>,
+    pools: &EvictionPools,
+) -> stow_types::error::Result<()> {
+    let scope_pools = &pools.scope;
     if metric == EvictionBudgetMetric::Reclaimable {
         refresh_stale_shares_across(config, scope_pools, &pools.writers, rustc_version).await?;
         if metric.measure(resident_bytes_across(scope_pools, rustc_version).await?) <= max_bytes {
@@ -5490,7 +5594,7 @@ async fn evict_entries_in_scope(
         config,
         pools: &pools.writers,
         rustc_version,
-        graph: ClosureGraph::new(&pools, rustc_version),
+        graph: ClosureGraph::new(pools, rustc_version),
         evicted: BTreeSet::new(),
     };
     let untouchable: BTreeSet<TieredKey> = match protected {
@@ -6318,7 +6422,7 @@ fn semantic_candidate_from_row(
     requested_version: &Version,
     requested_emit: &[String],
     requested_features: &[String],
-    non_additive_features: &std::collections::BTreeSet<String>,
+    non_additive_features: &stow_types::non_additive::FeatureEvidence,
 ) -> stow_types::error::Result<Option<SemanticCacheCandidate>> {
     let candidate_version = Version::parse(&row.crate_version)
         .wrap_err_with(|| format!("parse cached semantic crate version {}", row.crate_version))?;
@@ -7862,7 +7966,7 @@ pub mod tests {
             consumer: stow_types::upload_plan::ConsumerInputs::stock(),
             build_script: stow_types::upload_plan::BuildScriptInputs::default(),
             allowed_supersets: std::collections::BTreeSet::new(),
-            non_additive_features: std::collections::BTreeSet::new(),
+            non_additive_features: std::collections::BTreeSet::new().into(),
         };
         (bundle, request)
     }
@@ -10708,6 +10812,79 @@ pub mod tests {
             assert_eq!(resident.shared, 3 + 20);
             assert_eq!(resident.reclaimable(), resident.logical - 23);
         });
+    }
+
+    #[tokio::test]
+    async fn overlapping_stores_share_a_pass_only_for_the_checked_compiler() {
+        let db = crate::state_db::StateDb::default();
+        let copy = db.clone();
+        let mut first = db.eviction().claim("1.91.1").await.unwrap();
+        let mut same = std::pin::pin!(copy.eviction().claim("1.91.1"));
+        let mut other = std::pin::pin!(copy.eviction().claim("1.92.0"));
+        assert!(futures_util::poll!(&mut same).is_pending());
+        assert!(futures_util::poll!(&mut other).is_pending());
+        let separate = crate::state_db::StateDb::default();
+        assert!(separate.eviction().claim("1.91.1").await.is_some());
+        first.checked = Some("1.91.1".to_owned());
+        drop(first);
+        assert!(same.await.is_none());
+        drop(other.await.unwrap());
+        assert!(db.eviction().claim("1.91.1").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_eviction_cannot_satisfy_a_waiting_store() {
+        let db = crate::state_db::StateDb::default();
+        let first = db.eviction().claim("1.91.1").await.unwrap();
+        let mut retry = std::pin::pin!(db.eviction().claim("1.91.1"));
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        drop(first);
+        drop(retry.await.unwrap());
+        assert!(db.eviction().claim("1.91.1").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn overlapping_stores_recheck_their_own_limit_after_a_shared_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = test_config(root.path());
+        let version = "1.91.1";
+        prepare_local_cache(&config, version).await.unwrap();
+        let first = fetch_request("e5e5");
+        let second = fetch_request("f6f6");
+        let first_bundle = sample_bundle("e5e5", "libdemo-e5e5.rmeta");
+        let second_bundle = sample_bundle("f6f6", "libdemo-f6f6.rmeta");
+        super::store_downloaded_bundle(&config, &first, &first_bundle)
+            .await
+            .unwrap();
+        let mut leader = config.state_db.eviction().claim(version).await;
+        config.artifact_cache_max_bytes =
+            write_downloaded_bundle_to_entry(&root.path().join("scratch"), &second_bundle).unwrap();
+        let mut follower = std::pin::pin!(super::store_downloaded_bundle(
+            &config,
+            &second,
+            &second_bundle
+        ));
+        // End a successful, higher-budget pass only when the second store
+        // has actually committed and is waiting to share its result.
+        futures_util::future::poll_fn(|cx| {
+            let poll = follower.as_mut().poll(cx);
+            if leader.is_some() && config.state_db.eviction().0.receiver_count() != 0 {
+                assert!(poll.is_pending());
+                let mut pass = leader.take().unwrap();
+                pass.checked = Some(version.to_owned());
+            }
+            poll
+        })
+        .await
+        .unwrap();
+        assert!(leader.is_none());
+        let pool = connect_tier(&config.cache_dir, CacheTier::CratesIo)
+            .await
+            .unwrap();
+        let index = list_artifact_cache_entries(&pool, version).await.unwrap();
+        assert!(!index.contains_key(&cache_key(&first)));
+        assert!(index.contains_key(&cache_key(&second)));
+        assert!(config.state_db.eviction().claim(version).await.is_some());
     }
 
     #[test]
