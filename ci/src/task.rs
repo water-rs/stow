@@ -5111,44 +5111,36 @@ checksum = "33"
                 "#[unsafe(no_mangle)]\npub extern \"C\" fn stow_probe() -> u32 {\n    7\n}\n",
             )
             .expect("write lib");
-            std::fs::write(
-                root.join("probe.c"),
-                "#include <stdint.h>\n#include <string.h>\nuint32_t probe(const char *s) { return (uint32_t)strlen(s); }\n",
-            )
-            .expect("write probe.c");
-            // The build script asks the lookup the `cc` crate asks for
-            // the target's compiler, compiles the probe with it, and
-            // parks the object where the test can check what machine it
-            // was built for.
-            std::fs::write(
-                root.join("build.rs"),
-                r#"fn main() {
-    let target = std::env::var("TARGET").expect("TARGET is not set");
-    let generator = find_msvc_tools::find_vs_version().expect("detect the sandbox Visual Studio generator");
-    assert_eq!(format!("{generator:?}"), std::env::var("STOW_PROBE_GENERATOR").expect("host generator"));
-    let mut compiler = find_msvc_tools::find_tool(&target, "cl.exe")
-        .unwrap_or_else(|| panic!("no cl.exe found for {target}"))
-        .to_command();
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is not set");
-    let object = std::path::Path::new(&out_dir).join("probe.obj");
-    compiler
-        .args(["/nologo", "/c", "probe.c"])
-        .arg(format!("/Fo{}", object.display()));
-    let output = compiler
-        .output()
-        .unwrap_or_else(|error| panic!("run {compiler:?}: {error}"));
-    assert!(
-        output.status.success(),
-        "{compiler:?} failed:\nstderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout),
-    );
-    let probe = std::env::var("STOW_PROBE_OBJECT").expect("STOW_PROBE_OBJECT is not set");
-    std::fs::copy(&object, &probe).expect("copy the probe object");
-}
-"#,
-            )
-            .expect("write build script");
+            for (file, contents) in [
+                ("probe.c", include_str!("../tests/fixtures/msvc/probe.c")),
+                ("build.rs", include_str!("../tests/fixtures/msvc/build.rs")),
+                (
+                    "CMakeLists.txt",
+                    include_str!("../tests/fixtures/msvc/CMakeLists.txt"),
+                ),
+            ] {
+                std::fs::write(root.join(file), contents).expect("write the MSVC probe");
+            }
+            let control = TempDir::new().expect("host CMake build directory");
+            let host = async_process::Command::new("cmake")
+                .arg("-S")
+                .arg(root)
+                .arg("-B")
+                .arg(control.path())
+                .args(["-A", "ARM64", "-Thost=x64"])
+                .output()
+                .await
+                .expect("run CMake on the host");
+            assert!(host.status.success(), "host CMake failed: {host:?}");
+            let read_host = |file| {
+                std::fs::read_to_string(control.path().join(file))
+                    .expect("read CMake host selection")
+            };
+            let instance = read_host("instance");
+            assert!(
+                !instance.is_empty(),
+                "host CMake did not select an instance"
+            );
 
             let target_dir = TempDir::new().expect("target dir");
             let probe_object = target_dir.path().join("probe.obj");
@@ -5170,6 +5162,10 @@ checksum = "33"
                         ),
                     ),
                     (
+                        "STOW_PROBE_CMAKE_GENERATOR".to_owned(),
+                        read_host("generator"),
+                    ),
+                    (
                         "STOW_PROBE_OBJECT".to_owned(),
                         super::path_arg(&probe_object).expect("utf8 probe path"),
                     ),
@@ -5182,6 +5178,16 @@ checksum = "33"
                 coff_object_machine(&probe_object),
                 IMAGE_FILE_MACHINE_ARM64,
                 "probe.obj must be an ARM64 COFF object"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target_dir.path().join("instance"))
+                    .expect("sandbox CMake instance"),
+                instance
+            );
+            assert_eq!(
+                coff_object_machine(&target_dir.path().join("cmake.obj")),
+                IMAGE_FILE_MACHINE_ARM64,
+                "CMake must also compile for ARM64"
             );
             let dll = target_dir
                 .path()

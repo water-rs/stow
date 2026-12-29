@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.15)
+project(stow_probe LANGUAGES C)
+add_library(probe OBJECT probe.c)
+file(WRITE "${CMAKE_BINARY_DIR}/generator" "${CMAKE_GENERATOR}")
+file(WRITE "${CMAKE_BINARY_DIR}/instance" "${CMAKE_GENERATOR_INSTANCE}")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/$<CONFIG>-object" CONTENT "$<TARGET_OBJECTS:probe>")
