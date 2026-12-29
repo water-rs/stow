@@ -2390,27 +2390,53 @@ mod tests {
 
     #[cfg(all(windows, target_env = "msvc"))]
     #[test]
-    fn msvc_proc_macro_links_identical_dlls_across_unit_directories() {
+    fn msvc_proc_macro_links_identical_debug_outputs_across_unit_directories() {
+        use object::Object as _;
+        use stow_types::registry::sha256_digest;
+
         let root = tempdir().unwrap();
         let source = root.path().join("derive.rs");
         std::fs::write(&source, "extern crate proc_macro; #[proc_macro] pub fn id(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }").unwrap();
-        let link = |name: &str| {
-            let out = root.path().join(name);
+        let link = |name: &str, debug: u8| {
+            let out = root.path().join(format!("{name}-{debug}"));
             std::fs::create_dir(&out).unwrap();
-            let unit = parsed_proc_macro("derive", out.clone(), "");
+            let mut unit = parsed_proc_macro("derive", out.clone(), "-0123456789abcdef");
+            unit.target = None;
+            unit.debuginfo = Some(debug.to_string());
+            unit.emit.insert("link".to_owned());
+            let host = "x86_64-pc-windows-msvc";
             let mut args = Vec::new();
-            super::prepare_output_args(&mut args, &unit, "x86_64-pc-windows-msvc").unwrap();
+            super::prepare_output_args(&mut args, &unit, host).unwrap();
             let status = std::process::Command::new("rustc")
-                .args(["--crate-type=proc-macro", "-Cdebuginfo=1", "--out-dir"])
+                .args([
+                    "--crate-type=proc-macro",
+                    "-Cmetadata=0123456789abcdef",
+                    "-Cextra-filename=-0123456789abcdef",
+                ])
+                .arg(format!("-Cdebuginfo={debug}"))
+                .arg("--out-dir")
                 .arg(&out)
                 .args(args)
                 .arg(&source)
                 .status()
                 .unwrap();
             assert!(status.success());
-            stow_types::registry::sha256_digest(&std::fs::read(out.join("derive.dll")).unwrap())
+            let dll = unit.output_dynamic_library_path(host).unwrap().unwrap();
+            let image = std::fs::read(&dll).unwrap();
+            let object = object::File::parse(image.as_slice()).unwrap();
+            let info = object.pdb_info().unwrap().unwrap();
+            let pdb = dll.with_extension("pdb");
+            assert_eq!(
+                std::str::from_utf8(info.path()).unwrap(),
+                pdb.file_name().unwrap().to_str().unwrap()
+            );
+            let bytes = std::fs::read(&pdb).unwrap();
+            assert!(!bytes.is_empty());
+            (sha256_digest(&image), sha256_digest(&bytes))
         };
-        assert_eq!(link("native"), link("explicit"));
+        for debug in [1, 2] {
+            assert_eq!(link("native", debug), link("explicit", debug));
+        }
     }
 
     #[test]
