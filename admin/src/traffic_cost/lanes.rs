@@ -238,7 +238,7 @@ const SUBMIT_POOL: &[(&str, &str)] = &[
 
 /// A full, nonempty wasm slice isolated from the Linux fixture and byte-path slice.
 fn index_report(rustc: &str, counter: u64) -> Result<PublishedRunReport, String> {
-    use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+    use stow_types::public_cache::UnitInvocation;
 
     let mut task = submit_task(rustc, counter)?;
     task.target = "wasm32-unknown-unknown"
@@ -247,14 +247,16 @@ fn index_report(rustc: &str, counter: u64) -> Result<PublishedRunReport, String>
     let dependency_identity = task
         .dependency_identity()
         .map_err(|error| error.to_string())?;
-    let added = required_unit_shapes(false, UnitInvocation::Target, task.explicit_spelling)
+    let added = task
+        .profile
+        .required_shapes(false, UnitInvocation::Target, task.explicit_spelling)
         .into_iter()
         .map(|unit_shape| PublishedSliceRow {
             local_build: None,
             crate_name: task.crate_name.clone(),
             version: task.version.clone(),
             features_json: task.features_json.clone(),
-            node_profile: task.profile,
+            node_profile: task.profile.clone(),
             unit_shape,
             dependency_identity: dependency_identity.clone(),
         })

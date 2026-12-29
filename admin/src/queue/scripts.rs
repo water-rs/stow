@@ -317,7 +317,7 @@ fn unpinned_twins(graph: &ResolvedTaskGraph, root: usize) -> Vec<(&str, &str)> {
             if host
                 .identity
                 .profile
-                .host_can_share_target(nodes[t].identity.profile)
+                .host_can_share_target(&nodes[t].identity.profile)
                 && !host.dependencies.contains(&t)
             {
                 pairs.push((

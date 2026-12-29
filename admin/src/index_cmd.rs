@@ -711,7 +711,7 @@ impl<'a> ScriptRequirements<'a> {
         &mut self,
         graph: &stow_types::task_graph::ResolvedTaskGraph,
     ) -> stow_types::error::Result<BTreeSet<TargetTriple>> {
-        use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+        use stow_types::public_cache::UnitInvocation;
         let mut targets = BTreeSet::new();
         for (at, node) in graph.nodes().iter().enumerate() {
             let key = &node.identity;
@@ -725,14 +725,15 @@ impl<'a> ScriptRequirements<'a> {
             targets.insert(key.target.clone());
             let required = self.required.entry(key.target.clone()).or_default();
             for unit_shape in
-                required_unit_shapes(key.host_side, invocation, node.explicit_spelling)
+                key.profile
+                    .required_shapes(key.host_side, invocation, node.explicit_spelling)
             {
                 required.insert(row_key(&PublishedSliceRow {
                     local_build: None,
                     crate_name: key.crate_name.clone(),
                     version: key.version.clone(),
                     features_json: key.features_json.clone(),
-                    node_profile: key.profile,
+                    node_profile: key.profile.clone(),
                     dependency_identity: graph
                         .dependency_identity(at)
                         .expect("resolved node")
@@ -1070,7 +1071,7 @@ impl RowsByIdentity {
 fn fold_row(rows: &mut RowsByIdentity, row: ArtifactIndexRow) -> stow_types::error::Result<()> {
     let unit = Arc::new(PublishedUnit {
         c_metadata: row.c_metadata.clone(),
-        profile: row.node_profile,
+        profile: row.node_profile.clone(),
         dependencies: row.dependency_identity()?,
         crate_name: row.crate_name.clone(),
         version: row.version.clone(),
@@ -1201,7 +1202,7 @@ fn script_owner(
             &record.target,
             &record.rustc_version,
             record.unit_shape.side,
-            record.node_profile,
+            record.node_profile.clone(),
         )
         .task_id(&record.dependency_identity()?);
         if stow_types::records::task_id_hash(&id) == hash {
@@ -2632,7 +2633,7 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
                 crate_name: row.crate_name.clone(),
                 version: row.version.clone(),
                 features_json: row.features_json.clone(),
-                node_profile: row.node_profile,
+                node_profile: row.node_profile.clone(),
                 unit_shape: row.unit_shape,
                 dependency_identity: row.dependency_identity()?,
             })
@@ -2647,7 +2648,7 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
                     &index.header.target,
                     &index.header.rustc_version,
                     row.unit_shape.side,
-                    row.node_profile,
+                    row.node_profile.clone(),
                 )
                 .task_id(&row.dependency_identity);
                 if index.outputs.missing.contains_key(&task) {
@@ -2676,7 +2677,7 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
             crate_name: program.node.crate_name.clone(),
             version: program.node.version.clone(),
             features_json: program.node.features_json.clone(),
-            node_profile: program.node.profile,
+            node_profile: program.node.profile.clone(),
             unit_shape: program.unit_shape,
             dependency_identity: program.dependency_identity()?,
         };
@@ -2688,7 +2689,7 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
             crate_name: proof.node.crate_name.clone(),
             version: proof.node.version.clone(),
             features_json: proof.node.features_json.clone(),
-            node_profile: proof.node.profile,
+            node_profile: proof.node.profile.clone(),
             unit_shape: UnitShape {
                 side: if proof.node.host_side {
                     stow_types::public_cache::UnitSide::Host
@@ -2727,7 +2728,7 @@ fn row_key(row: &PublishedSliceRow) -> ReportKey {
         row.crate_name.as_str().to_owned(),
         row.version.to_string(),
         row.features_json.raw(),
-        row.node_profile,
+        row.node_profile.clone(),
         row.dependency_identity.clone(),
         row.unit_shape.side,
         row.local_build
@@ -4316,7 +4317,7 @@ mod tests {
             rustc_version: base.header.rustc_version.clone(),
             preserve_lockfile: false,
             host_side: owner.unit_shape.side == stow_types::public_cache::UnitSide::Host,
-            profile: owner.node_profile,
+            profile: owner.node_profile.clone(),
             explicit_spelling: stow_types::public_cache::ExplicitSpelling::default(),
             dependency_subgraph: stow_types::api::TaskSubgraph::default(),
         }
@@ -6098,7 +6099,7 @@ mod tests {
         let mut release = linked.clone();
         let mut release_unlinked = unlinked.clone();
         release.node_profile = stow_types::node_profile::NodeProfile::Release;
-        release_unlinked.node_profile = release.node_profile;
+        release_unlinked.node_profile = release.node_profile.clone();
         let mut index = prev_index(vec![linked, unlinked, release, release_unlinked], 3);
         let graph = |row| {
             ResolvedTaskGraph::resolve(vec![ResolvedTaskNode {
@@ -6168,7 +6169,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows.iter()
-                .map(|row| row.node_profile)
+                .map(|row| row.node_profile.clone())
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([NodeProfile::Dev, NodeProfile::Release]),
         );
