@@ -422,11 +422,13 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
             // The client restores loose debug objects from the rlib.
             // Prove the archive has them while its verified bytes are here.
             if output.bundle_file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
-                && artifact.node_profile.effective().is_some_and(|profile| {
-                    profile
-                        .library()
-                        .archived_debug_files(artifact.target.as_str(), &artifact.crate_types)
-                })
+                && artifact
+                    .node_profile
+                    .library_settings(
+                        artifact.unit_shape.side == stow_types::public_cache::UnitSide::Host,
+                        artifact.unit_shape.invocation,
+                    )
+                    .archived_debug_files(artifact.target.as_str(), &artifact.crate_types)
             {
                 stow_types::rustc::debug_files::unpacked(
                     &output.bundle_file.file_name,
@@ -605,6 +607,42 @@ mod tests {
     }
 
     const TEST_RUSTC_FULL: &str = "rustc 1.91.1 (04b871bb4 2026-01-01)";
+
+    #[tokio::test]
+    async fn default_apple_debug_libraries_must_supply_their_codegen_objects() {
+        use stow_types::public_cache::{UnitInvocation, UnitSide};
+        let target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+        let mut task = task();
+        task.target = target.clone();
+        for (side, invocation, debug) in [
+            (UnitSide::Target, UnitInvocation::Native, true),
+            (UnitSide::Target, UnitInvocation::Target, true),
+            (UnitSide::Host, UnitInvocation::Target, true),
+            (UnitSide::Host, UnitInvocation::Native, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("libdemo-0123456789abcdef.rlib");
+            let bytes = crate::object_arch::gnu_archive(&[("lib.rmeta", b"metadata")]);
+            std::fs::write(&file, &bytes).unwrap();
+            let mut row = planned(file, &bytes);
+            row.outputs[0].bundle_file.file_name = "libdemo-0123456789abcdef.rlib".into();
+            row.target = target.clone();
+            row.unit_shape.side = side;
+            row.unit_shape.invocation = invocation;
+            row.profile.debuginfo = if debug { 2 } else { 1 };
+            let out = dir.path().join("out");
+            write_build_output(&out, &task, &EMPTY_SCAN, &[row], TEST_RUSTC_FULL)
+                .await
+                .unwrap();
+            let result = read_build_output(&out).await;
+            if debug {
+                let err = result.expect_err("unpacked library requires object members");
+                assert!(err.to_string().contains("no codegen units"), "{err}");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[tokio::test]
     async fn generated_evidence_requires_both_files_and_the_dispatched_graph() {
@@ -1327,6 +1365,10 @@ mod tests {
                 gnu_archive(&[
                     ("lib.rmeta", b"rmeta"),
                     (
+                        "demo-0123456789abcdef.demo.a-cgu.0.rcgu.o",
+                        &macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_IOS),
+                    ),
+                    (
                         "device.o",
                         &macho_object_with_platform(Architecture::Aarch64, macho::PLATFORM_IOS),
                     ),
@@ -1341,10 +1383,12 @@ mod tests {
         for (target, rlib_bytes) in cases {
             let source = tempfile::tempdir().unwrap();
             let output_dir = tempfile::tempdir().unwrap();
-            let rlib = source.path().join("libdemo.rlib");
+            let file = "libdemo-0123456789abcdef.rlib";
+            let rlib = source.path().join(file);
             std::fs::write(&rlib, &rlib_bytes).unwrap();
             let mut artifact = planned(rlib, &rlib_bytes);
             artifact.target = TargetTriple::parse(target).unwrap();
+            artifact.outputs[0].bundle_file.file_name = file.into();
             let mut target_task = task();
             target_task.target = TargetTriple::parse(target).unwrap();
 

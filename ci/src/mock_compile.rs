@@ -9,7 +9,7 @@
 //! verified store and records identities. Only the step where rustc
 //! turns sources into bytes is replaced: the mock writes the files that
 //! invocation would have produced — at the paths cargo and the scan
-//! expect, for the `--emit` kinds it asked for — empty, and prints the
+//! expect, for the `--emit` kinds it asked for — and prints the
 //! artifact notifications cargo's pipelining reads.
 //!
 //! Probes stay real. An invocation that prints (`--print`), reads its
@@ -249,6 +249,7 @@ struct PlannedOutput {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputKind {
     DepInfo,
+    DebugLibrary(crate::object_arch::ExpectedArch),
     Data,
     Executable,
 }
@@ -279,10 +280,20 @@ fn planned_outputs(
         });
     }
     if parsed.emits_link() {
-        let naming = Naming::of(parsed.target.as_deref().unwrap_or(host));
+        let target = parsed.target.as_deref().unwrap_or(host);
+        let naming = Naming::of(target);
         for crate_type in &parsed.crate_types {
             let (file_name, kind) = match crate_type.as_str() {
-                "lib" | "rlib" => (format!("lib{stem}.rlib"), OutputKind::Data),
+                "lib" | "rlib" => {
+                    let kind = if parsed.can_restore_debug_files(host) {
+                        OutputKind::DebugLibrary(crate::object_arch::ExpectedArch::of_triple(
+                            target,
+                        )?)
+                    } else {
+                        OutputKind::Data
+                    };
+                    (format!("lib{stem}.rlib"), kind)
+                }
                 "proc-macro" | "dylib" | "cdylib" => (naming.dynamic(&stem), OutputKind::Data),
                 "staticlib" => (naming.static_lib(&stem), OutputKind::Data),
                 "bin" => (
@@ -408,9 +419,7 @@ impl Naming {
     }
 }
 
-/// Write one planned output: empty for data, a no-op script for an
-/// executable, and for dep-info the one rule cargo's fingerprint reads —
-/// the source the unit was "compiled" from.
+/// Emit the contents read by Cargo, publication and cache consumers.
 fn write_output(output: &PlannedOutput, parsed: &ParsedRustcArgs) -> stow_types::error::Result<()> {
     if let Some(parent) = output.path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -419,6 +428,17 @@ fn write_output(output: &PlannedOutput, parsed: &ParsedRustcArgs) -> stow_types:
         stow_types::stow_error!("mock compile: create {}: {error}", output.path.display())
     })?;
     match output.kind {
+        OutputKind::DebugLibrary(arch) => {
+            // Model one rustc codegen unit. Its owner and stable ID are
+            // derived from this invocation, including stable alias rewrites.
+            let name = &parsed.crate_name;
+            let suffix = &parsed.extra_filename;
+            let id = parsed.c_metadata.as_deref().ok_or_else(|| {
+                stow_types::stow_error!("missing metadata for mock library {name}")
+            })?;
+            let unit = format!("{name}{suffix}.{name}.{id}-cgu.0.rcgu");
+            file.write_all(&arch.mock_debug_archive(&unit))?;
+        }
         OutputKind::Data => {}
         OutputKind::DepInfo => {
             let input = parsed
@@ -503,6 +523,51 @@ mod tests {
                 out_dir.join("libserde-0123456789abcdef.rlib"),
             ]
         );
+    }
+
+    #[test]
+    fn unpacked_libraries_pass_real_object_and_debug_member_checks() {
+        use crate::object_arch::{ExpectedArch, check};
+        use stow_types::rustc::debug_files::unpacked;
+        for (target, suffix) in [
+            ("aarch64-apple-darwin", ".rcgu.o"),
+            ("aarch64-apple-ios", ".rcgu.o"),
+            ("aarch64-apple-ios-sim", ".rcgu.o"),
+            (LINUX_HOST, ".rcgu.dwo"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut parsed = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "demo",
+                "src/lib.rs",
+                "--crate-type=lib",
+                "--emit=link",
+                "-Cmetadata=0123456789abcdef",
+                "-Cextra-filename=-0123456789abcdef",
+                "-Cdebuginfo=2",
+                "-Csplit-debuginfo=unpacked",
+                "--out-dir",
+                root.path().to_str().unwrap(),
+            ]))
+            .unwrap();
+            let host = runner_host(target).unwrap();
+            if host != target {
+                parsed.target = Some(target.to_owned());
+            }
+            let outputs = planned_outputs(&parsed, host).unwrap();
+            let [output] = &outputs[..] else {
+                panic!("one linked archive")
+            };
+            super::write_output(output, &parsed).unwrap();
+            let bytes = std::fs::read(&output.path).unwrap();
+            let name = output.path.file_name().unwrap().to_str().unwrap();
+            check(&bytes, name, ExpectedArch::of_triple(target).unwrap()).unwrap();
+            let recovered = unpacked(name, &bytes, target).unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert!(recovered.keys().next().unwrap().ends_with(suffix));
+            assert!(unpacked(name, &[], target).is_err());
+            assert!(unpacked("libdemo-ff00112233445566.rlib", &bytes, target).is_err());
+        }
     }
 
     #[test]

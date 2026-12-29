@@ -372,6 +372,34 @@ impl NodeProfile {
         Ok(Self::Configured(std::sync::Arc::new(inputs.try_into()?)))
     }
 
+    /// Resolve the compiler settings for a library as Cargo will compile it.
+    /// Native and explicit task spellings can give the host different defaults.
+    #[must_use]
+    pub fn library_settings(
+        &self,
+        host: bool,
+        invocation: UnitInvocation,
+    ) -> std::borrow::Cow<'_, UnitSettings> {
+        if let Some(profile) = self.effective() {
+            return std::borrow::Cow::Borrowed(profile.library());
+        }
+        let p = self.unit_defaults(host, invocation);
+        std::borrow::Cow::Owned(UnitSettings {
+            profile: Profile {
+                opt_level: p.opt_level.into(),
+                debuginfo: p.debuginfo,
+                debug_assertions: p.debug_assertions,
+                overflow_checks: p.overflow_checks,
+                panic: p.panic,
+                strip: self.default_strip(),
+            },
+            codegen_units: None,
+            split_debuginfo: None,
+            rustflags: Vec::new(),
+            deployment: DeploymentTargets::EMPTY,
+        })
+    }
+
     /// Explicit unit settings when the defaults do not apply.
     #[must_use]
     pub fn effective(&self) -> Option<&EffectiveProfile> {

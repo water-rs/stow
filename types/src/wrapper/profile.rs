@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::api::BuildTaskPayload;
 use crate::error::Result;
 use crate::node_profile::{CompilerFlag, NodeProfile, UnitSettings};
-use crate::platform::{PanicStrategy, Profile};
+use crate::platform::PanicStrategy;
 use crate::public_cache::UnitInvocation;
 
 #[derive(Default, serde::Serialize)]
@@ -59,24 +59,6 @@ fn options(unit: &UnitSettings) -> Result<toml::Table> {
     };
     toml::Table::try_from(value)
         .map_err(|e| crate::stow_error!("serialize Cargo profile settings: {e}"))
-}
-
-fn default_unit(profile: &NodeProfile, host: bool, invocation: UnitInvocation) -> UnitSettings {
-    let p = profile.unit_defaults(host, invocation);
-    UnitSettings {
-        profile: Profile {
-            opt_level: p.opt_level.into(),
-            debuginfo: p.debuginfo,
-            debug_assertions: p.debug_assertions,
-            overflow_checks: p.overflow_checks,
-            panic: p.panic,
-            strip: profile.default_strip(),
-        },
-        codegen_units: None,
-        split_debuginfo: None,
-        rustflags: Vec::new(),
-        deployment: crate::node_profile::DeploymentTargets::EMPTY,
-    }
 }
 
 #[derive(Default)]
@@ -140,8 +122,8 @@ impl Projection {
         {
             out.base.insert("panic".into(), panic.as_str().into());
         }
-        let target_default = options(&default_unit(base, false, invocation))?;
-        let host_default = options(&default_unit(base, true, invocation))?;
+        let target_default = options(&base.library_settings(false, invocation))?;
+        let host_default = options(&base.library_settings(true, invocation))?;
         let fields = self
             .packages
             .values()
@@ -276,16 +258,7 @@ pub(super) fn manifest(task: &BuildTaskPayload) -> Result<BTreeMap<&'static str,
                 "conflicting Cargo profile or invocation in {spec}"
             ));
         }
-        let unit = settings.map_or_else(
-            || {
-                std::borrow::Cow::Owned(default_unit(
-                    profile,
-                    host,
-                    invocation.unwrap_or(UnitInvocation::Native),
-                ))
-            },
-            |settings| std::borrow::Cow::Borrowed(settings.library()),
-        );
+        let unit = profile.library_settings(host, invocation.unwrap_or(UnitInvocation::Native));
         if unit.deployment != deployment {
             return Err(crate::stow_error!(
                 "conflicting deployment settings in {spec}"
