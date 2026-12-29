@@ -11,12 +11,12 @@ use std::sync::Arc;
 use stow_types::error::{Context as _, Result};
 use tokio::sync::Mutex;
 
-use crate::artifact_cache::{MaterializedFileStamp, materialized_file_stamp};
+use crate::toolchain::FileStatKey;
 
-type CopySlot = Arc<Mutex<Option<MaterializedFileStamp>>>;
+type CopySlot = Arc<Mutex<Option<FileStatKey>>>;
 
-/// Only the first user of a file pays for the copy and its digest check.
-/// A new session verifies existing copies again before sharing them.
+/// Per-profile aliases share a copy. Remember a verification only if the
+/// copy already had a settled change stamp before its bytes were read.
 #[derive(Debug, Default)]
 pub struct ClosureCopies {
     slots: Mutex<HashMap<PathBuf, CopySlot>>,
@@ -75,7 +75,9 @@ impl ClosureCopies {
                 }
             }
             let current = match fs::symlink_metadata(&copy) {
-                Ok(meta) if meta.is_file() && meta.nlink() == 1 => materialized_file_stamp(&copy)?,
+                Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+                    FileStatKey::settled_from_path(&copy)?
+                }
                 Ok(_) => {
                     return Err(stow_types::stow_error!(
                         "invalid closure file {}",
@@ -86,7 +88,7 @@ impl ClosureCopies {
                 Err(error) => return Err(error.into()),
             };
             if current.is_none() || *stamp != current {
-                super::serve_output(
+                let served = super::serve_output(
                     &copy,
                     |found| Ok(super::sha256_open_file(found, &copy)? == expected),
                     || {
@@ -100,7 +102,10 @@ impl ClosureCopies {
                         Ok(staged)
                     },
                 )?;
-                *stamp = materialized_file_stamp(&copy)?;
+                *stamp = match served {
+                    super::Served::Kept(_) => current,
+                    super::Served::Placed(_) => None,
+                };
             }
             let target = pathdiff::diff_paths(&copy, out).expect("same profile");
             if fs::read_link(&alias).as_ref().ok() != Some(&target) {

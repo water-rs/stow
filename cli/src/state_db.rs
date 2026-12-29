@@ -227,6 +227,7 @@ enum PoolSlot {
 
 #[derive(Debug, Default)]
 struct StateDbInner {
+    output_hashes: crate::artifact_cache::OutputHashes,
     host: tokio::sync::RwLock<PoolSlot>,
     tiers: [tokio::sync::RwLock<PoolSlot>; 3],
 }
@@ -249,10 +250,15 @@ struct StateDbInner {
 pub struct StateDb(Arc<StateDbInner>);
 
 impl StateDb {
+    pub(crate) fn output_hashes(&self) -> &crate::artifact_cache::OutputHashes {
+        &self.0.output_hashes
+    }
+
     /// A handle closed from the start, for a process that has no state
     /// database (`stow-build`, stow#682).
     pub fn closed() -> Self {
         Self(Arc::new(StateDbInner {
+            output_hashes: crate::artifact_cache::OutputHashes::default(),
             host: tokio::sync::RwLock::new(PoolSlot::Closed),
             tiers: std::array::from_fn(|_| tokio::sync::RwLock::new(PoolSlot::Closed)),
         }))

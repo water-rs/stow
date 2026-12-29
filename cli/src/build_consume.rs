@@ -388,13 +388,7 @@ pub async fn serve_bundle_outputs(
             ));
         }
     }
-    inject::write_artifacts(
-        parsed,
-        &bundle.inner,
-        host,
-        inject::OutputDirWriters::UntrustedCodeToo,
-    )
-    .await
+    inject::write_artifacts(parsed, &bundle.inner, host).await
 }
 
 /// The path spellings a generated input can leave in a compiled artifact.

@@ -1,9 +1,7 @@
 #[cfg(unix)]
 pub mod closure;
 
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::time::UNIX_EPOCH;
 use stow_types::bundle::ArtifactBundleFile;
 use stow_types::error::Context;
 use stow_types::public_cache::{StableUnitIdentity, stable_c_metadata_for_compile_key};
@@ -28,49 +26,15 @@ pub fn requested_outputs<'a>(
     })
 }
 
-const MATERIALIZED_MARKERS_DIR: &str = ".stow-materialized";
-const MATERIALIZED_MARKER_VERSION: &str = "stow-materialized-v1";
-
-/// Who else can write to the directory the outputs land in.
-///
-/// It decides whether a materialization marker may be believed. A marker
-/// records that a previous inject already put these exact bytes at this
-/// path, so the injector can skip re-hashing a large rlib; it proves that
-/// only while nothing else writes there. On a user's machine nothing does
-/// — the target directory is cargo's and stow's. Inside the build sandbox
-/// third-party build scripts hold write access to the same directory, and
-/// every field a marker is checked against — the output's length, its
-/// mtime, and the hash the marker itself records — is something a build
-/// script can write. Believing one there would let a planted file stand in
-/// for a verified artifact, and the plan would then publish the plant's
-/// hash as the genuine one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputDirWriters {
-    /// Cargo and stow only: a user's own target directory.
-    StowOnly,
-    /// Untrusted code writes here too. Markers are ignored and every
-    /// existing output is hashed before it is left in place.
-    UntrustedCodeToo,
-}
-
-impl OutputDirWriters {
-    /// Whether a marker found beside an output may stand in for hashing it.
-    const fn trusts_markers(self) -> bool {
-        matches!(self, Self::StowOnly)
-    }
-}
-
 pub async fn write_artifacts(
     parsed: &ParsedRustcArgs,
     bundle: &CachedArtifactBundle,
     host: &str,
-    writers: OutputDirWriters,
 ) -> stow_types::error::Result<()> {
     write_artifacts_with_tracked_files_gated(
         parsed,
         bundle,
         host,
-        writers,
         None,
         &crate::wrapper_shim::ExecWriteGate::default(),
     )
@@ -87,7 +51,6 @@ pub async fn write_artifacts_with_tracked_files_gated(
     parsed: &ParsedRustcArgs,
     bundle: &CachedArtifactBundle,
     host: &str,
-    writers: OutputDirWriters,
     tracked_files: Option<&[std::path::PathBuf]>,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
@@ -111,7 +74,7 @@ pub async fn write_artifacts_with_tracked_files_gated(
     for file in requested_outputs(parsed, bundle) {
         let output_path = expected_output_path(parsed, out_dir, file, host)?;
         if materialized_outputs.insert(output_path.clone()) {
-            write_artifact_file(&output_path, file, bundle, writers, exec_write_gate).await?;
+            write_artifact_file(&output_path, file, bundle, exec_write_gate).await?;
         }
     }
     materialize_cached_bundle_stable_aliases(
@@ -119,7 +82,6 @@ pub async fn write_artifacts_with_tracked_files_gated(
         out_dir,
         bundle,
         host,
-        writers,
         exec_write_gate,
         &mut materialized_outputs,
     )
@@ -132,7 +94,6 @@ async fn write_artifact_file(
     output_path: &std::path::Path,
     file: &ArtifactBundleFile,
     bundle: &CachedArtifactBundle,
-    writers: OutputDirWriters,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let source_path = bundle.output_source_path(file);
@@ -147,7 +108,6 @@ async fn write_artifact_file(
         output_path,
         Some(file.sha256.as_str()),
         is_build_script(file),
-        writers,
         exec_write_gate,
     )
     .await
@@ -219,7 +179,6 @@ pub async fn materialize_original_outputs_gated(
             &original_path,
             Some(&file.sha256),
             is_build_script(file),
-            OutputDirWriters::StowOnly,
             exec_write_gate,
         )
         .await?;
@@ -232,7 +191,6 @@ pub async fn materialize_local_build_stable_aliases(
     identity: &StableUnitIdentity,
     alias_extra_filename: &str,
     host: &str,
-    writers: OutputDirWriters,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let stable_parsed =
@@ -242,7 +200,6 @@ pub async fn materialize_local_build_stable_aliases(
         parsed.output_rlib_path(),
         stable_parsed.output_rlib_path(),
         false,
-        writers,
         exec_write_gate,
     )
     .await?;
@@ -250,7 +207,6 @@ pub async fn materialize_local_build_stable_aliases(
         parsed.output_rmeta_path(),
         stable_parsed.output_rmeta_path(),
         false,
-        writers,
         exec_write_gate,
     )
     .await?;
@@ -275,7 +231,6 @@ pub async fn materialize_local_build_stable_aliases(
             .output_linked_image_path(host)
             .map_err(stow_types::error::Error::msg)?,
         parsed.is_build_script(),
-        writers,
         exec_write_gate,
     )
     .await?;
@@ -287,7 +242,6 @@ pub async fn materialize_local_build_stable_aliases(
             .output_cdylib_path(host)
             .map_err(stow_types::error::Error::msg)?,
         false,
-        writers,
         exec_write_gate,
     )
     .await?;
@@ -299,7 +253,6 @@ pub async fn materialize_local_build_stable_aliases(
             .output_staticlib_path(host)
             .map_err(stow_types::error::Error::msg)?,
         false,
-        writers,
         exec_write_gate,
     )
     .await?;
@@ -310,14 +263,12 @@ pub async fn materialize_local_build_stable_aliases(
 /// `bundle` rather than cloning the already-materialized `out_dir` outputs
 /// (`stow#1935`). Cloning from `bundle.output_source_path(file)` keeps the
 /// source outside the Linux FUSE `build-dir` mountpoint so virtual `CoW` handles
-/// every alias in zero bytes and passes each file's verified `sha256` for
-/// materialization markers.
+/// every alias in zero bytes and checks it against the bundle digest.
 async fn materialize_cached_bundle_stable_aliases(
     parsed: &ParsedRustcArgs,
     out_dir: &std::path::Path,
     bundle: &CachedArtifactBundle,
     host: &str,
-    writers: OutputDirWriters,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
     materialized_outputs: &mut BTreeSet<std::path::PathBuf>,
 ) -> stow_types::error::Result<()> {
@@ -329,7 +280,7 @@ async fn materialize_cached_bundle_stable_aliases(
     for file in requested_outputs(parsed, bundle) {
         let alias_path = expected_output_path(&stable_parsed, out_dir, file, host)?;
         if materialized_outputs.insert(alias_path.clone()) {
-            write_artifact_file(&alias_path, file, bundle, writers, exec_write_gate).await?;
+            write_artifact_file(&alias_path, file, bundle, exec_write_gate).await?;
         }
     }
     Ok(())
@@ -355,7 +306,6 @@ async fn materialize_optional_local_alias(
     source_path: Option<std::path::PathBuf>,
     alias_path: Option<std::path::PathBuf>,
     executable: bool,
-    writers: OutputDirWriters,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     let (Some(source_path), Some(alias_path)) = (source_path, alias_path) else {
@@ -367,15 +317,7 @@ async fn materialize_optional_local_alias(
     if !source_path.exists() {
         return Ok(());
     }
-    write_cached_output_gated(
-        &source_path,
-        &alias_path,
-        None,
-        executable,
-        writers,
-        exec_write_gate,
-    )
-    .await
+    write_cached_output_gated(&source_path, &alias_path, None, executable, exec_write_gate).await
 }
 
 pub fn expected_output_path(
@@ -478,7 +420,6 @@ async fn write_cached_output_gated(
     output_path: &std::path::Path,
     expected_sha256: Option<&str>,
     executable: bool,
-    writers: OutputDirWriters,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
     if let Some(parent) = output_path.parent()
@@ -501,7 +442,6 @@ async fn write_cached_output_gated(
             &output_for_copy,
             expected_sha256.as_deref(),
             executable,
-            writers,
             &exec_write_gate,
         )
     })
@@ -609,14 +549,12 @@ fn materialize_cached_file_blocking(
     output_path: &std::path::Path,
     expected_sha256: Option<&str>,
     executable: bool,
-    writers: OutputDirWriters,
 ) -> stow_types::error::Result<bool> {
     materialize_cached_file_blocking_gated(
         source_path,
         output_path,
         expected_sha256,
         executable,
-        writers,
         &crate::wrapper_shim::ExecWriteGate::default(),
     )
 }
@@ -626,7 +564,6 @@ fn materialize_cached_file_blocking_gated(
     output_path: &std::path::Path,
     expected_sha256: Option<&str>,
     executable: bool,
-    writers: OutputDirWriters,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<bool> {
     let source_len = std::fs::metadata(source_path)
@@ -635,14 +572,7 @@ fn materialize_cached_file_blocking_gated(
     let served = serve_output(
         output_path,
         |found| {
-            output_holds_cached_file(
-                found,
-                source_path,
-                output_path,
-                source_len,
-                expected_sha256,
-                writers,
-            )
+            output_holds_cached_file(found, source_path, output_path, source_len, expected_sha256)
         },
         || {
             let staged = stage_clone_gated(
@@ -660,8 +590,7 @@ fn materialize_cached_file_blocking_gated(
             // The stamp and the mode go on the staged file: a rename keeps
             // the file, its mtime and its mode, so the final path never
             // holds an unstamped output or a build script cargo cannot
-            // run. The handle stays open so the marker reads the placed
-            // file's metadata from it, not from a path.
+            // run.
             let (_, path) = staged.into_parts();
             let file = open_to_read_and_stamp(&path)
                 .wrap_err_with(|| format!("open staged artifact {}", path.display()))?;
@@ -685,19 +614,14 @@ fn materialize_cached_file_blocking_gated(
             output_path.display()
         )
     })?;
-    let (file, placed) = match served {
+    match served {
         Served::Kept(found) => {
             set_served_mode(&found, output_path, executable)?;
             stamp_materialized_mtime(&found, output_path)?;
-            (found, false)
+            Ok(false)
         }
-        Served::Placed(staged) => (staged, true),
-    };
-    let output_metadata = file
-        .metadata()
-        .wrap_err_with(|| format!("stat cached artifact target {}", output_path.display()))?;
-    write_materialized_marker(output_path, &output_metadata, expected_sha256)?;
-    Ok(placed)
+        Served::Placed(_) => Ok(true),
+    }
 }
 
 /// Whether `found`, the file open at `output_path`, already holds the
@@ -709,7 +633,6 @@ fn output_holds_cached_file(
     output_path: &std::path::Path,
     source_len: u64,
     expected_sha256: Option<&str>,
-    writers: OutputDirWriters,
 ) -> stow_types::error::Result<bool> {
     let output_metadata = found
         .metadata()
@@ -717,15 +640,8 @@ fn output_holds_cached_file(
     if output_metadata.len() != source_len {
         return Ok(false);
     }
-    // A marker is a claim about bytes someone else may have replaced, so
-    // it is only evidence where nobody else writes. The bytes are hashed
-    // otherwise, which is what makes ignoring the marker safe rather than
-    // merely slower.
-    if writers.trusts_markers()
-        && materialized_marker_matches(output_path, &output_metadata, source_len, expected_sha256)?
-    {
-        return Ok(true);
-    }
+    // Both a compiler and a build script may rewrite an existing file
+    // without changing its length or mtime. Only the open bytes count.
     let output_hash = sha256_open_file(found, output_path)?;
     if let Some(expected_sha256) = expected_sha256 {
         return Ok(output_hash == expected_sha256);
@@ -981,158 +897,6 @@ pub fn stamp_materialized_mtime(
         .wrap_err_with(|| format!("stamp mtime on {}", path.display()))
 }
 
-/// Whether the marker beside `output_path` records the output whose
-/// metadata is `output_metadata` as holding `expected_sha256`.
-fn materialized_marker_matches(
-    output_path: &std::path::Path,
-    output_metadata: &std::fs::Metadata,
-    expected_len: u64,
-    expected_sha256: Option<&str>,
-) -> stow_types::error::Result<bool> {
-    let Some(expected_sha256) = expected_sha256 else {
-        return Ok(false);
-    };
-    if output_metadata.len() != expected_len {
-        return Ok(false);
-    }
-    let marker_path = materialized_marker_path(output_path)?;
-    // Every serve rewrites the marker by renaming over it, which a read
-    // racing it can find absent or refused on Windows (`place_staged`).
-    // Neither is evidence, and the caller hashes the bytes instead.
-    let contents = match std::fs::read_to_string(&marker_path) {
-        Ok(contents) => contents,
-        Err(error) if replace_in_flight(&error) => return Ok(false),
-        Err(error) => {
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "read materialized artifact marker {}",
-                    marker_path.display()
-                )
-            });
-        }
-    };
-    let (modified_secs, modified_nanos) = file_modified_time(output_metadata, output_path)?;
-    let mut fields = contents.split_whitespace();
-    let version = fields.next();
-    let len = fields.next().and_then(|value| value.parse::<u64>().ok());
-    let marker_modified_secs = fields.next().and_then(|value| value.parse::<u64>().ok());
-    let marker_modified_nanos = fields.next().and_then(|value| value.parse::<u32>().ok());
-    let sha256 = fields.next();
-    if fields.next().is_some() {
-        return Ok(false);
-    }
-    Ok(version == Some(MATERIALIZED_MARKER_VERSION)
-        && len == Some(expected_len)
-        && marker_modified_secs == Some(modified_secs)
-        && marker_modified_nanos == Some(modified_nanos)
-        && sha256 == Some(expected_sha256))
-}
-
-/// Record that `output_path`, whose metadata — read from the handle the
-/// serve placed or kept — is `output_metadata`, holds `expected_sha256`.
-fn write_materialized_marker(
-    output_path: &std::path::Path,
-    output_metadata: &std::fs::Metadata,
-    expected_sha256: Option<&str>,
-) -> stow_types::error::Result<()> {
-    let Some(expected_sha256) = expected_sha256 else {
-        return Ok(());
-    };
-    let (modified_secs, modified_nanos) = file_modified_time(output_metadata, output_path)?;
-    let marker_path = materialized_marker_path(output_path)?;
-    let marker_dir = marker_path.parent().ok_or_else(|| {
-        stow_types::stow_error!(
-            "materialized artifact marker {} has no parent directory",
-            marker_path.display()
-        )
-    })?;
-    std::fs::create_dir_all(marker_dir).wrap_err_with(|| {
-        format!(
-            "create materialized artifact marker directory {}",
-            marker_dir.display()
-        )
-    })?;
-    // Two materializers of one output both write this marker. Each writes
-    // its own staged file and renames it over the marker, so the marker is
-    // always one writer's whole line, never an interleaving of two.
-    let mut staged = tempfile::Builder::new()
-        .prefix(".stow-marker-")
-        .make_in(marker_dir, |staged| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(staged)
-        })
-        .wrap_err_with(|| {
-            format!(
-                "stage materialized artifact marker for {}",
-                marker_path.display()
-            )
-        })?;
-    std::io::Write::write_all(
-        &mut staged,
-        format!(
-            "{} {} {} {} {}\n",
-            MATERIALIZED_MARKER_VERSION,
-            output_metadata.len(),
-            modified_secs,
-            modified_nanos,
-            expected_sha256
-        )
-        .as_bytes(),
-    )
-    .wrap_err_with(|| {
-        format!(
-            "write materialized artifact marker {}",
-            marker_path.display()
-        )
-    })?;
-    place_staged(staged, &marker_path).wrap_err_with(|| {
-        format!(
-            "write materialized artifact marker {}",
-            marker_path.display()
-        )
-    })
-}
-
-fn file_modified_time(
-    metadata: &std::fs::Metadata,
-    path: &std::path::Path,
-) -> stow_types::error::Result<(u64, u32)> {
-    let modified = metadata
-        .modified()
-        .wrap_err_with(|| format!("read modified time for {}", path.display()))?;
-    let duration = modified.duration_since(UNIX_EPOCH).map_err(|error| {
-        stow_types::stow_error!(
-            "modified time for {} predates UNIX_EPOCH: {}",
-            path.display(),
-            error
-        )
-    })?;
-    Ok((duration.as_secs(), duration.subsec_nanos()))
-}
-
-fn materialized_marker_path(
-    output_path: &std::path::Path,
-) -> stow_types::error::Result<std::path::PathBuf> {
-    let parent = output_path.parent().ok_or_else(|| {
-        stow_types::stow_error!(
-            "cached artifact target {} has no parent",
-            output_path.display()
-        )
-    })?;
-    let output = output_path.to_str().ok_or_else(|| {
-        stow_types::stow_error!(
-            "cached artifact target path {} is not UTF-8",
-            output_path.display()
-        )
-    })?;
-    let marker_name = hex::encode(Sha256::digest(output.as_bytes()));
-    Ok(parent
-        .join(MATERIALIZED_MARKERS_DIR)
-        .join(format!("{marker_name}.marker")))
-}
-
 fn sha256_file(path: &std::path::Path) -> stow_types::error::Result<String> {
     let file = std::fs::File::open(path)
         .wrap_err_with(|| format!("open artifact file {}", path.display()))?;
@@ -1257,7 +1021,7 @@ fn library_crate(file_name: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
@@ -1267,10 +1031,7 @@ mod tests {
         ArtifactBlobConfig, ArtifactBundleFile, ArtifactBundleManifest, STOW_RMETA_MEDIA_TYPE,
     };
 
-    use super::{
-        OutputDirWriters, materialize_cached_file_blocking, materialized_marker_matches,
-        materialized_marker_path, write_artifacts, write_materialized_marker,
-    };
+    use super::{materialize_cached_file_blocking, write_artifacts};
     use crate::artifact_cache::CachedArtifactBundle;
     use crate::rustc_args::ParsedRustcArgs;
 
@@ -1353,7 +1114,7 @@ mod tests {
         std::fs::write(bundle.output_source_path(&linked), b"archive").unwrap();
         bundle.outputs.push(linked);
         parsed.emit.insert("link".into());
-        let error = super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+        let error = super::write_artifacts(&parsed, &bundle, host)
             .await
             .unwrap_err();
         assert!(
@@ -1363,7 +1124,7 @@ mod tests {
         assert!(!parsed.output_rlib_path().unwrap().exists());
         bundle.outputs.push(metadata);
         parsed.emit.remove("link");
-        super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+        super::write_artifacts(&parsed, &bundle, host)
             .await
             .unwrap();
         assert_eq!(
@@ -1419,7 +1180,7 @@ mod tests {
         };
         std::fs::write(bundle.output_source_path(&meta), b"metadata").unwrap();
         bundle.outputs.push(meta);
-        super::write_artifacts(&metadata, &bundle, host, OutputDirWriters::StowOnly)
+        super::write_artifacts(&metadata, &bundle, host)
             .await
             .unwrap();
         assert_eq!(
@@ -1437,13 +1198,13 @@ mod tests {
         );
         bundle.outputs.pop().unwrap();
         let archive = bundle.outputs.pop().unwrap();
-        let err = super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+        let err = super::write_artifacts(&parsed, &bundle, host)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("missing library outputs"), "{err}");
         assert!(!parsed.output_rlib_path().unwrap().exists());
         bundle.outputs.push(archive);
-        super::write_artifacts(&parsed, &bundle, host, OutputDirWriters::StowOnly)
+        super::write_artifacts(&parsed, &bundle, host)
             .await
             .unwrap();
         let alias = bundle.stable_alias_identity().unwrap();
@@ -1650,13 +1411,12 @@ mod tests {
             assert!(fs::read_link(&alias).unwrap().is_relative());
             assert_eq!(alias.canonicalize().unwrap(), copy);
         }
-        let stamp = crate::artifact_cache::materialized_file_stamp(&first).unwrap();
+        let before = fs::metadata(&first).unwrap();
         serve(&units[1]).await.unwrap();
-        assert_eq!(
-            stamp,
-            crate::artifact_cache::materialized_file_stamp(&first).unwrap()
-        );
-        fs::write(&first, b"wrong").unwrap();
+        let after = fs::metadata(&first).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        rewrite_with_preserved_mtime(&first, b"wrong");
         assert_eq!(fs::read(&source).unwrap(), b"first");
         serve(&units[1]).await.unwrap();
         assert_eq!(fs::read(&first).unwrap(), b"first");
@@ -1907,14 +1667,9 @@ mod tests {
                 let parsed = ParsedRustcArgs::parse(&args).expect("parse build script");
                 assert!(parsed.is_build_script());
 
-                write_artifacts(
-                    &parsed,
-                    &bundle,
-                    "aarch64-apple-darwin",
-                    OutputDirWriters::StowOnly,
-                )
-                .await
-                .expect("serve the build script");
+                write_artifacts(&parsed, &bundle, "aarch64-apple-darwin")
+                    .await
+                    .expect("serve the build script");
 
                 let served = out_dir.join("build_script_build-expected");
                 let metadata = std::fs::symlink_metadata(&served).expect("served file");
@@ -1972,14 +1727,9 @@ mod tests {
             assert!(parsed.is_build_script());
             assert_eq!(parsed.extra_filename, "");
 
-            write_artifacts(
-                &parsed,
-                &bundle,
-                "aarch64-apple-darwin",
-                OutputDirWriters::StowOnly,
-            )
-            .await
-            .expect("serve the build script");
+            write_artifacts(&parsed, &bundle, "aarch64-apple-darwin")
+                .await
+                .expect("serve the build script");
 
             let program = stow_types::cargo_layout::UnitDir::new(&out_dir)
                 .expect("a build-unit out dir")
@@ -2011,14 +1761,9 @@ mod tests {
                 .expect("write cached test artifact");
             let bundle = semantic_test_bundle(cache_dir, tempdir.path(), bundle_file);
 
-            write_artifacts(
-                &parsed,
-                &bundle,
-                "aarch64-apple-darwin",
-                OutputDirWriters::StowOnly,
-            )
-            .await
-            .expect("semantic bundle should be copied to expected output name");
+            write_artifacts(&parsed, &bundle, "aarch64-apple-darwin")
+                .await
+                .expect("semantic bundle should be copied to expected output name");
             assert!(out_dir.join(expected_file).exists());
             assert!(out_dir.join("libitoa-0123456789abcdef.rmeta").exists());
             assert!(out_dir.join("itoa-expected.d").exists());
@@ -2034,21 +1779,13 @@ mod tests {
         std::fs::write(&output, b"previous").unwrap();
         let expected = hex::encode(sha2::Sha256::digest(b"original"));
         assert!(
-            materialize_cached_file_blocking(
-                &source,
-                &output,
-                Some(&expected),
-                false,
-                OutputDirWriters::StowOnly,
-            )
-            .is_err()
+            materialize_cached_file_blocking(&source, &output, Some(&expected), false,).is_err()
         );
         assert_eq!(std::fs::read(&output).unwrap(), b"previous");
-        assert!(!materialized_marker_path(&output).unwrap().exists());
     }
 
     #[test]
-    fn cached_file_materialization_records_marker_after_sha_verified_materialization() {
+    fn unchanged_verified_output_is_kept() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let source = tempdir.path().join("cache").join("lib.rlib");
         let output = tempdir.path().join("target").join("lib.rlib");
@@ -2058,36 +1795,17 @@ mod tests {
         let sha256 = hex::encode(sha2::Sha256::digest(b"artifact"));
 
         assert!(
-            materialize_cached_file_blocking(
-                &source,
-                &output,
-                Some(&sha256),
-                false,
-                OutputDirWriters::StowOnly,
-            )
-            .expect("first materialization")
+            materialize_cached_file_blocking(&source, &output, Some(&sha256), false,)
+                .expect("first materialization")
         );
-        let marker = materialized_marker_path(&output).expect("marker path");
-        assert!(marker.exists());
         assert!(
-            !materialize_cached_file_blocking(
-                &source,
-                &output,
-                Some(&sha256),
-                false,
-                OutputDirWriters::StowOnly,
-            )
-            .expect("marker hit avoids copy")
+            !materialize_cached_file_blocking(&source, &output, Some(&sha256), false,)
+                .expect("verified bytes avoid a copy")
         );
     }
 
-    /// Inside the build sandbox the output directory is not stow's alone:
-    /// third-party build scripts hold write access to it. A marker found
-    /// there is a file they can write, so it proves nothing and the bytes
-    /// must be hashed — otherwise a planted rlib stands in for a verified
-    /// artifact and the plan publishes the plant's hash as genuine.
     #[test]
-    fn a_forged_marker_cannot_stand_in_for_the_bytes_when_untrusted_code_writes_there() {
+    fn an_untrusted_build_script_cannot_pass_off_planted_bytes_as_verified() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("source.rlib");
         let output = dir.path().join("deps/libvictim-abc.rlib");
@@ -2095,37 +1813,36 @@ mod tests {
         std::fs::write(&source, b"genuine artifact").expect("source");
         let sha256 = hex::encode(sha2::Sha256::digest(b"genuine artifact"));
 
-        // What a build script can do: write a file of the declared length
-        // and a marker that names the declared hash. Neither is the hash
-        // of what it actually wrote.
         std::fs::write(&output, b"poisoned artifac").expect("plant");
         assert_eq!(
             std::fs::metadata(&output).expect("plant metadata").len(),
             std::fs::metadata(&source).expect("source metadata").len(),
             "the plant has to match the declared length or nothing is being tested"
         );
-        let plant_metadata = std::fs::metadata(&output).expect("plant metadata");
-        write_materialized_marker(&output, &plant_metadata, Some(&sha256)).expect("forged marker");
+        // Plant a matching receipt beside the wrong bytes. The same
+        // directory is writable to build scripts inside the sandbox.
+        let marker_dir = output.parent().unwrap().join(".stow-materialized");
+        std::fs::create_dir(&marker_dir).unwrap();
+        let name = hex::encode(sha2::Sha256::digest(output.to_str().unwrap().as_bytes()));
+        let meta = output.metadata().unwrap();
+        let time = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::fs::write(
+            marker_dir.join(format!("{name}.marker")),
+            format!(
+                "stow-materialized-v1 {} {} {} {sha256}\n",
+                meta.len(),
+                time.as_secs(),
+                time.subsec_nanos()
+            ),
+        )
+        .unwrap();
         assert!(
-            materialized_marker_matches(
-                &output,
-                &plant_metadata,
-                std::fs::metadata(&source).expect("source metadata").len(),
-                Some(&sha256),
-            )
-            .expect("marker check"),
-            "the forgery has to convince the marker check or nothing is being tested"
-        );
-
-        assert!(
-            materialize_cached_file_blocking(
-                &source,
-                &output,
-                Some(&sha256),
-                false,
-                OutputDirWriters::UntrustedCodeToo,
-            )
-            .expect("materialization"),
+            materialize_cached_file_blocking(&source, &output, Some(&sha256), false,)
+                .expect("materialization"),
             "the plant must be replaced, not believed"
         );
         assert_eq!(
@@ -2135,8 +1852,38 @@ mod tests {
         );
     }
 
+    pub fn rewrite_with_preserved_mtime(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        let before = std::fs::metadata(path).unwrap();
+        assert_eq!(before.len(), bytes.len() as u64);
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        drop(file);
+        let after = std::fs::metadata(path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
     #[test]
-    fn stale_materialization_marker_does_not_hide_changed_output() {
+    fn restored_mtime_cannot_hide_rewritten_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cached.rlib");
+        let output = dir.path().join("output.rlib");
+        std::fs::write(&source, b"first").unwrap();
+        let sha = hex::encode(sha2::Sha256::digest(b"first"));
+        let serve =
+            || materialize_cached_file_blocking(&source, &output, Some(&sha), false).unwrap();
+        assert!(serve());
+        assert!(!serve());
+        rewrite_with_preserved_mtime(&output, b"other");
+        assert!(serve());
+        assert_eq!(std::fs::read(output).unwrap(), b"first");
+    }
+
+    #[test]
+    fn changed_output_is_replaced() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let source = tempdir.path().join("cache").join("lib.rlib");
         let output = tempdir.path().join("target").join("lib.rlib");
@@ -2145,19 +1892,10 @@ mod tests {
         std::fs::write(&source, b"artifact").expect("source");
         let sha256 = hex::encode(sha2::Sha256::digest(b"artifact"));
 
-        materialize_cached_file_blocking(
-            &source,
-            &output,
-            Some(&sha256),
-            false,
-            OutputDirWriters::StowOnly,
-        )
-        .expect("first materialization");
+        materialize_cached_file_blocking(&source, &output, Some(&sha256), false)
+            .expect("first materialization");
         std::fs::write(&output, b"changed!").expect("change materialized file with same length");
-        // The marker records the output's length and mtime. Filesystem
-        // timestamps tick coarsely (NTFS ~1-15 ms), so a same-length rewrite
-        // in the same tick would leave the marker matching; the change under
-        // test is the mtime moving, so move it explicitly.
+        // Force a distinct mtime even where a filesystem ticks coarsely.
         let changed = std::fs::File::options()
             .write(true)
             .open(&output)
@@ -2170,14 +1908,8 @@ mod tests {
         drop(changed);
 
         assert!(
-            materialize_cached_file_blocking(
-                &source,
-                &output,
-                Some(&sha256),
-                false,
-                OutputDirWriters::StowOnly,
-            )
-            .expect("stale marker is rejected")
+            materialize_cached_file_blocking(&source, &output, Some(&sha256), false,)
+                .expect("rewritten file is rejected")
         );
         assert_eq!(std::fs::read(&output).expect("output"), b"artifact");
     }
@@ -2196,14 +1928,8 @@ mod tests {
         std::fs::write(&source, b"artifact").expect("source");
         let sha256 = hex::encode(sha2::Sha256::digest(b"artifact"));
 
-        materialize_cached_file_blocking(
-            &source,
-            &output,
-            Some(&sha256),
-            false,
-            OutputDirWriters::StowOnly,
-        )
-        .expect("materialize cached file");
+        materialize_cached_file_blocking(&source, &output, Some(&sha256), false)
+            .expect("materialize cached file");
 
         std::fs::write(&source, b"replaced").expect("rewrite cache entry");
         assert_eq!(
@@ -2231,12 +1957,9 @@ mod tests {
         std::fs::write(&source, &contents).expect("source");
         let sha256 = hex::encode(sha2::Sha256::digest(&contents));
 
-        for writers in [
-            OutputDirWriters::StowOnly,
-            OutputDirWriters::UntrustedCodeToo,
-        ] {
+        for expected in [Some(sha256.as_str()), None] {
             for round in 0..ROUNDS {
-                let output = output_dir.join(format!("lib-{writers:?}-{round}.rlib"));
+                let output = output_dir.join(format!("lib-{}-{round}.rlib", expected.is_some()));
                 if round % 2 == 1 {
                     std::fs::write(&output, vec![0xa5_u8; contents.len()]).expect("stale output");
                 }
@@ -2246,13 +1969,7 @@ mod tests {
                         .map(|_| {
                             scope.spawn(|| {
                                 barrier.wait();
-                                materialize_cached_file_blocking(
-                                    &source,
-                                    &output,
-                                    Some(&sha256),
-                                    false,
-                                    writers,
-                                )
+                                materialize_cached_file_blocking(&source, &output, expected, false)
                             })
                         })
                         .collect();
@@ -2266,20 +1983,15 @@ mod tests {
                 assert_eq!(std::fs::read(&output).expect("output"), contents);
             }
         }
-        for dir in [
-            output_dir.clone(),
-            output_dir.join(super::MATERIALIZED_MARKERS_DIR),
-        ] {
-            let leftovers: Vec<_> = std::fs::read_dir(&dir)
-                .expect("read dir")
-                .map(|entry| entry.expect("entry").file_name())
-                .filter(|name| {
-                    let name = name.to_string_lossy();
-                    name.starts_with(".stow-stage-") || name.starts_with(".stow-marker-")
-                })
-                .collect();
-            assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
-        }
+        let leftovers: Vec<_> = std::fs::read_dir(&output_dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with(".stow-stage-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }
 
     #[test]
@@ -2389,7 +2101,6 @@ mod tests {
                 &identity,
                 alias_extra,
                 host,
-                super::OutputDirWriters::StowOnly,
                 &crate::wrapper_shim::ExecWriteGate::default(),
             )
             .await
@@ -2423,7 +2134,7 @@ mod tests {
 
     /// Issue #1935: `write_artifacts_with_tracked_files_gated` must materialize
     /// cached bundle stable aliases directly from `bundle.output_source_path`
-    /// (with verified sha256 markers) rather than cloning the primary output in
+    /// with verified SHA-256 digests, avoiding a copy of the primary output in
     /// `out_dir`, keeping Linux FUSE virtual `CoW` aliases zero-byte in backing
     /// storage.
     #[test]
@@ -2451,7 +2162,6 @@ mod tests {
                 &parsed,
                 &bundle,
                 "aarch64-apple-darwin",
-                OutputDirWriters::StowOnly,
                 None,
                 &crate::wrapper_shim::ExecWriteGate::default(),
             )
@@ -2464,19 +2174,12 @@ mod tests {
                 std::fs::read(&alias_rmeta).expect("read alias rmeta"),
                 rmeta_bytes
             );
-            // Direct bundle materialization writes a verified sha256 marker
-            // beside the stable alias (cloning from `out_dir` passed `None`).
-            let alias_marker = materialized_marker_path(&alias_rmeta).expect("marker path");
-            assert!(
-                alias_marker.is_file(),
-                "stable alias should record a verified sha256 materialization marker"
-            );
-            assert!(
-                std::fs::read_to_string(&alias_marker)
-                    .expect("read alias marker")
-                    .contains(&rmeta_sha),
-                "stable alias marker should carry the bundle file sha256"
-            );
+            assert_eq!(super::sha256_file(&alias_rmeta).unwrap(), rmeta_sha);
+            rewrite_with_preserved_mtime(&alias_rmeta, &rmeta_bytes.map(|_| 0));
+            write_artifacts(&parsed, &bundle, "aarch64-apple-darwin")
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(alias_rmeta).unwrap(), rmeta_bytes);
         });
     }
 }

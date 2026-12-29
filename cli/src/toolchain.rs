@@ -40,7 +40,7 @@ const WINDOWS_TICKS_PER_SEC: i128 = 10_000_000;
 /// Upper bound on in-memory memoized file hashes per daemon cache directory
 /// so long-lived daemons hashing source files across many workspaces stay
 /// bounded in memory without eviction lock contention.
-const MAX_CACHED_FILE_HASHES: usize = 65_536;
+pub const MAX_CACHED_FILE_HASHES: usize = 65_536;
 
 /// Which compiler driver a verified invocation runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
