@@ -676,7 +676,7 @@ fn mixed_library_projection_keeps_only_supported_chains() {
         )
         .unwrap();
     assert_eq!(outputs.len(), targets.len());
-    for (target, output) in outputs {
+    for (target, mut output) in outputs {
         let parent = output.units.iter().find(|u| u.name == "parent").unwrap();
         let plan = stow_resolver::request_plan_parts(
             &output.units,
@@ -702,7 +702,119 @@ fn mixed_library_projection_keeps_only_supported_chains() {
             },
             "{target}"
         );
+
+        if !supported {
+            // Reconstruct a dispatch made before the resolver knew about
+            // linked outputs. Neither Cargo manifest loses the cdylib.
+            let mixed = output.units.iter_mut().find(|u| u.name == "mixed").unwrap();
+            mixed.crate_types.clear();
+            let graph = stow_resolver::resolved_task_graph(
+                &output.units,
+                pinned_rustc_version(),
+                &stow_types::node_profile::NodeProfile::Dev,
+            )
+            .unwrap();
+            let (requests, _) = stow_resolver::enqueue_requests_inner(
+                &graph,
+                &BTreeSet::new(),
+                stow_types::api::EnqueueSource::CacheMiss,
+                0,
+            )
+            .unwrap();
+            smol::block_on(check_excluded_outputs(
+                cargo_home.path(),
+                &reg,
+                &payload_for(&request_for(&requests, "mixed")),
+                &payload_for(&request_for(&requests, "parent")),
+            ));
+        }
     }
+}
+
+async fn check_excluded_outputs(
+    home: &Path,
+    reg: &Path,
+    task: &BuildTaskPayload,
+    parent: &BuildTaskPayload,
+) {
+    use crate::stage::LinkedOutputs;
+    use stow_types::artifact::RustCrateType;
+    use stow_types::public_cache::ExplicitSpelling;
+
+    async fn resolve(
+        home: &Path,
+        reg: &Path,
+        task: &BuildTaskPayload,
+    ) -> Vec<task::PhaseUnitGraph> {
+        let (_dir, workspace) = wrapper_workspace(reg, task).await;
+        task::fetch_workspace_dependencies(home, task, &workspace)
+            .await
+            .unwrap();
+        task::phase_unit_graphs(home, task, &workspace, CargoSubcommand::Build)
+            .await
+            .unwrap()
+    }
+
+    // Independent wrappers, same local registry and no compilation.
+    let graphs = resolve(home, reg, task).await;
+    let publisher = resolve(home, reg, task).await;
+    let compiler = task::probe_run_toolchain(task).await.unwrap().full_version;
+    let projection = |graphs: &[_]| {
+        let task::Projection::Local(crate_types) =
+            task::verify_dependency_context(task, graphs).unwrap()
+        else {
+            panic!("expected local linked outputs")
+        };
+        assert_eq!(crate_types, [RustCrateType::Cdylib, RustCrateType::Rlib]);
+        LinkedOutputs::new(task, compiler.clone(), crate_types)
+    };
+    assert!(task::verify_dependency_context(task, &[]).is_err());
+    assert!(task::verify_dependency_context(task, &graphs[..1]).is_err());
+    let duplicate = [graphs.as_slice(), &graphs[..1]].concat();
+    assert!(task::verify_dependency_context(task, &duplicate).is_err());
+    let mut wrong = task.clone();
+    wrong.explicit_spelling = ExplicitSpelling::KeysApart;
+    assert!(task::verify_dependency_context(&wrong, &graphs).is_err());
+    let consumers = resolve(home, reg, parent).await;
+    assert!(task::verify_dependency_context(parent, &consumers).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let expected = projection(&publisher);
+    let builder = projection(&graphs);
+    builder.write(dir.path()).await.unwrap();
+    let proof = expected.clone().verify(dir.path()).await.unwrap();
+    assert!(
+        proof
+            .applies(&task.task_id, |_| panic!("no compiled inputs"))
+            .unwrap()
+    );
+    assert!(proof.compile_keys().is_empty() && proof.file_sha256().is_empty());
+    let mut stale = task.clone();
+    stale.dependency_subgraph = stow_types::api::TaskSubgraph::default();
+    stale.task_id = stale
+        .task_node_identity()
+        .task_id(&stow_types::identity::DependencyIdentity::leaf().unwrap());
+    assert!(task::verify_dependency_context(&stale, &graphs).is_err());
+    for claim in [
+        LinkedOutputs {
+            task: stale,
+            ..builder.clone()
+        },
+        LinkedOutputs {
+            compiler: String::new(),
+            ..builder.clone()
+        },
+        LinkedOutputs {
+            crate_types: vec![RustCrateType::Rlib],
+            ..builder.clone()
+        },
+    ] {
+        claim.write(dir.path()).await.unwrap();
+        assert!(expected.clone().verify(dir.path()).await.is_err());
+    }
+    builder.write(dir.path()).await.unwrap();
+    std::fs::write(dir.path().join("upload-plan.json"), b"[]").unwrap();
+    assert!(expected.verify(dir.path()).await.is_err());
 }
 
 /// Resolve `manifest` on the host triple and return the minted
@@ -855,7 +967,9 @@ async fn verify(
     let graphs =
         task::phase_unit_graphs_in(cargo_home, task, workspace, CargoSubcommand::Build, runner)
             .await?;
-    task::verify_dependency_context(task, &graphs)?;
+    let task::Projection::Build(_) = task::verify_dependency_context(task, &graphs)? else {
+        return Err(stow_types::stow_error!("expected buildable graph"));
+    };
     // The run dir only names each phase's target dir; nothing is read
     // from it.
     let run_dir = Path::new("/stow-run");
@@ -1583,6 +1697,14 @@ fn publish_metadata_fixtures(reg: &Path) {
     }
 }
 
+fn metadata_digest(r: &stow_types::capture::CapturedRustcArtifact) -> &str {
+    &r.outputs
+        .iter()
+        .find(|o| o.kind == stow_types::capture::CapturedRustcOutputKind::Rmeta)
+        .expect("captured metadata")
+        .sha256
+}
+
 #[test]
 fn metadata_replay_follows_reexports_and_ignores_build_script_dependencies() {
     let (cargo_home, reg) = registry_home();
@@ -1610,7 +1732,11 @@ fn metadata_replay_follows_reexports_and_ignores_build_script_dependencies() {
             )
             .await
             .unwrap();
-            let replays = task::verify_dependency_context(&owner, &graphs).unwrap();
+            let task::Projection::Build(replays) =
+                task::verify_dependency_context(&owner, &graphs).unwrap()
+            else {
+                panic!("expected buildable graph")
+            };
             let count = graphs.len();
             graphs.extend(replays);
             assert_eq!(graphs.len(), count + expected);
@@ -1672,15 +1798,7 @@ fn metadata_replay_follows_reexports_and_ignores_build_script_dependencies() {
             )
             .is_err()
         );
-        let meta = |r: &stow_types::capture::CapturedRustcArtifact| {
-            r.outputs
-                .iter()
-                .find(|o| o.kind == stow_types::capture::CapturedRustcOutputKind::Rmeta)
-                .unwrap()
-                .sha256
-                .clone()
-        };
-        assert_ne!(meta(first), meta(second));
+        assert_ne!(metadata_digest(first), metadata_digest(second));
     });
 }
 
@@ -2260,7 +2378,11 @@ fn a_build_edge_out_of_a_scriptless_package_mints_no_units() {
             task::phase_unit_graphs(cargo_home.path(), &task, &workspace, CargoSubcommand::Build)
                 .await
                 .expect("phase unit graphs");
-        task::verify_dependency_context(&task, &graphs).expect("the dispatched context verifies");
+        assert!(matches!(
+            task::verify_dependency_context(&task, &graphs)
+                .expect("the dispatched context verifies"),
+            task::Projection::Build(_)
+        ));
         let (packages, lib_packages, _) =
             crate::closure::package_sets(&task, &graphs).expect("closure");
         for demanded in ["derive_more", "derive_more-impl"] {
@@ -2562,8 +2684,11 @@ fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
             // The builder's own gate over every build-subcommand phase ×
             // spelling, including the native build phase's
             // cargo-verdict-equals-predicate assertion.
-            task::verify_dependency_context(&task, &graphs)
-                .unwrap_or_else(|error| panic!("{label} build phases verify: {error}"));
+            assert!(matches!(
+                task::verify_dependency_context(&task, &graphs)
+                    .unwrap_or_else(|error| panic!("{label} build phases verify: {error}")),
+                task::Projection::Build(_)
+            ));
             let own_units = verify(cargo_home.path(), &task, &workspace)
                 .await
                 .unwrap_or_else(|error| panic!("{label} task verifies: {error}"));

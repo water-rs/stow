@@ -34,6 +34,85 @@ const PLAN_FILE: &str = "upload-plan.json";
 const RUSTC_VERSION_FILE: &str = "rustc-version.txt";
 const BLOBS_DIR: &str = "blobs";
 
+// Unlike a compilation, a projection produces exactly one document. The
+// publisher generates the expected document itself from its pristine graph.
+const LOCAL_OUTPUTS: &str = "linked-outputs.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedOutputs {
+    pub task: BuildTaskPayload,
+    pub compiler: String,
+    pub crate_types: Vec<stow_types::artifact::RustCrateType>,
+}
+
+impl LinkedOutputs {
+    pub fn new(
+        task: &BuildTaskPayload,
+        compiler: String,
+        crate_types: Vec<stow_types::artifact::RustCrateType>,
+    ) -> Self {
+        Self {
+            task: task.clone(),
+            compiler,
+            crate_types,
+        }
+    }
+
+    pub async fn write(&self, dir: &Path) -> stow_types::error::Result<()> {
+        write(dir.join(LOCAL_OUTPUTS), serde_json::to_vec(self)?).await?;
+        Ok(())
+    }
+
+    pub async fn verify(
+        self,
+        dir: &Path,
+    ) -> stow_types::error::Result<stow_types::eligibility::GeneratedConflict> {
+        use stow_types::eligibility::{GeneratedConflict, Observation};
+        use stow_types::public_cache::UnitInvocation;
+
+        let root = dir.to_owned();
+        let builder = smol::unblock(move || -> stow_types::error::Result<Self> {
+            let mut files = std::fs::read_dir(&root)?;
+            let Some(file) = files.next().transpose()? else {
+                return Err(stow_types::stow_error!("missing linked output projection"));
+            };
+            if file.file_name() != LOCAL_OUTPUTS || files.next().transpose()?.is_some() {
+                return Err(stow_types::stow_error!(
+                    "mixed build and linked output evidence"
+                ));
+            }
+            let handle = stow_types::native_capture::open_regular_nofollow(&file.path())?;
+            Ok(serde_json::from_reader(std::io::BufReader::new(handle))?)
+        })
+        .await?;
+        if builder != self {
+            return Err(stow_types::stow_error!(
+                "linked output evidence disagrees with publisher for {}",
+                self.task.task_id
+            ));
+        }
+        let native = UnitInvocation::for_task(
+            self.task.target.as_str(),
+            crate::task::runner_host_triple(&self.task)?,
+        );
+        let invocation = self.task.profile.effective().map_or(
+            native,
+            stow_types::node_profile::EffectiveProfile::invocation,
+        );
+        GeneratedConflict::from_observation(
+            &self.task,
+            &self.compiler,
+            invocation,
+            std::collections::BTreeSet::new(),
+            None,
+            Observation::LinkedOutputs {
+                crate_types: self.crate_types,
+            },
+        )
+    }
+}
+
 /// A build job's output, read back with every path made absolute and every
 /// blob digest re-derived.
 #[derive(Debug)]
@@ -90,7 +169,7 @@ impl BuildOutput {
             compiler,
             owner.unit_shape.invocation,
             crate::validate::bindings(inputs),
-            found.path_sha256.clone(),
+            Some(found.path_sha256.clone()),
             found.peer.as_ref().map_or_else(
                 || Observation::Embedded {
                     output_sha256: found.output_sha256.clone(),

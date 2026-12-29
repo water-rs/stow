@@ -131,7 +131,7 @@ impl DependencyClosure {
 pub async fn resolve(
     task: &BuildTaskPayload,
     cargo_home: &Path,
-) -> stow_types::error::Result<DependencyClosure> {
+) -> stow_types::error::Result<task::Projection<DependencyClosure>> {
     // Same once-per-task check the build makes: the closure must resolve
     // under the task's pinned release — refuse before the first cargo.
     task::verified_run_toolchain(task).await?;
@@ -161,7 +161,9 @@ pub async fn resolve(
     // set: they are the exact set of units cargo planned to compile.
     let unit_graphs =
         task::phase_unit_graphs(cargo_home, task, &workspace, task::cargo_subcommand()?).await?;
-    task::verify_dependency_context(task, &unit_graphs)?;
+    if let task::Projection::Local(kinds) = task::verify_dependency_context(task, &unit_graphs)? {
+        return Ok(task::Projection::Local(kinds));
+    }
     let (packages, lib_packages, proc_macros) = package_sets(task, &unit_graphs)?;
     let own_shapes = crate::shapes::OwnNodeShapes::from_graphs(task, &unit_graphs)?;
     let dependency_identity = task
@@ -175,13 +177,13 @@ pub async fn resolve(
         packages = packages.len(),
         "resolved publishable dependency closure"
     );
-    Ok(DependencyClosure {
+    Ok(task::Projection::Build(DependencyClosure {
         proc_macros,
         packages,
         lib_packages,
         dependency_identity,
         own_shapes,
-    })
+    }))
 }
 
 /// One phase's units as the closure reads them: which subcommand's graph

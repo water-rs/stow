@@ -1149,13 +1149,6 @@ async fn signed_evidence_is_bound_to_the_run_and_never_a_positive_marker() {
     };
     use stow_types::public_cache::{ExplicitSpelling, UnitInvocation};
 
-    let stack = Stack::new().await;
-    let session = stack.session(&unbounded());
-    let signer = stack.signer();
-    let sign = |reference: String, digest: String| {
-        let signer = &signer;
-        async move { signer.sign_detached(&reference, &digest).await }
-    };
     let rustc = WireRustcVersion::parse(super::RUSTC).unwrap();
     let mut task = BuildTaskPayload {
         task_id: String::new(),
@@ -1185,9 +1178,42 @@ async fn signed_evidence_is_bound_to_the_run_and_never_a_positive_marker() {
         ["d".repeat(64), "e".repeat(64)],
     )
     .unwrap();
+    assert_signed_evidence(&task, proof).await;
+
+    use stow_types::artifact::RustCrateType::{Cdylib, Rlib};
+    task.target = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
+    task.task_id = task
+        .task_node_identity()
+        .task_id(&DependencyIdentity::leaf().unwrap());
+    let linked = GeneratedConflict::from_observation(
+        &task,
+        &full,
+        UnitInvocation::Native,
+        std::collections::BTreeSet::new(),
+        None,
+        stow_types::eligibility::Observation::LinkedOutputs {
+            crate_types: vec![Cdylib, Rlib],
+        },
+    )
+    .unwrap();
+    assert_signed_evidence(&task, linked).await;
+}
+
+async fn assert_signed_evidence(
+    task: &stow_types::api::BuildTaskPayload,
+    proof: stow_types::eligibility::GeneratedConflict,
+) {
+    let rustc = &task.rustc_version;
+    let stack = Stack::new().await;
+    let session = stack.session(&unbounded());
+    let signer = stack.signer();
+    let sign = |reference: String, digest: String| {
+        let signer = &signer;
+        async move { signer.sign_detached(&reference, &digest).await }
+    };
     let records = BuildRecords {
+        rustc_full_version: Some(proof.rustc_full_version.clone()),
         local_build: Some(proof),
-        rustc_full_version: Some(full),
         ..BuildRecords::default()
     };
     let run = BuildRun {
@@ -1196,12 +1222,12 @@ async fn signed_evidence_is_bound_to_the_run_and_never_a_positive_marker() {
     };
     let before = stack.writes();
     assert!(
-        stow_oci::push_records_with(&session, &rustc, "other", run, &records, &sign)
+        stow_oci::push_records_with(&session, rustc, "other", run, &records, &sign)
             .await
             .is_err()
     );
     assert_eq!(before, stack.writes());
-    let pushed = stow_oci::push_records_with(&session, &rustc, &task.task_id, run, &records, &sign)
+    let pushed = stow_oci::push_records_with(&session, rustc, &task.task_id, run, &records, &sign)
         .await
         .unwrap();
     let pulled = stow_oci::pull_records_by_tag(&session, &pushed.tag)

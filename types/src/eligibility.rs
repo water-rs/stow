@@ -32,10 +32,16 @@ pub struct InputInstance {
     pub output_instance: String,
 }
 
-/// What the publisher verified in the files it received.
+/// What the publisher verified from Cargo or from the files it received.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Observation {
+    /// A dispatched library itself requires outputs that cannot all be
+    /// restored. Verified before compilation from the publisher's Cargo graph.
+    LinkedOutputs {
+        /// The complete, sorted crate-type list for this Cargo unit.
+        crate_types: Vec<crate::artifact::RustCrateType>,
+    },
     /// The same generated input changed across captures.
     Divergent {
         /// File digests in check, link order or sorted for a repeated key.
@@ -79,7 +85,9 @@ pub struct GeneratedConflict {
     /// Content bindings of all verified inputs consumed by the task.
     pub inputs: Vec<InputInstance>,
     /// SHA-256 of a generated path or domain-separated archive name.
-    pub path_sha256: String,
+    /// Absent when Cargo's declared outputs alone prove the conflict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_sha256: Option<String>,
     /// The files that establish the conflict.
     pub observation: Observation,
 }
@@ -107,7 +115,7 @@ impl GeneratedConflict {
             rustc_full_version,
             invocation,
             inputs,
-            path_sha256,
+            Some(path_sha256),
             Observation::Divergent {
                 file_sha256,
                 compile_keys,
@@ -124,7 +132,7 @@ impl GeneratedConflict {
         rustc_full_version: &str,
         invocation: UnitInvocation,
         inputs: std::collections::BTreeSet<InputInstance>,
-        path_sha256: String,
+        path_sha256: Option<String>,
         observation: Observation,
     ) -> Result<Self> {
         let graph = task.verified_dependency_graph()?;
@@ -142,6 +150,9 @@ impl GeneratedConflict {
             observation,
         };
         evidence.validate(&task.task_id)?;
+        if !evidence.is_current() {
+            return Err(stow_error!("no current evidence for {}", task.task_id));
+        }
         Ok(evidence)
     }
 
@@ -149,6 +160,7 @@ impl GeneratedConflict {
     #[must_use]
     pub const fn compile_keys(&self) -> &[String] {
         match &self.observation {
+            Observation::LinkedOutputs { .. } => &[],
             Observation::Divergent { compile_keys, .. } => compile_keys,
             Observation::Embedded { compile_key, .. }
             | Observation::Metadata { compile_key, .. } => std::slice::from_ref(compile_key),
@@ -159,6 +171,7 @@ impl GeneratedConflict {
     #[must_use]
     pub const fn file_sha256(&self) -> &[String] {
         match &self.observation {
+            Observation::LinkedOutputs { .. } => &[],
             Observation::Divergent { file_sha256, .. }
             | Observation::Metadata { file_sha256, .. } => file_sha256,
             Observation::Embedded { output_sha256, .. } => std::slice::from_ref(output_sha256),
@@ -217,7 +230,28 @@ impl GeneratedConflict {
                 .iter()
                 .any(|s| s.invocation == self.invocation)
             || self.verifier == 0
-            || !hash(&self.path_sha256)
+            || !match &self.observation {
+                Observation::LinkedOutputs { crate_types } => {
+                    self.path_sha256.is_none()
+                        && self.inputs.is_empty()
+                        && self.invocation
+                            == self
+                                .node
+                                .profile
+                                .effective()
+                                .map_or(native, super::node_profile::EffectiveProfile::invocation)
+                        && !crate_types.is_empty()
+                        && crate_types.windows(2).all(|p| p[0] < p[1])
+                        && !crate_types.iter().any(|k| {
+                            matches!(
+                                k,
+                                crate::artifact::RustCrateType::Bin
+                                    | crate::artifact::RustCrateType::ProcMacro
+                            )
+                        })
+                }
+                _ => self.path_sha256.as_deref().is_some_and(hash),
+            }
             || !self
                 .file_sha256()
                 .iter()
@@ -243,8 +277,18 @@ impl GeneratedConflict {
 
     /// A changed verifier requires another independent observation.
     #[must_use]
-    pub const fn is_current(&self) -> bool {
+    pub fn is_current(&self) -> bool {
         self.verifier == Self::VERIFIER
+            && match &self.observation {
+                Observation::LinkedOutputs { crate_types } => {
+                    !crate::unit_graph::restorable_library_outputs(
+                        crate_types,
+                        self.node.target.as_str(),
+                        &self.node.profile,
+                    )
+                }
+                _ => true,
+            }
     }
 
     /// Only a current proof whose dependencies are still published can
@@ -295,7 +339,7 @@ mod tests {
             spelling: ExplicitSpelling::KeysAsNative,
             invocation: UnitInvocation::Native,
             inputs: vec![input.clone()],
-            path_sha256: "c".repeat(64),
+            path_sha256: Some("c".repeat(64)),
             observation: Observation::Divergent {
                 file_sha256: ["d".repeat(64), "e".repeat(64)],
                 compile_keys: ["1".repeat(64), "2".repeat(64)],
