@@ -617,7 +617,7 @@ pub type NonAdditiveFeatures = std::collections::BTreeMap<
         stow_types::identity::CrateName,
         stow_types::identity::CrateVersion,
     ),
-    BTreeSet<String>,
+    stow_types::non_additive::FeatureEvidence,
 >;
 
 fn substituted_tree(
@@ -630,7 +630,7 @@ fn substituted_tree(
         tasks,
     )
     .expect("resolved repo converts to a submission tree");
-    stow_types::api::SubmissionTree::substitute_contained_sets_with_non_additive(
+    stow_types::api::SubmissionTree::substitute_contained_sets(
         std::slice::from_mut(&mut tree),
         published,
         non_additive,
