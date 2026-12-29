@@ -411,7 +411,7 @@ async fn resolve_scripts(
         pool.run(
             tasks,
             |resolver, runtime, (_, task)| {
-                crate::index_cmd::rebuild::resolve_runner(resolver, runtime, task)
+                crate::index_cmd::rebuild::resolve_scripts(resolver, runtime, task)
                     .map_err(|e| e.to_string())
             },
             |ix, _, result| resolved.push((ix, result)),

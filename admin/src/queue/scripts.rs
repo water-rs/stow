@@ -152,7 +152,7 @@ async fn migrate(
     pool.run(
         &tasks,
         |resolver, runtime, (_, task)| {
-            crate::index_cmd::rebuild::resolve_runner(resolver, runtime, task)
+            crate::index_cmd::rebuild::resolve_scripts(resolver, runtime, task)
                 .map_err(|e| e.to_string())
         },
         |ix, _, result| results.push((ix, result)),
@@ -325,6 +325,94 @@ mod tests {
             explicit_spelling: ExplicitSpelling::KeysAsNative,
             dependencies: deps.to_vec(),
         }
+    }
+
+    #[test]
+    fn pinned_deps_repair_the_stored_owner_without_importing_unrelated_changes() {
+        let mut owner = node("owner", false, &[1, 2, 3]);
+        owner.explicit_spelling = ExplicitSpelling::KeysApart;
+        let mut nodes = vec![
+            owner,
+            node("shared", true, &[4]),
+            node("shared", false, &[4]),
+            node("unrelated", false, &[]),
+            node("common", true, &[]),
+        ];
+        let old = ResolvedTaskGraph::resolve(nodes.clone()).unwrap();
+        nodes[1].dependencies.push(2);
+        let expected = ResolvedTaskGraph::resolve(nodes).unwrap();
+        for owner in [None, Some(node("owner", false, &[1, 2]))] {
+            let current = ResolvedTaskGraph::resolve(
+                vec![
+                    node("shared", false, &[2]),
+                    node("shared", true, &[2, 0]),
+                    node("common", true, &[]),
+                ]
+                .into_iter()
+                .chain(owner)
+                .collect(),
+            )
+            .unwrap();
+            let next = crate::script_context::repin(&old, &current).unwrap();
+            assert_eq!(next, expected);
+            assert_eq!(next.script_pins_to(&old), Some(vec![(1, 2)]));
+            assert_eq!(next.task_id(3), old.task_id(3));
+            assert_eq!(crate::script_context::repin(&next, &current).unwrap(), next);
+        }
+    }
+
+    #[test]
+    fn nested_script_pins_validate_against_the_final_subgraphs() {
+        let mut nodes = vec![
+            node("owner", false, &[1, 2]),
+            node("outer", true, &[3]),
+            node("outer", false, &[4]),
+            node("inner", true, &[]),
+            node("inner", false, &[]),
+        ];
+        let old = ResolvedTaskGraph::resolve(nodes.clone()).unwrap();
+        nodes[1].dependencies.push(2);
+        nodes[3].dependencies.push(4);
+        let current = ResolvedTaskGraph::resolve(nodes).unwrap();
+        let next = crate::script_context::repin(&old, &current).unwrap();
+        assert_eq!(next, current);
+        assert_eq!(next.script_pins_to(&old).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pin_and_absence_require_unambiguous_inputs_on_both_sides() {
+        let mut nodes = vec![
+            node("owner", false, &[1, 2]),
+            node("shared", true, &[3]),
+            node("shared", false, &[4]),
+            node("host-dep", true, &[]),
+            node("dep", false, &[]),
+        ];
+        let old = ResolvedTaskGraph::resolve(nodes.clone()).unwrap();
+        for pinned in [false, true] {
+            if pinned {
+                nodes[1].dependencies.push(2);
+            }
+            for slot in 1..nodes.len() {
+                let mut spelling = nodes.clone();
+                spelling[slot].explicit_spelling = ExplicitSpelling::KeysApart;
+                let mut widened = nodes.clone();
+                widened[slot].identity.features_json =
+                    FeaturesJson::canonicalize(vec!["std".into()]).unwrap();
+                let mut duplicate = nodes.clone();
+                duplicate.push(duplicate[slot].clone());
+                let mut changed = nodes.clone();
+                changed[slot].dependencies.push(nodes.len());
+                changed.push(node("extra", true, &[]));
+                for variant in [spelling, widened, duplicate, changed] {
+                    let current = ResolvedTaskGraph::resolve(variant).unwrap();
+                    assert!(crate::script_context::repin(&old, &current).is_err());
+                }
+            }
+        }
+        nodes.push(nodes[1].clone());
+        let ambiguous = ResolvedTaskGraph::resolve(nodes).unwrap();
+        assert!(crate::script_context::repin(&ambiguous, &old).is_err());
     }
 
     #[test]
