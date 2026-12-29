@@ -527,13 +527,25 @@ fn write_rebuild_wrapper(
 
 /// The old graph supplies package and feature pins only. Cargo must
 /// evaluate target conditions and native sharing on the new runner.
-pub fn resolve_runner(
+fn runner_graph(
+    resolver: &stow_resolver::Resolver,
+    runtime: &tokio::runtime::Handle,
+    task: &BuildTaskPayload,
+) -> Result<ResolvedTaskGraph> {
+    let units = runner_units(resolver, runtime, task)?;
+    stow_resolver::resolved_task_graph(&units, &task.rustc_version, &task.profile)
+        .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))
+}
+
+pub fn resolve_scripts(
     resolver: &stow_resolver::Resolver,
     runtime: &tokio::runtime::Handle,
     task: &BuildTaskPayload,
 ) -> Result<EnqueueRequest> {
-    let units = runner_units(resolver, runtime, task)?;
-    project_runner(&units, task)
+    let old = task.verified_dependency_graph()?;
+    let current = runner_graph(resolver, runtime, task)?;
+    let graph = crate::script_context::repin(&old, &current)?;
+    project_runner(&graph, task)
 }
 
 fn runner_units(
@@ -579,12 +591,7 @@ fn runner_units(
     Ok(output.units)
 }
 
-fn project_runner(
-    units: &[stow_resolver::StowUnit],
-    task: &BuildTaskPayload,
-) -> Result<EnqueueRequest> {
-    let graph = stow_resolver::resolved_task_graph(units, &task.rustc_version, &task.profile)
-        .map_err(|error| stow_error!("resolve {} graph: {error:#}", task.task_id))?;
+fn project_runner(graph: &ResolvedTaskGraph, task: &BuildTaskPayload) -> Result<EnqueueRequest> {
     let expected = task.task_node_identity();
     let ix = graph
         .nodes()
@@ -604,7 +611,7 @@ fn project_runner(
         rustc_version: task.rustc_version.clone(),
         downloads: 0,
         source: EnqueueSource::CrateUpdate,
-        dependency_subgraph: TaskSubgraph::from_resolved(&graph, ix)?,
+        dependency_subgraph: TaskSubgraph::from_resolved(graph, ix)?,
         host_side: task.host_side,
         profile: task.profile.clone(),
         explicit_spelling: graph.nodes()[ix].explicit_spelling,
@@ -618,7 +625,9 @@ fn resolve_changed(tasks: &[BuildTaskPayload], priority: i64) -> Result<Submissi
     pool.run(
         tasks,
         |resolver, runtime, task| {
-            resolve_runner(resolver, runtime, task).map_err(|error| error.to_string())
+            runner_graph(resolver, runtime, task)
+                .and_then(|graph| project_runner(&graph, task))
+                .map_err(|error| error.to_string())
         },
         |ix, _, result| resolved.push((ix, result)),
     )?;
