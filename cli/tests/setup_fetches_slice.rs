@@ -12,9 +12,8 @@
 //! compiles the CLI with.
 //!
 //! The slice's row and bundle come from a real compile: a fill build on
-//! a scratch cache compiles `cfg-if` through the wrapper, and the local
-//! store's entry (`manifest.json`, `oci/`, `files/`) supplies every
-//! identity field and output byte the published row would carry. The
+//! a scratch cache supplies the identity. As in CI, rustc then compiles
+//! the library under its public name, including archive members. The
 //! build under test then uses a *fresh* cache, so the only way `cfg-if`
 //! can serve is through the slice setup fetched.
 
@@ -31,6 +30,7 @@ use std::process::Command;
 
 use base64::Engine as _;
 use build_fixture::write_fixture;
+use sha2::{Digest, Sha256};
 use sigstore::cosign::payload::SimpleSigning;
 use sigstore::crypto::SigningScheme;
 use sigstore::crypto::signing_key::SigStoreKeyPair;
@@ -117,9 +117,8 @@ fn wire_string<T: serde::de::DeserializeOwned>(text: &str) -> T {
         .unwrap_or_else(|error| panic!("decode wire string {text}: {error}"))
 }
 
-/// The unit's recorded output files, in cache order: name, media type,
-/// SHA-256 of the uncompressed bytes.
-fn stored_outputs(cache_dir: &Path, unit: &StoredUnit) -> Vec<ArtifactBundleFile> {
+/// The unit's recorded output filenames and media types in cache order.
+fn stored_outputs(cache_dir: &Path, unit: &StoredUnit) -> Vec<(String, String)> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -136,8 +135,8 @@ fn stored_outputs(cache_dir: &Path, unit: &StoredUnit) -> Vec<ArtifactBundleFile
                 let pool = sqlx::SqlitePool::connect_with(options)
                     .await
                     .expect("open the tier catalog read-only");
-                let rows: Vec<(String, String, String)> = sqlx::query_as(
-                    "SELECT o.file_name, o.media_type, o.sha256 \
+                let rows: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT o.file_name, o.media_type \
                      FROM artifact_cache_outputs o \
                      JOIN artifact_cache_entries e \
                        ON e.rustc_version = o.rustc_version AND e.cache_key = o.cache_key \
@@ -150,18 +149,81 @@ fn stored_outputs(cache_dir: &Path, unit: &StoredUnit) -> Vec<ArtifactBundleFile
                 .expect("the fill build recorded the unit's outputs");
                 pool.close().await;
                 if !rows.is_empty() {
-                    return rows
-                        .into_iter()
-                        .map(|(file_name, media_type, sha256)| ArtifactBundleFile {
-                            file_name,
-                            media_type,
-                            sha256,
-                        })
-                        .collect();
+                    return rows;
                 }
             }
             panic!("the fill build recorded no outputs for {}", unit.crate_name);
         })
+}
+
+/// A local store aliases Cargo's output to its stable name. The bytes
+/// still refer to the original filename, including the debug objects in
+/// the archive. A signed bundle must be compiled with the stable name.
+fn public_library(
+    dir: &Path,
+    cargo_home: &Path,
+    home: &Path,
+    unit: &StoredUnit,
+    cache: &Path,
+) -> (Vec<ArtifactBundleFile>, Vec<Vec<u8>>) {
+    let outputs = stored_outputs(cache, unit);
+    let target = dir.join("publish-target");
+    let mut cargo = support::cargo_command(home);
+    cargo.arg("rustc");
+    if outputs
+        .iter()
+        .all(|(_, media)| media == stow_types::bundle::STOW_RMETA_MEDIA_TYPE)
+    {
+        cargo.args(["--profile", "check"]);
+    }
+    let compiled = cargo
+        .current_dir(dir)
+        .env("CARGO_HOME", cargo_home)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_BUILD_BUILD_DIR", &target)
+        .env("CARGO_INCREMENTAL", "0")
+        .args([
+            "--locked",
+            "--offline",
+            "--lib",
+            "-p",
+            &unit.crate_name,
+            "--",
+        ])
+        .arg(format!("-Cmetadata={}", unit.c_metadata))
+        .arg(format!("-Cextra-filename=-{}", unit.c_metadata))
+        .output()
+        .expect("compile public library");
+    assert!(
+        compiled.status.success(),
+        "public compilation failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let (filename, _) = outputs.first().expect("library outputs");
+    let mut matches = walkdir::WalkDir::new(&target)
+        .into_iter()
+        .map(|entry| entry.expect("walk public build"))
+        .filter(|entry| entry.file_name() == filename.as_str());
+    let output = matches.next().expect("stable compiler output");
+    assert!(matches.next().is_none(), "ambiguous public output");
+    let deps = output.path().parent().expect("output directory");
+    outputs
+        .into_iter()
+        .map(|(file_name, media_type)| {
+            let path = deps.join(&file_name);
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            let sha256 = hex::encode(Sha256::digest(&bytes));
+            (
+                ArtifactBundleFile {
+                    file_name,
+                    media_type,
+                    sha256,
+                },
+                bytes,
+            )
+        })
+        .unzip()
 }
 
 /// The local store's entry directory for `relative_dir` — wherever the
@@ -395,7 +457,7 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
 
     // Fill: an all-miss build on a scratch cache compiles `cfg-if`
     // through the wrapper, which stores the artifact bundle locally —
-    // the signed row's identity and bytes in test-readable form.
+    // the signed row's identity and output names in test-readable form.
     let home = dir.path().join("stow-home");
     let fill = plain_build(
         dir.path(),
@@ -415,8 +477,13 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
 
     let unit = stored_unit(fill_cache.path(), "cfg-if");
     let entry = entry_dir(fill_cache.path(), &unit.relative_dir);
-    let outputs = stored_outputs(fill_cache.path(), &unit);
-    assert!(!outputs.is_empty(), "the fill build stored no output files");
+    let (outputs, raw) = public_library(
+        dir.path(),
+        cargo_home.path(),
+        &home,
+        &unit,
+        fill_cache.path(),
+    );
     let wire_rustc = WireRustcVersion::parse(&unit.rustc_version).expect("rustc version");
     let repository = cache_repository(&wire_rustc);
     let oci_reference = repository.reference("test.bundle");
@@ -449,13 +516,6 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
     };
     let oci_config_bytes = serde_json::to_vec(&config).expect("config bytes");
     let oci_config_digest = sha256_digest(&oci_config_bytes);
-    let raw: Vec<Vec<u8>> = outputs
-        .iter()
-        .map(|file| {
-            std::fs::read(entry.join("files").join(&file.file_name))
-                .unwrap_or_else(|error| panic!("read output {}: {error}", file.file_name))
-        })
-        .collect();
     let named: Vec<(&str, &[u8])> = outputs
         .iter()
         .zip(&raw)
@@ -760,12 +820,13 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             String::from_utf8_lossy(&oc_fill.stderr)
         );
         let oc_unit = stored_unit(oc_fill_cache.path(), "once_cell");
-        let oc_entry = entry_dir(oc_fill_cache.path(), &oc_unit.relative_dir);
-        let oc_outputs = stored_outputs(oc_fill_cache.path(), &oc_unit);
-        let oc_raw: Vec<Vec<u8>> = oc_outputs
-            .iter()
-            .map(|f| std::fs::read(oc_entry.join("files").join(&f.file_name)).expect("read oc out"))
-            .collect();
+        let (oc_outputs, oc_raw) = public_library(
+            oc_fill_dir.path(),
+            cargo_home.path(),
+            &home,
+            &oc_unit,
+            oc_fill_cache.path(),
+        );
         let oc_named: Vec<(&str, &[u8])> = oc_outputs
             .iter()
             .zip(&oc_raw)
