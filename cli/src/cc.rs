@@ -5883,9 +5883,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{DepfileMode, DepfileTarget, ParsedCcInvocation};
-    #[cfg(unix)]
     use crate::config::{StowConfig, VerifyMode};
-    #[cfg(unix)]
     use crate::state_db::CacheTier;
 
     fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
@@ -5946,7 +5944,6 @@ mod tests {
         std::fs::remove_file(output).expect("clean the build output");
     }
 
-    #[cfg(unix)]
     fn test_config(cache_dir: PathBuf) -> StowConfig {
         StowConfig {
             cache: crate::config::CacheLayers::default(),
