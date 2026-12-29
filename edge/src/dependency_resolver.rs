@@ -313,7 +313,7 @@ fn node_contexts(
                 version: entry.version.clone(),
             },
             host_side: entry.host_side,
-            profile: entry.profile,
+            profile: entry.profile.clone(),
         };
         let features_json = exact_graph.feature_json_by_key.get(&key).ok_or_else(|| {
             ResolverError::Invariant(format!(
@@ -328,7 +328,7 @@ fn node_contexts(
             target: node_target(&key, target_typed),
             rustc_version: rustc_version_typed.clone(),
             host_side: entry.host_side,
-            profile: entry.profile,
+            profile: entry.profile.clone(),
         });
     }
     let digest_entries = expanded_entries
@@ -351,7 +351,7 @@ fn node_contexts(
                 version: entry.version.clone(),
             },
             host_side: entry.host_side,
-            profile: entry.profile,
+            profile: entry.profile.clone(),
         };
         if context_by_key
             .insert(
@@ -426,7 +426,7 @@ fn build_enqueue_requests(
             dependency_subgraph: context.subgraph.clone(),
             preserve_lockfile: false,
             host_side: node_key.host_side,
-            profile: node_key.profile,
+            profile: node_key.profile.clone(),
             explicit_spelling: context.explicit_spelling,
         };
         // The subgraph already resolved when the node's context was
@@ -575,7 +575,7 @@ fn exact_graph_from_request(
                 version: entry.version.clone(),
             },
             host_side: entry.host_side,
-            profile: entry.profile,
+            profile: entry.profile.clone(),
         };
         let features = normalize_feature_set(entry.features.clone())?;
         let features_json = serialize_feature_set(&features)?;
@@ -597,7 +597,7 @@ fn exact_graph_from_request(
                     version: dependency.version.clone(),
                 },
                 host_side: dependency.host_side,
-                profile: dependency.profile,
+                profile: dependency.profile.clone(),
             })
             .collect::<BTreeSet<_>>();
         dependency_keys_by_key.insert(key, dependency_keys);

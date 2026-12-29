@@ -47,6 +47,7 @@ mod edges;
 mod index;
 mod node;
 mod occupancy;
+mod profiles;
 mod published;
 mod snapshot;
 mod sparse;
@@ -115,6 +116,30 @@ fn node_published_mask(host_side: bool, target: &str, explicit: ExplicitSpelling
         mask |= shape_bit(shape);
     }
     mask
+}
+
+/// Configured nodes have one exact invocation, irrespective of which
+/// other spellings a default node would cover at the same target.
+fn configured_mask(host: bool, profile: &NodeProfile) -> Option<u8> {
+    use stow_types::public_cache::{UnitKind, UnitSide};
+    let invocation = profile.effective()?.invocation();
+    let linked = UnitShape {
+        side: if host {
+            UnitSide::Host
+        } else {
+            UnitSide::Target
+        },
+        invocation,
+        kind: UnitKind::Linked,
+    };
+    let mut mask = shape_bit(linked);
+    if !host {
+        mask |= shape_bit(UnitShape {
+            kind: UnitKind::Unlinked,
+            ..linked
+        });
+    }
+    Some(mask)
 }
 
 /// The 16-byte key a task id keys the published-shape map by: the
@@ -285,8 +310,8 @@ impl TargetInfo {
 /// time and never re-keys the queue (stow#1012).
 type ReadyClasses = BTreeMap<ReadyClass, BTreeSet<(i64, u32)>>;
 
-/// The key of one ready queue: `(operand, profile)`.
-type ReadyClass = (i64, NodeProfile);
+/// The key of one ready queue: `(operand, release)`. Custom profiles inherit the base weight.
+type ReadyClass = (i64, bool);
 
 type Candidate = ((i128, std::cmp::Reverse<i64>, std::cmp::Reverse<u32>), u32);
 
@@ -493,6 +518,7 @@ struct EnterpriseOccupancyState {
 pub struct Graph {
     /// Crate names, versions and feature lists, each stored once.
     intern: Interner,
+    profiles: profiles::Profiles,
     /// Every target triple the graph holds a node for; a node's
     /// `target` byte indexes it.
     targets: Vec<TargetInfo>,
@@ -906,7 +932,7 @@ fn minted_id(sub: &SubmissionNode) -> String {
         rustc_version: sub.rustc_version.as_str(),
         dependency_identity: sub.dependency_identity.as_str(),
         host_side: sub.host_side,
-        profile: sub.profile,
+        profile: sub.profile.clone(),
     })
 }
 
@@ -920,6 +946,7 @@ struct NewNode<'a> {
     crate_name: &'a str,
     version: &'a str,
     features: &'a str,
+    profile: &'a NodeProfile,
     target: &'a str,
     rustc: &'a str,
     keys: IdKeys,
@@ -935,6 +962,17 @@ const OPERATOR_CANCELLATION: &str = "cancelled by operator";
 impl Graph {
     fn node(&self, ix: u32) -> &Node {
         &self.nodes[ix as usize]
+    }
+
+    fn profile(&self, ix: u32) -> NodeProfile {
+        let flags = self.node(ix).flags;
+        if flags.configured() {
+            self.profiles.at(ix).clone()
+        } else if flags.release() {
+            NodeProfile::Release
+        } else {
+            NodeProfile::Dev
+        }
     }
 
     fn node_mut(&mut self, ix: u32) -> &mut Node {
@@ -1033,7 +1071,7 @@ impl Graph {
 
     /// The rank class a node queues under.
     fn ready_class_of(&self, ix: u32) -> ReadyClass {
-        (self.operand_of(ix), self.node(ix).flags.profile())
+        (self.operand_of(ix), self.node(ix).flags.release())
     }
 
     /// The claim rank of a node of `(operand, profile)` first requested
@@ -1042,7 +1080,7 @@ impl Graph {
     /// dev profile's is the whole scale, the release profile's is the
     /// operator's multiplier (stow#1012) — so every rank carries the
     /// same constant factor and dev ranks order as `operand × waited`.
-    fn rank_of_class(&self, operand: i64, profile: NodeProfile, first: i64, now: i64) -> i128 {
+    fn rank_of_class(&self, operand: i64, profile: bool, first: i64, now: i64) -> i128 {
         i128::from(operand)
             * i128::from(queue::profile_weight(
                 profile,
@@ -1406,6 +1444,10 @@ impl Graph {
     /// This node's own required published shapes.
     fn own_mask(&self, ix: u32) -> u8 {
         let node = self.node(ix);
+        if node.flags.configured() {
+            return configured_mask(node.flags.host(), self.profiles.at(ix))
+                .expect("configured profile");
+        }
         self.targets[usize::from(node.target)].own_masks[usize::from(node.flags.host())]
             [usize::from(node.flags.explicit())]
     }
@@ -1469,7 +1511,7 @@ impl Graph {
             rustc_version: &self.rustcs[usize::from(node.rustc)],
             dependency_identity: &hex::encode(digest),
             host_side: node.flags.host(),
-            profile: node.flags.profile(),
+            profile: self.profile(ix),
         }))
     }
 
@@ -1516,6 +1558,7 @@ impl Graph {
         let crate_name = self.intern.intern(new.crate_name);
         let version = self.intern.intern(new.version);
         let features = self.intern.intern(new.features);
+        self.profiles.insert(ix, new.profile, &mut self.intern);
         let target = self.target_id(new.target)?;
         let rustc = self.rustc_id(new.rustc)?;
         let status = if new.state.is_some() {
@@ -1656,7 +1699,8 @@ impl Graph {
             write += 1;
         }
         self.nodes.truncate(write);
-        self.intern.compact(&mut self.nodes);
+        self.profiles.retain_nodes(&remap, GONE);
+        self.intern.compact(&mut self.nodes, &mut self.profiles);
         self.priorities = priorities;
         for ready in [&mut self.ready, &mut self.ready_macos] {
             *ready = std::mem::take(ready)
@@ -1912,6 +1956,7 @@ impl Graph {
 
     fn strengthens(&self, ix: u32, sub: &SubmissionNode) -> bool {
         !sub.host_side
+            && !self.node(ix).flags.configured()
             && !self.node(ix).flags.explicit()
             && sub.explicit_spelling == ExplicitSpelling::KeysApart
     }
@@ -2164,8 +2209,10 @@ impl Graph {
             self.slice_lookup(sub.target.as_str(), sub.rustc_version.as_str())
         })?;
         let target = self.target_id(sub.target.as_str())?;
-        let own = self.targets[usize::from(target)].own_masks[usize::from(sub.host_side)]
-            [usize::from(explicit)];
+        let own = configured_mask(sub.host_side, &sub.profile).unwrap_or_else(|| {
+            self.targets[usize::from(target)].own_masks[usize::from(sub.host_side)]
+                [usize::from(explicit)]
+        });
         let state = (servable(published) & own != own)
             .then(|| State::new(now, now, self.priorities.intern(priority), sub.downloads));
         self.insert_node(&NewNode {
@@ -2173,6 +2220,7 @@ impl Graph {
             crate_name: sub.crate_name.as_str(),
             version: &sub.version.to_string(),
             features: &sub.features_json.raw(),
+            profile: &sub.profile,
             target: sub.target.as_str(),
             rustc: sub.rustc_version.as_str(),
             keys,
@@ -2181,7 +2229,7 @@ impl Graph {
                 explicit,
                 sub.preserve_lockfile,
                 lane,
-                sub.profile,
+                &sub.profile,
             ),
             state,
         })
@@ -2714,7 +2762,7 @@ impl Graph {
             rustc_version: rustc,
             dependency_identity: row.dependency_identity.as_str(),
             host_side: row.unit_shape.side == stow_types::public_cache::UnitSide::Host,
-            profile: row.node_profile,
+            profile: row.node_profile.clone(),
         });
         (
             IdKeys::of(&task_id),
@@ -3061,13 +3109,13 @@ impl Graph {
                     node.features,
                     node.target,
                     node.rustc,
-                    node.flags.profile(),
+                    self.profile(u32::try_from(at).expect("node indexes fit u32")),
                 )
             },
             |at| self.nodes[at].flags.host(),
             |at| {
-                let profile = self.nodes[at].flags.profile();
-                profile.host_can_share_target(profile)
+                let profile = self.profile(u32::try_from(at).expect("node indexes fit u32"));
+                profile.host_can_share_target(&profile)
             },
             |at, stack| {
                 let at = u32::try_from(at).expect("arena indexes fit u32");
@@ -4060,10 +4108,7 @@ impl Graph {
             }
             if hosts.iter().any(|&(h, key)| {
                 targets.get(&key).is_some_and(|&t| {
-                    self.node(h)
-                        .flags
-                        .profile()
-                        .host_can_share_target(self.node(t).flags.profile())
+                    self.profile(h).host_can_share_target(&self.profile(t))
                         && !self.deps_of(h).any(|i| i == t)
                 })
             }) {
@@ -4389,7 +4434,7 @@ impl Graph {
                 version: identity.version,
                 features_json: identity.features_json,
                 host_side: node.flags.host(),
-                profile: node.flags.profile(),
+                profile: self.profile(dep),
                 keys_apart: node.flags.explicit(),
                 deps: self.deps_of(dep).map(|child| seen[&child]).collect(),
             });
@@ -4406,7 +4451,7 @@ impl Graph {
             rustc_version: identity.rustc_version,
             preserve_lockfile: node.flags.preserve(),
             host_side: node.flags.host(),
-            profile: node.flags.profile(),
+            profile: self.profile(ix),
             explicit_spelling: node.flags.spelling(),
             dependency_subgraph: TaskSubgraph { root_deps, nodes },
         })
@@ -5438,6 +5483,7 @@ impl Graph {
     #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.intern.heap_bytes()
+            + self.profiles.bytes()
             + self.priorities.heap_bytes()
             + self.ids.heap_bytes()
             + self.idents.heap_bytes()
@@ -7472,6 +7518,107 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn configured_profiles_keep_their_ids_weights_and_shapes_across_compaction_and_reload() {
+        use stow_types::node_profile::{
+            CompilerFlag, DeploymentTargets, NodeProfile, UnitSettings,
+        };
+        use stow_types::platform::{PanicStrategy, Profile, StripLevel};
+        use stow_types::public_cache::UnitInvocation;
+
+        let mut graph = Graph::default();
+        let mut insert = |name: &str, invocation: UnitInvocation, release: bool, units: u32| {
+            let mut tree = single(name, SubmissionSource::CacheMiss);
+            let node = &mut tree.nodes[0];
+            let options = UnitSettings {
+                profile: Profile {
+                    opt_level: if release { "3".into() } else { "0".into() },
+                    debuginfo: 1,
+                    debug_assertions: !release,
+                    overflow_checks: !release,
+                    panic: PanicStrategy::Unwind,
+                    strip: StripLevel::None,
+                },
+                codegen_units: std::num::NonZeroU32::new(units),
+                split_debuginfo: None,
+                rustflags: vec![CompilerFlag::Cfg(
+                    "custom_build".to_owned().try_into().unwrap(),
+                )],
+                deployment: stow_types::node_profile::DeploymentTargets::EMPTY,
+            };
+            let plain = NodeProfile::from_units(
+                release,
+                false,
+                invocation,
+                options.clone(),
+                Some(options.clone()),
+            )
+            .unwrap();
+            let mut options = options;
+            let key = DeploymentTargets::NAMES[0];
+            let version = "12.0";
+            options.deployment =
+                DeploymentTargets::read(|name| (name == key).then(|| Some(version.to_owned())))
+                    .unwrap();
+            node.profile =
+                NodeProfile::from_units(release, false, invocation, options.clone(), Some(options))
+                    .unwrap();
+            let env =
+                super::occupancy::map_bytes::<Box<str>, Box<str>>(1) + key.len() + version.len();
+            assert_eq!(
+                super::profiles::settings_bytes(node.profile.effective().unwrap()),
+                super::profiles::settings_bytes(plain.effective().unwrap()) + 2 * env
+            );
+            node.task_id = minted_id(node);
+            graph.merge(&tree, 0).unwrap();
+            tree.nodes.pop().unwrap()
+        };
+        let retired = insert("retired", UnitInvocation::Native, false, 4);
+        let native = insert("kept", UnitInvocation::Native, false, 16);
+        let another = insert("other", UnitInvocation::Native, false, 16);
+        let explicit = insert("kept", UnitInvocation::Target, false, 16);
+        let release = insert("kept", UnitInvocation::Native, true, 16);
+        assert_ne!(native.task_id, explicit.task_id);
+        assert_ne!(native.task_id, release.task_id);
+        let at = graph.node_ix(&native.task_id).unwrap();
+        assert_eq!(
+            graph.profiles.id(at),
+            graph.profiles.id(graph.node_ix(&another.task_id).unwrap())
+        );
+        let memory = graph.profiles.bytes();
+        let distinct = [&retired, &native, &explicit, &release];
+        let expected = super::profiles::table_bytes(distinct.len() + 1, distinct.len())
+            + distinct
+                .into_iter()
+                .map(|node| super::profiles::settings_bytes(node.profile.effective().unwrap()))
+                .sum::<usize>();
+        assert_eq!(memory, expected);
+        graph = round_trip(&graph);
+        assert_eq!(graph.profiles.bytes(), memory);
+        graph.publish(graph.node_ix(&retired.task_id).unwrap());
+        graph.compact();
+        graph = round_trip(&graph);
+        assert!(graph.profiles.bytes() < memory);
+        for node in [&native, &another, &explicit, &release] {
+            let ix = graph.node_ix(&node.task_id).unwrap();
+            assert_eq!(
+                graph.task_payload(ix, &node.task_id).unwrap().profile,
+                node.profile
+            );
+            assert_eq!(graph.ready_class_of(ix).1, node.profile.is_release());
+            let shapes = node.profile.required_shapes(
+                false,
+                UnitInvocation::Native,
+                stow_types::public_cache::ExplicitSpelling::KeysApart,
+            );
+            let mask = shapes
+                .into_iter()
+                .fold(0, |mask, shape| mask | super::shape_bit(shape));
+            assert_eq!(graph.own_mask(ix), mask);
+            assert_eq!(graph.own_mask(ix).count_ones(), 2);
+        }
+    }
+
+    #[test]
     fn a_node_keeps_its_profile_in_its_id_and_payload() {
         let mut graph = Graph::default();
         let dev = sub("a");
@@ -7660,7 +7807,7 @@ pub(super) mod tests {
                     kind,
                 },
                 dependency_identity: node.dependency_identity.clone(),
-                node_profile: node.profile,
+                node_profile: node.profile.clone(),
             })
         };
         let mut polyval = sub("polyval");
@@ -7925,7 +8072,7 @@ pub(super) mod tests {
                     kind,
                 },
                 dependency_identity: node.dependency_identity.clone(),
-                node_profile: node.profile,
+                node_profile: node.profile.clone(),
             })
         };
         // A target-side node publishes its invocation's check and build
@@ -8078,7 +8225,7 @@ pub(super) mod tests {
                     kind,
                 },
                 dependency_identity: node.dependency_identity.clone(),
-                node_profile: node.profile,
+                node_profile: node.profile.clone(),
             })
         };
         let published: Vec<_> = [&proc_macro2_host, &clap_derive, &proc_macro2, &quote]
@@ -8252,14 +8399,14 @@ pub(super) mod tests {
             rustc_version: node.rustc_version.clone(),
             preserve_lockfile: false,
             host_side: false,
-            profile: node.profile,
+            profile: node.profile.clone(),
             explicit_spelling: node.explicit_spelling,
             dependency_subgraph: stow_types::api::TaskSubgraph::default(),
         };
         let mut row = published_row(node.crate_name.as_str(), UnitKind::Linked);
         row.version = node.version.clone();
         row.features_json = node.features_json.clone();
-        row.node_profile = node.profile;
+        row.node_profile = node.profile.clone();
         row.dependency_identity = node.dependency_identity.clone();
         row.local_build = Some(Box::new(stow_types::eligibility::LocalEvidence::Conflict(
             stow_types::eligibility::GeneratedConflict::observed(

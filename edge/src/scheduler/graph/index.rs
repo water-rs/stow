@@ -229,9 +229,14 @@ impl Interner {
     /// Drop strings whose last owner left the arena. The lookup table
     /// already has a slot per old ID. Use it for the remap until the
     /// retained strings have their new offsets and rebuild it in place.
-    pub(super) fn compact(&mut self, nodes: &mut super::Arena<super::Node>) {
+    pub(super) fn compact(
+        &mut self,
+        nodes: &mut super::Arena<super::Node>,
+        profiles: &mut super::profiles::Profiles,
+    ) {
         let remap = &mut self.table.slots[..self.ends.len()];
         remap.fill(EMPTY);
+        profiles.mark_strings(remap);
         for node in &*nodes {
             for id in [node.crate_name, node.version, node.features] {
                 remap[id as usize] = 0;
@@ -258,6 +263,7 @@ impl Interner {
         bytes.truncate(write as usize);
         self.text = String::from_utf8(bytes).expect("compaction copies whole strings");
         self.ends.truncate(kept);
+        profiles.remap_strings(remap);
         for node in nodes {
             node.crate_name = remap[node.crate_name as usize];
             node.version = remap[node.version as usize];

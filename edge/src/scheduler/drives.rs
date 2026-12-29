@@ -1591,7 +1591,7 @@ fn refusal_node(
             rustc_version: node.rustc_version.as_str(),
             dependency_identity: node.dependency_identity.as_str(),
             host_side: node.host_side,
-            profile: node.profile,
+            profile: node.profile.clone(),
         });
     Ok(node)
 }
@@ -1636,7 +1636,7 @@ fn refusal_slice(nodes: &RefusalNodes, retire: bool) -> Result<PublishedSlice, S
                     version: node.version.clone(),
                     features_json: node.features_json.clone(),
                     unit_shape,
-                    node_profile: node.profile,
+                    node_profile: node.profile.clone(),
                 })
         })
         .collect();

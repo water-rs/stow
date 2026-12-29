@@ -116,14 +116,13 @@ impl Flags {
     const LANE_SHIFT: u8 = 4;
     const LANE_MASK: u8 = 0b11 << Self::LANE_SHIFT;
     const PROFILE_SHIFT: u8 = 6;
-    const PROFILE_MASK: u8 = 0b11 << Self::PROFILE_SHIFT;
 
-    pub(super) const fn new(
+    pub(super) fn new(
         host: bool,
         explicit: bool,
         preserve: bool,
         lane: Lane,
-        profile: NodeProfile,
+        profile: &NodeProfile,
     ) -> Self {
         let mut flags = Self(lane.bits() << Self::LANE_SHIFT);
         flags.0 |= profile.ordinal() << Self::PROFILE_SHIFT;
@@ -169,16 +168,12 @@ impl Flags {
         self.has(Self::PRESERVE)
     }
 
-    /// The node's named profile.
-    ///
-    /// # Panics
-    /// When the stored ordinal names no defined profile — the byte is
-    /// written only from a [`NodeProfile`].
-    pub(super) const fn profile(self) -> NodeProfile {
-        match NodeProfile::from_ordinal((self.0 & Self::PROFILE_MASK) >> Self::PROFILE_SHIFT) {
-            Some(profile) => profile,
-            None => panic!("node flags carry a profile ordinal no profile is defined for"),
-        }
+    pub(super) const fn release(self) -> bool {
+        self.has(1 << Self::PROFILE_SHIFT)
+    }
+
+    pub(super) const fn configured(self) -> bool {
+        self.has(2 << Self::PROFILE_SHIFT)
     }
 
     pub(super) const fn blocked(self) -> bool {
