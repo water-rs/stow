@@ -46,8 +46,17 @@ fn main() {
         .arg("-G")
         .arg(name)
         .args(["-A", "ARM64", "-Thost=x64"]);
-    run(&mut configure);
-    run(&mut configure);
+    for pass in 1..=2 {
+        let output = configure.output().expect("run CMake");
+        if !output.status.success() {
+            // CMake reports only that the compiler could not be found.
+            // The actual compiler identification project's build failure
+            // is in the scratch tree, which the test removes on exit.
+            let log = fs::read_to_string(build.join("CMakeFiles/CMakeConfigureLog.yaml"))
+                .unwrap_or_else(|error| format!("read configure log: {error}"));
+            panic!("CMake configure pass {pass} failed: {output:?}\n{log}");
+        }
+    }
     run(Command::new("cmake")
         .arg("--build")
         .arg(&build)
