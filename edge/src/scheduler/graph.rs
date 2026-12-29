@@ -4124,9 +4124,10 @@ impl Graph {
                 continue;
             }
             let mut seen = BTreeSet::new();
-            let mut targets = HashMap::new();
+            let mut targets = BTreeSet::new();
             let mut hosts = Vec::new();
-            let mut stack = vec![ix];
+            let mut stack: Vec<_> = self.deps_of(ix).collect();
+            visits += 1;
             while let Some(i) = stack.pop() {
                 if !seen.insert(i) {
                     continue;
@@ -4143,12 +4144,13 @@ impl Graph {
                 if node.flags.host() {
                     hosts.push((i, key));
                 } else {
-                    targets.insert(key, i);
+                    // The same package can occur under multiple profiles.
+                    targets.insert((key, i));
                 }
                 stack.extend(self.deps_of(i));
             }
             if hosts.iter().any(|&(h, key)| {
-                targets.get(&key).is_some_and(|&t| {
+                targets.range((key, 0)..=(key, u32::MAX)).any(|&(_, t)| {
                     self.profile(h).host_can_share_target(&self.profile(t))
                         && !self.deps_of(h).any(|i| i == t)
                 })
