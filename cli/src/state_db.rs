@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -640,8 +639,8 @@ async fn connect_db_at(
             .wrap_err_with(|| format!("create state db parent {}", parent.display()))?;
     }
 
-    let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-        .wrap_err_with(|| format!("build sqlite connect options for {}", path.display()))?
+    let options = SqliteConnectOptions::new()
+        .filename(path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
@@ -651,9 +650,7 @@ async fn connect_db_at(
     let write = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .after_connect(|connection, _| Box::pin(keep_wal_on_close(connection)))
-        .connect_with(options)
-        .await
-        .wrap_err_with(|| format!("open state db {}", path.display()))?;
+        .connect_lazy_with(options);
     if let Err(error) = ensure_schema(&write, path, schema_sql).await {
         // A dropped pool closes its connection in the background, and
         // until it does Windows refuses to delete the file `stow clean`
@@ -662,8 +659,8 @@ async fn connect_db_at(
         return Err(error);
     }
 
-    let read_options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-        .wrap_err_with(|| format!("build sqlite read connect options for {}", path.display()))?
+    let read_options = SqliteConnectOptions::new()
+        .filename(path)
         .create_if_missing(false)
         .read_only(true)
         .busy_timeout(SQLITE_BUSY_TIMEOUT);
@@ -677,6 +674,31 @@ async fn connect_db_at(
     Ok(DbPools { write, read })
 }
 
+/// The first read also opens the writer and switches a new file to WAL.
+/// Concurrent openers can both hold a shared lock. SQLite returns `SQLITE_BUSY`
+/// immediately on upgrade to avoid deadlock, without invoking its busy handler.
+/// Retry only this read, before any schema transaction or caller's write.
+async fn open_and_read_stamp(pool: &SqlitePool) -> Result<i32, sqlx::Error> {
+    tokio::time::timeout(SQLITE_BUSY_TIMEOUT, async {
+        // Start at the first delay of SQLite's default busy handler.
+        let mut delay = Duration::from_millis(1);
+        loop {
+            match sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(pool)
+                .await
+            {
+                Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("5") => {
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)?
+}
+
 /// Accepts a database stamped with `schema_sql`'s identity, creates the
 /// schema in an empty one, and refuses anything else.
 async fn ensure_schema(
@@ -685,10 +707,12 @@ async fn ensure_schema(
     schema_sql: &'static str,
 ) -> stow_types::error::Result<()> {
     let expected = schema_identity_of(schema_sql);
-    let stamped: i32 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(pool)
-        .await
-        .wrap_err_with(|| format!("read schema identity of {}", path.display()))?;
+    let stamped = open_and_read_stamp(pool).await.wrap_err_with(|| {
+        format!(
+            "open state db and read schema identity of {}",
+            path.display()
+        )
+    })?;
     if stamped == expected {
         return Ok(());
     }
@@ -1248,25 +1272,18 @@ mod schema_tests {
             .expect("reopen the stamped database");
     }
 
-    /// Openers racing on an empty database: every open succeeds, one of
-    /// them creates the schema, the rest read its stamp. The file is
-    /// switched to WAL first — the journal-mode switch is the file's
-    /// own first write and is not what this covers.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// Race the first WAL switch as well as the schema transaction.
+    #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_opens_of_an_empty_database_create_it_once() {
         let cache_dir = tempfile::tempdir().expect("temp dir");
-        let path = state_db_path(cache_dir.path());
-        let empty = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
-            .await
-            .expect("create the empty file");
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(&empty)
-            .await
-            .expect("switch the empty file to WAL");
-        empty.close().await;
         let opens = (0..8).map(|_| connect(cache_dir.path()));
         for pool in futures_util::future::join_all(opens).await {
             let pool = pool.expect("every concurrent open succeeds");
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&pool)
+                .await
+                .expect("read the journal mode");
+            assert_eq!(mode, "wal");
             let stamped: i32 = sqlx::query_scalar("PRAGMA user_version")
                 .fetch_one(&pool)
                 .await
@@ -1274,6 +1291,23 @@ mod schema_tests {
             assert_eq!(stamped, schema_identity());
             pool.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn both_pools_keep_percent_escapes_in_the_cache_path_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache%20one");
+        let db = super::StateDb::default();
+        let pools = db.host_pools(&cache).await.unwrap();
+        assert!(state_db_path(&cache).is_file());
+        for pool in [&pools.write, &pools.read] {
+            let stamp: i32 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(stamp, schema_identity());
+        }
+        db.close().await;
     }
 
     #[tokio::test]

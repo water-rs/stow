@@ -462,7 +462,8 @@ pub async fn record_profile_divergence(
     wanted: &str,
 ) -> stow_types::error::Result<()> {
     let connection = config.state_db_pool().await?;
-    let previous = read_profile_divergence(config).await?;
+    let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let previous = load_profile_divergence(&mut *tx).await?;
     let divergence = ProfileDivergence {
         cached: cached.to_owned(),
         wanted: wanted.to_owned(),
@@ -475,8 +476,9 @@ pub async fn record_profile_divergence(
     )
     .bind(PROFILE_DIVERGENCE_KEY)
     .bind(value)
-    .execute(&connection)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -485,9 +487,15 @@ pub async fn read_profile_divergence(
     config: &StowConfig,
 ) -> stow_types::error::Result<Option<ProfileDivergence>> {
     let connection = config.state_db_read_pool().await?;
+    load_profile_divergence(&connection).await
+}
+
+async fn load_profile_divergence<'a>(
+    connection: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
+) -> stow_types::error::Result<Option<ProfileDivergence>> {
     let row = sqlx::query_as::<_, (String,)>("SELECT value FROM metadata_values WHERE key = ?")
         .bind(PROFILE_DIVERGENCE_KEY)
-        .fetch_optional(&connection)
+        .fetch_optional(connection)
         .await?;
     let Some((value,)) = row else {
         return Ok(None);
@@ -1112,6 +1120,27 @@ mod tests {
             assert_eq!(stats.bytes_served, 1600);
             assert_eq!(stats.bytes_downloaded, 1600);
         });
+    }
+
+    #[tokio::test]
+    async fn independent_writers_count_both_profile_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = test_config(dir.path().to_owned());
+        let second = test_config(dir.path().to_owned());
+        tokio::try_join!(
+            super::record_profile_divergence(&first, "debug=0", "debug=1"),
+            super::record_profile_divergence(&second, "debug=1", "debug=2"),
+        )
+        .unwrap();
+        let result = super::read_profile_divergence(&first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.seen, 2);
+        assert!(matches!(
+            (result.cached.as_str(), result.wanted.as_str()),
+            ("debug=0", "debug=1") | ("debug=1", "debug=2")
+        ));
     }
 
     #[test]
