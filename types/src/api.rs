@@ -4481,6 +4481,44 @@ mod tests {
         assert!(error.to_string().contains("dependency subtree"), "{error}");
     }
 
+    fn substitute_additive_sets(
+        trees: &mut [crate::api::SubmissionTree],
+        published: &[crate::api::PublishedIndexSlice],
+    ) -> crate::error::Result<()> {
+        let evidence = trees
+            .iter()
+            .flat_map(|tree| &tree.nodes)
+            .map(|node| {
+                (
+                    (node.crate_name.clone(), node.version.clone()),
+                    std::collections::BTreeSet::new().into(),
+                )
+            })
+            .collect();
+        crate::api::SubmissionTree::substitute_contained_sets(trees, published, &evidence)
+    }
+
+    #[test]
+    fn missing_package_evidence_keeps_an_exact_submission() {
+        let mut trees = vec![
+            tree(vec![submission_node("dep", &["a"], &[], "dep-1.0.0-a")]),
+            tree(vec![submission_node(
+                "dep",
+                &["a", "b"],
+                &[],
+                "dep-1.0.0-ab",
+            )]),
+        ];
+        crate::api::SubmissionTree::substitute_contained_sets(
+            &mut trees,
+            &[],
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(trees[0].nodes[0].features_json.features(), &["a"]);
+        assert_ne!(trees[0].nodes[0].task_id, trees[1].nodes[0].task_id);
+    }
+
     /// The stow#881 rule across one batch: `app`'s dep on `dep@{a}` is
     /// rewritten to the batch's `dep@{a,b}` node — the subset node
     /// leaves the tree and the splice lands the two trees on one task
@@ -4499,8 +4537,7 @@ mod tests {
                 "dep-1.0.0-ab",
             )]),
         ];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[])
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &[]).expect("substitution");
         let dep = trees[0]
             .nodes
             .iter()
@@ -4538,7 +4575,7 @@ mod tests {
             ]),
             tree(vec![replacement]),
         ];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[]).unwrap();
+        substitute_additive_sets(&mut trees, &[]).unwrap();
         assert!(
             trees[0]
                 .nodes
@@ -4575,8 +4612,7 @@ mod tests {
                 rustc_version: trees[0].nodes[0].rustc_version.clone(),
                 rows,
             };
-            crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[published])
-                .unwrap();
+            substitute_additive_sets(&mut trees, &[published]).unwrap();
             assert!(
                 trees[0]
                     .nodes
@@ -4594,8 +4630,7 @@ mod tests {
             tree(vec![submission_node("dep", &["a", "b", "c"], &[], "abc")]),
             tree(vec![submission_node("dep", &["a", "d"], &[], "ad")]),
         ];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[])
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &[]).expect("substitution");
         assert_eq!(
             trees[1].nodes[0].features_json.features(),
             &["a".to_owned(), "d".to_owned()]
@@ -4717,8 +4752,7 @@ mod tests {
             submission_node("app", &[], &[1], "app-sub"),
             submission_node("dep", &["a"], &[], "dep-a-sub"),
         ])];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let tree = &trees[0];
         // The contained set left the batch entirely.
         assert!(
@@ -4851,8 +4885,7 @@ mod tests {
             node.target = TARGET.parse().expect("target");
         }
         let mut trees = vec![tree];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let tree = &trees[0];
         for task_id in [&dep_task_id, &lib_task_id, &vc_task_id] {
             assert!(
@@ -4910,8 +4943,7 @@ mod tests {
         submitted.nodes[1].target = HOST.parse().expect("host");
         submitted.nodes[1].host_side = true;
         let mut trees = vec![submitted];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let tree = &trees[0];
         assert_eq!(
             sets_of(tree, "imp", true),
@@ -5033,8 +5065,7 @@ mod tests {
                 "libc-host",
             ),
         ])];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let tree = &trees[0];
         for host_side in [false, true] {
             assert_eq!(
@@ -5085,8 +5116,7 @@ mod tests {
                 ),
             ]),
         ];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[])
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &[]).expect("substitution");
         let tree = &trees[0];
         assert_eq!(
             sets_of(tree, "syn", true),
@@ -5123,8 +5153,7 @@ mod tests {
                 versioned_node("syn", "2.0.119", &["derive"], true, &[], "syn-host-b"),
             ]),
         ];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[])
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &[]).expect("substitution");
         assert_eq!(
             sets_of(&trees[0], "naga", false),
             BTreeSet::from([vec!["spv-out".to_owned(), "wgsl-in".to_owned()]]),
@@ -5153,8 +5182,8 @@ mod tests {
             .expect_err("two libc sets");
         assert!(error.to_string().contains("libc 0.2.191"), "{error}");
         let mut trees = vec![submitted];
-        let error = crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[])
-            .expect_err("substitution refuses it too");
+        let error =
+            substitute_additive_sets(&mut trees, &[]).expect_err("substitution refuses it too");
         assert!(error.to_string().contains("libc 0.2.191"), "{error}");
     }
 
@@ -5180,8 +5209,8 @@ mod tests {
                 "{error}"
             );
             let mut trees = vec![submitted];
-            let error = crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[])
-                .expect_err("substitution refuses it too");
+            let error =
+                substitute_additive_sets(&mut trees, &[]).expect_err("substitution refuses it too");
             assert!(error.to_string().contains("1.16.4 and 1.16.5"), "{error}");
         }
     }
@@ -5234,8 +5263,7 @@ mod tests {
                 versioned_node("smallvec", "1.16.5", &[], false, &[], "smallvec-5"),
             ]),
         ];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &[])
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &[]).expect("substitution");
         let tree = &trees[0];
         assert_eq!(
             versions_of(tree, "smallvec"),
@@ -5316,8 +5344,7 @@ mod tests {
             node.target = TARGET.parse().expect("target");
         }
         let mut trees = vec![tree];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let tree = &trees[0];
         for task_id in [&dep_task_id, &helper_host_id, &helper_twin_id] {
             assert!(
@@ -5394,8 +5421,7 @@ mod tests {
             node.target = TARGET.parse().expect("target");
         }
         let mut trees = vec![tree];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let tree = &trees[0];
         for task_id in [&dep_task_id, &helper_host_id] {
             assert!(
@@ -5443,8 +5469,7 @@ mod tests {
             rows: vec![published_row("x", &["std"], &[], Vec::new(), "33", true)],
         }];
         let mut trees = vec![kept_apart_pair()];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         for host_side in [true, false] {
             assert_eq!(
                 sets_of(&trees[0], "x", host_side),
@@ -5499,8 +5524,7 @@ mod tests {
             ],
         }];
         let mut trees = vec![kept_apart_pair()];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let host = trees[0]
             .nodes
             .iter()
@@ -5539,8 +5563,7 @@ mod tests {
             rows: vec![published_row("x", &["std"], &[], Vec::new(), "66", false)],
         }];
         let mut trees = vec![tree(vec![parent, x_h, x_t])];
-        crate::api::SubmissionTree::substitute_contained_sets(&mut trees, &published)
-            .expect("substitution");
+        substitute_additive_sets(&mut trees, &published).expect("substitution");
         let target = trees[0]
             .nodes
             .iter()
@@ -6475,9 +6498,9 @@ impl SubmissionTree {
 
     /// Apply the superset-serving rule (stow#881): a feature set
     /// contained in another set of the same `(crate, version, target,
-    /// rustc, side)` is never built — its node is replaced by the
-    /// containing set's node, subtree included, and every task id is
-    /// recomputed bottom-up.
+    /// rustc, side)` can use its container's subtree when the package
+    /// evidence permits every added feature. Missing evidence keeps the
+    /// requested set. Task ids are recomputed bottom-up.
     ///
     /// The pool is the submit call's batch **and** the published sets
     /// in `published` — the signed `index.<target>.<rustc>` slices the
@@ -6532,20 +6555,7 @@ impl SubmissionTree {
     pub fn substitute_contained_sets(
         trees: &mut [Self],
         published: &[PublishedIndexSlice],
-    ) -> crate::error::Result<()> {
-        Self::substitute_contained_sets_with_non_additive(trees, published, &BTreeMap::new())
-    }
-
-    /// [`Self::substitute_contained_sets`] excluding per-package `non_additive`
-    /// features from superset moves (stow#1668).
-    ///
-    /// # Errors
-    /// Same as [`Self::substitute_contained_sets`].
-    #[allow(clippy::too_many_lines)]
-    pub fn substitute_contained_sets_with_non_additive(
-        trees: &mut [Self],
-        published: &[PublishedIndexSlice],
-        non_additive: &BTreeMap<(CrateName, CrateVersion), BTreeSet<String>>,
+        non_additive: &BTreeMap<(CrateName, CrateVersion), crate::non_additive::FeatureEvidence>,
     ) -> crate::error::Result<()> {
         // A submitted tree already holding two sets of one group is no
         // resolve's output; moves can only agree with closures that do.
@@ -6580,13 +6590,13 @@ impl SubmissionTree {
                     .insert(row.features_json.features().to_vec());
             }
         }
-        let empty = BTreeSet::new();
+        let unknown = crate::non_additive::FeatureEvidence::default();
         let mut serving = families
             .iter()
             .map(|(key, family)| {
                 let forbidden = non_additive
                     .get(&(key.0.clone(), key.1.clone()))
-                    .unwrap_or(&empty);
+                    .unwrap_or(&unknown);
                 (
                     key.clone(),
                     crate::feature_sets::serving_map_respecting(family, forbidden),
@@ -6956,7 +6966,7 @@ fn patch_twin_pair_serving(
     trees: &[SubmissionTree],
     published: &[PublishedNodeSlice],
     by_task_id: &std::collections::HashMap<&str, (usize, usize)>,
-    non_additive: &BTreeMap<(CrateName, CrateVersion), BTreeSet<String>>,
+    non_additive: &BTreeMap<(CrateName, CrateVersion), crate::non_additive::FeatureEvidence>,
     serving: &mut BTreeMap<SubstitutionGroupKey, BTreeMap<Vec<String>, Vec<String>>>,
 ) {
     type PairKeyAndSet = (TwinPairKey, Vec<String>);
@@ -7084,10 +7094,10 @@ fn patch_twin_pair_serving(
                         .collect()
                 })
         };
-        let empty = BTreeSet::new();
+        let unknown = crate::non_additive::FeatureEvidence::default();
         let forbidden = non_additive
             .get(&(key.0.clone(), key.1.clone()))
-            .unwrap_or(&empty);
+            .unwrap_or(&unknown);
         let joint = built(true)
             .intersection(&built(false))
             .filter(|set| {

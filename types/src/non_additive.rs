@@ -1,24 +1,52 @@
 //! Source-level detection of non-additive Cargo features (stow#1668).
 //!
-//! Cargo's superset-serving rule assumes enabling an additional feature only
-//! adds items. Crates that gate public symbols behind negated `cfg` checks
-//! (`#[cfg(not(feature = "dlopen"))]`, `!cfg!(feature = "dlopen")`,
-//! `dlib::external_library!`), mutual-exclusion `compile_error!` guards, or
-//! feature-switched `build.rs` scripts break that assumption: adding such a
-//! feature removes items or changes native link inputs. Both CI submission
-//! and the CLI exclude non-additive features from superset substitution.
+//! A feature superset must preserve the requested definitions and build
+//! inputs. Check the package's declared features and dependencies against
+//! its sources before considering a substitution in CI or in the CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Declared features and `dlib` usage extracted from a crate's `Cargo.toml`.
+/// Evidence from the package being served. An incomplete scan only
+/// permits the exact set. A complete scan can rule out individual additions.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct FeatureEvidence(Option<BTreeSet<String>>);
+
+impl FeatureEvidence {
+    pub(crate) fn rejects(&self, feature: &str) -> bool {
+        self.0.as_ref().is_none_or(|set| set.contains(feature))
+    }
+
+    /// Combine independent observations of the same registry release.
+    /// A later source must never undo an earlier restriction.
+    pub fn merge(&mut self, other: Self) {
+        if let (Some(ours), Some(theirs)) = (&mut self.0, other.0) {
+            ours.extend(theirs);
+        } else {
+            self.0 = None;
+        }
+    }
+}
+
+impl From<BTreeSet<String>> for FeatureEvidence {
+    fn from(non_additive: BTreeSet<String>) -> Self {
+        Self(Some(non_additive))
+    }
+}
+
+/// Inputs to feature selection in a Cargo package.
 struct ManifestFeatures {
     /// Declared feature name -> intra-package features it directly activates.
     declared: BTreeMap<String, Vec<String>>,
-    /// Whether any dependency table pulls in the `dlib` macro crate.
-    uses_dlib: bool,
+    /// Names visible to Rust, including Cargo dependency renames.
+    dependencies: BTreeSet<String>,
+    /// A helper can emit directives or generate files outside the script source.
+    has_build_dependencies: bool,
     /// Explicit `package.build` path, if not disabled (`build = false`).
     #[cfg(not(target_arch = "wasm32"))]
     build_script_rel: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    implicit_build_script: bool,
 }
 
 /// Compute the set of non-additive features of a crate from its manifest text,
@@ -28,36 +56,27 @@ pub fn non_additive_features_in_sources(
     manifest_toml: &str,
     build_script_sources: &[&str],
     rust_sources: &[&str],
-) -> BTreeSet<String> {
+) -> FeatureEvidence {
     let Some(manifest) = parse_manifest_features(manifest_toml) else {
-        return BTreeSet::new();
+        return FeatureEvidence::default();
     };
+    scan_sources(&manifest, build_script_sources, rust_sources).into()
+}
+
+fn scan_sources(
+    manifest: &ManifestFeatures,
+    build_script_sources: &[&str],
+    rust_sources: &[&str],
+) -> BTreeSet<String> {
     if manifest.declared.is_empty() {
         return BTreeSet::new();
     }
     let mut direct = BTreeSet::new();
-    if manifest.uses_dlib && manifest.declared.contains_key("dlopen") {
-        direct.insert("dlopen".to_owned());
-    }
-    let env_to_feature: BTreeMap<String, String> = manifest
-        .declared
-        .keys()
-        .map(|feat| {
-            (
-                format!(
-                    "CARGO_FEATURE_{}",
-                    feat.to_ascii_uppercase().replace('-', "_")
-                ),
-                feat.clone(),
-            )
-        })
-        .collect();
-
     for source in build_script_sources {
         let stripped = strip_rust_comments(source);
-        scan_rust_source(&stripped, &manifest.declared, &mut direct);
-        if build_script_switches_native_link(&stripped) {
-            scan_build_script_features(&stripped, &manifest.declared, &env_to_feature, &mut direct);
+        scan_rust_source(&stripped, manifest, &mut direct);
+        if manifest.has_build_dependencies || script_can_change_inputs(&stripped) {
+            scan_build_script_features(&stripped, &manifest.declared, &mut direct);
         }
     }
     for source in rust_sources {
@@ -66,7 +85,7 @@ pub fn non_additive_features_in_sources(
         // A conditional statement or nested helper changes an existing
         // function even if both branches export exactly the same API.
         scan_function_bodies(&stripped, &manifest.declared, &mut direct);
-        scan_rust_source(&stripped, &manifest.declared, &mut direct);
+        scan_rust_source(&stripped, manifest, &mut direct);
     }
     transitive_activating_closure(&manifest.declared, direct)
 }
@@ -91,16 +110,11 @@ fn parse_manifest_features(manifest_toml: &str) -> Option<ManifestFeatures> {
             raw_features.insert(name.clone(), items);
         }
     }
-    let mut uses_dlib = false;
-    collect_dep_tables(table, &mut |dep_key, dep_val| {
-        let pkg_name = dep_val
-            .as_table()
-            .and_then(|t| t.get("package"))
-            .and_then(toml::Value::as_str)
-            .unwrap_or(dep_key);
-        if pkg_name == "dlib" {
-            uses_dlib = true;
-        }
+    let mut dependencies = BTreeSet::new();
+    let mut has_build_dependencies = false;
+    collect_dep_tables(table, &mut |section, dep_key, dep_val| {
+        dependencies.insert(dep_key.replace('-', "_"));
+        has_build_dependencies |= section == "build-dependencies";
         let optional = dep_val
             .as_table()
             .and_then(|t| t.get("optional"))
@@ -123,30 +137,32 @@ fn parse_manifest_features(manifest_toml: &str) -> Option<ManifestFeatures> {
     };
     Some(ManifestFeatures {
         declared,
-        uses_dlib,
+        dependencies,
+        has_build_dependencies,
         #[cfg(not(target_arch = "wasm32"))]
         build_script_rel,
+        #[cfg(not(target_arch = "wasm32"))]
+        implicit_build_script: table
+            .get("package")
+            .and_then(|pkg| pkg.get("build"))
+            .is_none(),
     })
 }
 
 fn collect_dep_tables(
     root: &toml::map::Map<String, toml::Value>,
-    visit: &mut impl FnMut(&str, &toml::Value),
+    visit: &mut impl FnMut(&str, &str, &toml::Value),
 ) {
-    for section in ["dependencies", "build-dependencies"] {
-        if let Some(deps) = root.get(section).and_then(toml::Value::as_table) {
-            for (k, v) in deps {
-                visit(k, v);
-            }
-        }
-    }
-    if let Some(targets) = root.get("target").and_then(toml::Value::as_table) {
-        for target_cfg in targets.values().filter_map(toml::Value::as_table) {
-            for section in ["dependencies", "build-dependencies"] {
-                if let Some(deps) = target_cfg.get(section).and_then(toml::Value::as_table) {
-                    for (k, v) in deps {
-                        visit(k, v);
-                    }
+    let targets = root
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|table| table.values().filter_map(toml::Value::as_table));
+    for scope in std::iter::once(root).chain(targets) {
+        for section in ["dependencies", "build-dependencies"] {
+            if let Some(deps) = scope.get(section).and_then(toml::Value::as_table) {
+                for (k, v) in deps {
+                    visit(section, k, v);
                 }
             }
         }
@@ -250,47 +266,55 @@ fn consume_raw_string(rest: &str) -> Option<(usize, &str)> {
     Some((total, &rest[..total]))
 }
 
-fn build_script_switches_native_link(stripped: &str) -> bool {
+fn script_can_change_inputs(source: &str) -> bool {
     [
-        "rustc-link-lib",
-        "rustc-link-arg",
-        "pkg_config",
-        "find_library",
-        "vcpkg",
-        "cc::Build",
-        "cmake::Config",
+        "rustc-link-",
+        "rustc-env",
+        "OUT_DIR",
+        "cargo:metadata",
+        "cargo::metadata",
     ]
     .iter()
-    .any(|needle| stripped.contains(needle))
+    .any(|directive| source.contains(directive))
 }
 
 fn scan_build_script_features(
     stripped: &str,
     declared: &BTreeMap<String, Vec<String>>,
-    env_to_feature: &BTreeMap<String, String>,
     out: &mut BTreeSet<String>,
 ) {
     collect_feature_literals(stripped, declared, out);
-    for (env_key, feat) in env_to_feature {
-        if stripped.contains(env_key.as_str()) {
-            out.insert(feat.clone());
+    for feature in declared.keys() {
+        // Cargo folds case and maps hyphens to underscores. More than one
+        // declared feature can control the same environment variable.
+        let key = format!(
+            "CARGO_FEATURE_{}",
+            feature.to_ascii_uppercase().replace('-', "_")
+        );
+        if stripped.contains(&key) {
+            out.insert(feature.clone());
         }
     }
-    let bytes = stripped.as_bytes();
+}
+
+/// Walk Rust source without interpreting the contents of literals as code.
+fn code_positions(source: &str) -> impl Iterator<Item = usize> + '_ {
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'!' && bytes.get(i + 1) != Some(&b'=') && !preceded_by_ident(bytes, i) {
-            let after_bang = skip_ws(stripped, i + 1);
-            if starts_ident_at(stripped, after_bang, "cfg")
-                && let Some((inner, _)) = macro_group_after(stripped, after_bang + 3)
-            {
-                collect_feature_literals(inner, declared, out);
-            } else if let Some((inner, _)) = paren_group_after(stripped, after_bang) {
-                scan_cfg_macros_in(inner, declared, out);
+    std::iter::from_fn(move || {
+        while i < source.len() {
+            let rest = &source[i..];
+            if let Some((len, _)) = consume_raw_string(rest) {
+                i += len;
+            } else if let Some((_, len)) = parse_string_literal_with_len(rest) {
+                i += len;
+            } else {
+                let start = i;
+                i += rest.chars().next()?.len_utf8();
+                return Some(start);
             }
         }
-        i += stripped[i..].chars().next().map_or(1, char::len_utf8);
-    }
+        None
+    })
 }
 
 fn scan_function_bodies(
@@ -298,56 +322,40 @@ fn scan_function_bodies(
     declared: &BTreeMap<String, Vec<String>>,
     out: &mut BTreeSet<String>,
 ) {
-    let mut pos = 0;
-    while pos < source.len() {
-        if starts_ident_at(source, pos, "fn")
+    let mut through = 0;
+    for pos in code_positions(source) {
+        if pos >= through
+            && starts_ident_at(source, pos, "fn")
             && let Some(offset) = source[pos..].find(['{', ';'])
             && let Some((body, end)) = balanced_slice(source, pos + offset, b'{', b'}')
         {
-            for (index, _) in body.match_indices("#[") {
+            for index in code_positions(body).filter(|&i| body[i..].starts_with("#[")) {
                 let (predicates, _, _) = consume_outer_attrs(body, index);
                 for predicate in predicates {
                     collect_feature_literals(&predicate, declared, out);
                 }
             }
-            pos = end;
-        } else {
-            pos += source[pos..].chars().next().map_or(1, char::len_utf8);
+            through = end;
         }
     }
 }
 
-fn scan_rust_source(
-    stripped: &str,
-    declared: &BTreeMap<String, Vec<String>>,
-    out: &mut BTreeSet<String>,
-) {
-    let mut positive_pub_items = BTreeSet::new();
-    let mut negated_pub_items: Vec<(String, BTreeSet<String>)> = Vec::new();
-    scan_module_items(
-        stripped,
-        declared,
-        out,
-        &mut positive_pub_items,
-        &mut negated_pub_items,
-    );
-    for (item_name, feats) in negated_pub_items {
-        if item_name.is_empty() || !positive_pub_items.contains(&item_name) {
-            out.extend(feats);
-        }
-    }
-}
-
-fn scan_module_items(
-    stripped: &str,
-    declared: &BTreeMap<String, Vec<String>>,
-    out: &mut BTreeSet<String>,
-    positive_pub_items: &mut BTreeSet<String>,
-    negated_pub_items: &mut Vec<(String, BTreeSet<String>)>,
-) {
+fn scan_rust_source(stripped: &str, manifest: &ManifestFeatures, out: &mut BTreeSet<String>) {
+    let declared = &manifest.declared;
     let bytes = stripped.as_bytes();
+    let imported = dependency_imports(stripped, &manifest.dependencies);
     let mut i = 0;
     while i < bytes.len() {
+        if let Some((len, _)) = consume_raw_string(&stripped[i..]) {
+            i += len;
+            continue;
+        }
+        if bytes[i] == b'"'
+            && let Some((_, len)) = parse_string_literal_with_len(&stripped[i..])
+        {
+            i += len;
+            continue;
+        }
         // Skip private `mod foo { ... }` bodies: `pub use` inside a private
         // facade module (e.g. `serde`'s `mod lib`) is not public crate API.
         if starts_ident_at(stripped, i, "mod") && !preceded_by_pub(stripped, i) {
@@ -361,17 +369,11 @@ fn scan_module_items(
                 }
             }
         }
-        // 1. `external_library!(...)` from `dlib`.
-        if starts_ident_at(stripped, i, "external_library")
-            && let Some((inner, _)) = macro_group_after(stripped, i + "external_library".len())
+        if bytes[i] == b'!'
+            && let Some((args, _)) = macro_group_after(stripped, i)
         {
-            let before = out.len();
-            collect_feature_literals(inner, declared, out);
-            if out.len() == before && declared.contains_key("dlopen") {
-                out.insert("dlopen".to_owned());
-            }
+            scan_macro(&stripped[..i], args, manifest, &imported, out);
         }
-        // 2. Consecutive outer `#[...]` attribute block on an item.
         if stripped[i..].starts_with("#[") {
             let (cfg_preds, saw_macro_export, after_attrs) = consume_outer_attrs(stripped, i);
             if !cfg_preds.is_empty() {
@@ -381,38 +383,16 @@ fn scan_module_items(
                             collect_positive_features_in_cfg(pred, declared, out);
                         }
                     }
-                } else if let Some(item_name) =
-                    public_item_name_at(stripped, after_attrs, saw_macro_export)
-                {
-                    let mut neg = BTreeSet::new();
+                } else if public_definition_at(stripped, after_attrs, saw_macro_export) {
+                    // A sibling with the same name may change the implementation,
+                    // layout, signature, alias target or exported macro expansion.
                     for pred in &cfg_preds {
-                        collect_negated_features_in_cfg(pred, declared, &mut neg);
+                        collect_negated_features_in_cfg(pred, declared, out);
                     }
-                    if neg.is_empty() {
-                        if !item_name.is_empty() {
-                            positive_pub_items.insert(item_name);
-                        }
-                    } else {
-                        negated_pub_items.push((item_name, neg));
-                    }
-                    i = after_attrs
-                        + stripped
-                            .get(after_attrs..)
-                            .and_then(|rest| rest.chars().next())
-                            .map_or(0, char::len_utf8);
-                    continue;
                 }
                 i = after_attrs.max(i + 2);
                 continue;
             }
-        }
-        // Record unattributed `pub` item names so a negated fallback paired
-        // with an unconditional or positive sibling knows the symbol stays.
-        if starts_ident_at(stripped, i, "pub")
-            && let Some(name) = public_item_name_at(stripped, i, false)
-            && !name.is_empty()
-        {
-            positive_pub_items.insert(name);
         }
         i += stripped[i..].chars().next().map_or(1, char::len_utf8);
     }
@@ -541,65 +521,84 @@ const fn consume_ident(source: &str, mut pos: usize) -> usize {
     pos
 }
 
-fn public_item_name_at(source: &str, pos: usize, saw_macro_export: bool) -> Option<String> {
-    if saw_macro_export && starts_ident_at(source, pos, "macro_rules") {
-        let bang = skip_ws(source, pos + "macro_rules".len());
-        if source.as_bytes().get(bang) == Some(&b'!') {
-            let name_start = skip_ws(source, bang + 1);
-            let name_end = consume_ident(source, name_start);
-            return Some(source[name_start..name_end].to_owned());
-        }
-        return Some(String::new());
-    }
-    if starts_ident_at(source, pos, "pub") {
-        let mut cur = skip_ws(source, pos + 3);
-        if source.as_bytes().get(cur) == Some(&b'(') {
-            return None;
-        }
-        for kw in ["unsafe", "async", "const"] {
-            if starts_ident_at(source, cur, kw) {
-                cur = skip_ws(source, cur + kw.len());
-            }
-        }
-        if starts_ident_at(source, cur, "extern") {
-            cur = skip_ws(source, cur + "extern".len());
-            if let Some((_, raw_len)) = source.get(cur..).and_then(parse_string_literal_with_len) {
-                cur = skip_ws(source, cur + raw_len);
-            }
-        }
-        if starts_ident_at(source, cur, "use") {
-            return Some(extract_pub_use_leaf(&source[cur + 3..]));
-        }
-        for kw in [
-            "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "union",
-        ] {
-            if starts_ident_at(source, cur, kw) {
-                let name_start = skip_ws(source, cur + kw.len());
-                let name_end = consume_ident(source, name_start);
-                return Some(source[name_start..name_end].to_owned());
-            }
-        }
-        return Some(String::new());
-    }
-    None
+fn public_definition_at(source: &str, pos: usize, saw_macro_export: bool) -> bool {
+    (saw_macro_export && starts_ident_at(source, pos, "macro_rules"))
+        || (starts_ident_at(source, pos, "pub")
+            && source.as_bytes().get(skip_ws(source, pos + 3)) != Some(&b'('))
 }
 
-fn extract_pub_use_leaf(after_use: &str) -> String {
-    let stmt_end = after_use.find(';').unwrap_or(after_use.len());
-    let stmt = after_use[..stmt_end].trim();
-    if stmt.contains('{') || stmt.ends_with('*') {
-        return String::new();
+// A use tree may introduce a renamed macro or an entire namespace.
+// Keep all names from a dependency import. Overlap with a local macro
+// requires an exact feature set because the expansion is ambiguous.
+fn dependency_imports<'a>(source: &'a str, dependencies: &BTreeSet<String>) -> BTreeSet<&'a str> {
+    let mut imports = BTreeSet::new();
+    if dependencies.is_empty() || !source.contains('!') {
+        return imports;
     }
-    if let Some((_, alias)) = stmt.rsplit_once(" as ") {
-        let alias = alias.trim();
-        let end = consume_ident(alias, 0);
-        if end > 0 && alias != "_" {
-            return alias[..end].to_owned();
+    for i in code_positions(source) {
+        if !starts_ident_at(source, i, "use") {
+            continue;
+        }
+        let Some((tree, _)) = source[i + 3..].split_once(';') else {
+            continue;
+        };
+        let names = tree
+            .split(|c| !unicode_ident::is_xid_continue(c))
+            .filter(|name| !name.is_empty());
+        if names.clone().any(|name| dependencies.contains(name)) {
+            imports.extend(names);
+            if tree.contains('*') {
+                imports.insert("*");
+            }
         }
     }
-    let tail = stmt.rsplit("::").next().unwrap_or(stmt).trim();
-    let end = consume_ident(tail, 0);
-    tail[..end].to_owned()
+    imports
+}
+
+fn scan_macro(
+    prefix: &str,
+    args: &str,
+    manifest: &ManifestFeatures,
+    imported: &BTreeSet<&str>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut prefix = prefix.trim_end();
+    let mut qualified = false;
+    let root = loop {
+        let before = prefix.trim_end_matches(unicode_ident::is_xid_continue);
+        let name = &prefix[before.len()..];
+        if name.is_empty() {
+            return;
+        }
+        let Some(parent) = before.trim_end().strip_suffix("::") else {
+            break name;
+        };
+        prefix = parent.trim_end();
+        if !prefix.ends_with(unicode_ident::is_xid_continue) {
+            break name;
+        }
+        qualified = true;
+    };
+    // Language predicates and compile errors have their own checks. A
+    // script that only emits cfgs doesn't select a different native input.
+    if !qualified && matches!(root, "cfg" | "compile_error") {
+        return;
+    }
+    // A selector belongs to the caller, regardless of macro spelling.
+    let explicit = code_positions(args).any(|i| {
+        starts_ident_at(args, i, "feature")
+            && args.as_bytes().get(skip_ws(args, i + "feature".len())) == Some(&b'=')
+    });
+    if explicit {
+        collect_feature_literals(args, &manifest.declared, out);
+    } else if imported.contains(root)
+        || (qualified && manifest.dependencies.contains(root))
+        || (!qualified && imported.contains("*"))
+    {
+        // An implicit selector lives in the dependency's expansion. The
+        // caller alone cannot establish which of its features the macro tests.
+        out.extend(manifest.declared.keys().cloned());
+    }
 }
 
 fn scan_cfg_macros_in(
@@ -607,16 +606,12 @@ fn scan_cfg_macros_in(
     declared: &BTreeMap<String, Vec<String>>,
     out: &mut BTreeSet<String>,
 ) {
-    let mut i = 0;
-    while i < segment.len() {
+    for i in code_positions(segment) {
         if starts_ident_at(segment, i, "cfg")
-            && let Some((inner, end)) = macro_group_after(segment, i + 3)
+            && let Some((inner, _)) = macro_group_after(segment, i + 3)
         {
             collect_feature_literals(inner, declared, out);
-            i = end;
-            continue;
         }
-        i += segment[i..].chars().next().map_or(1, char::len_utf8);
     }
 }
 
@@ -625,8 +620,7 @@ fn collect_feature_literals(
     declared: &BTreeMap<String, Vec<String>>,
     out: &mut BTreeSet<String>,
 ) {
-    let mut i = 0;
-    while i < segment.len() {
+    for i in code_positions(segment) {
         if starts_ident_at(segment, i, "feature") {
             let eq = skip_ws(segment, i + "feature".len());
             if segment.as_bytes().get(eq) == Some(&b'=') {
@@ -638,7 +632,6 @@ fn collect_feature_literals(
                 }
             }
         }
-        i += segment[i..].chars().next().map_or(1, char::len_utf8);
     }
 }
 
@@ -752,38 +745,41 @@ fn balanced_slice(s: &str, open_pos: usize, open: u8, close: u8) -> Option<(&str
 }
 
 /// Inspect an unpacked Cargo package directory on disk and return its
-/// non-additive features. Returns an empty set when the directory or
-/// `Cargo.toml` cannot be read.
+/// substitution evidence. Missing or unreadable inputs require an exact match.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
-pub fn non_additive_features_in_package_dir(package_dir: &std::path::Path) -> BTreeSet<String> {
-    let Ok(manifest_toml) = std::fs::read_to_string(package_dir.join("Cargo.toml")) else {
-        return BTreeSet::new();
-    };
-    let Some(manifest) = parse_manifest_features(&manifest_toml) else {
-        return BTreeSet::new();
+pub fn non_additive_features_in_package_dir(package_dir: &std::path::Path) -> FeatureEvidence {
+    let Some(manifest) = std::fs::read_to_string(package_dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| parse_manifest_features(&text))
+    else {
+        return FeatureEvidence::default();
     };
     if manifest.declared.is_empty() {
-        return BTreeSet::new();
+        return BTreeSet::new().into();
     }
-    let build_canon = manifest
+    let build_path = manifest
         .build_script_rel
-        .as_deref()
-        .map(|rel| package_dir.join(rel))
-        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
+        .as_ref()
+        .map(|rel| package_dir.join(rel));
     let mut build_sources = Vec::new();
-    if let Some(path) = &build_canon
-        && let Ok(text) = std::fs::read_to_string(path)
-    {
-        build_sources.push(text);
+    if let Some(path) = &build_path {
+        match std::fs::read_to_string(path) {
+            Ok(text) => build_sources.push(text),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && manifest.implicit_build_script => {}
+            Err(_) => return FeatureEvidence::default(),
+        }
     }
     let mut rust_sources = Vec::new();
-    if collect_rs_files(package_dir, build_canon.as_deref(), &mut rust_sources).is_err() {
-        return manifest.declared.into_keys().collect();
+    if collect_rs_files(package_dir, build_path.as_deref(), &mut rust_sources).is_err()
+        || rust_sources.is_empty()
+    {
+        return FeatureEvidence::default();
     }
     let build_refs: Vec<&str> = build_sources.iter().map(String::as_str).collect();
     let rust_refs: Vec<&str> = rust_sources.iter().map(String::as_str).collect();
-    non_additive_features_in_sources(&manifest_toml, &build_refs, &rust_refs)
+    scan_sources(&manifest, &build_refs, &rust_refs).into()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -805,50 +801,48 @@ fn collect_rs_files(
                 continue;
             }
             collect_rs_files(&path, skip_file, out)?;
-        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-            let canon = std::fs::canonicalize(&path).ok();
-            let same_as_skip =
-                skip_file.is_some_and(|skip| skip == path || canon.as_deref() == Some(skip));
-            if !same_as_skip {
-                out.push(std::fs::read_to_string(&path)?);
-            }
+        } else if file_type.is_file()
+            && path.extension().is_some_and(|ext| ext == "rs")
+            && skip_file != Some(path.as_path())
+        {
+            out.push(std::fs::read_to_string(&path)?);
         }
     }
     Ok(())
 }
 
 /// Resolve unpacked `<cargo_home>/registry/src/*/<name>-<version>` directories
-/// for `packages` and return the non-empty non-additive feature sets.
+/// for `packages`. Require exact matches when a release is missing or ambiguous.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn non_additive_features_in_cargo_home(
     cargo_home: &std::path::Path,
     packages: &BTreeSet<(crate::identity::CrateName, crate::identity::CrateVersion)>,
-) -> BTreeMap<(crate::identity::CrateName, crate::identity::CrateVersion), BTreeSet<String>> {
-    let mut out = BTreeMap::new();
-    if packages.is_empty() {
-        return out;
-    }
-    let src_root = cargo_home.join("registry").join("src");
-    let Ok(registries) = std::fs::read_dir(&src_root) else {
+) -> BTreeMap<(crate::identity::CrateName, crate::identity::CrateVersion), FeatureEvidence> {
+    let mut out: BTreeMap<_, _> = packages
+        .iter()
+        .cloned()
+        .map(|key| (key, FeatureEvidence::default()))
+        .collect();
+    let Ok(registries) = std::fs::read_dir(cargo_home.join("registry/src")) else {
         return out;
     };
-    let registry_dirs: Vec<_> = registries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    for (name, version) in packages {
+    let Ok(registry_dirs) = registries
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+    else {
+        return out;
+    };
+    for ((name, version), evidence) in &mut out {
         let dir_name = format!("{name}-{version}");
-        for reg_dir in &registry_dirs {
-            let candidate = reg_dir.join(&dir_name);
-            if candidate.is_dir() {
-                let found = non_additive_features_in_package_dir(&candidate);
-                if !found.is_empty() {
-                    out.insert((name.clone(), version.clone()), found);
-                }
-                break;
-            }
+        let mut candidates = registry_dirs
+            .iter()
+            .map(|dir| dir.join(&dir_name))
+            .filter(|path| path.is_dir());
+        if let Some(path) = candidates.next()
+            && candidates.next().is_none()
+        {
+            *evidence = non_additive_features_in_package_dir(&path);
         }
     }
     out
@@ -875,6 +869,174 @@ pub fn enclosing_package_dir(source_file: &std::path::Path) -> Option<std::path:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn non_additive_features_in_sources(
+        manifest: &str,
+        scripts: &[&str],
+        rust: &[&str],
+    ) -> BTreeSet<String> {
+        super::non_additive_features_in_sources(manifest, scripts, rust)
+            .0
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_scan_only_serves_exact_sets_and_survives_merges() {
+        let mut evidence = super::non_additive_features_in_sources("[bad", &[], &[]);
+        let enabled = vec!["default".to_owned()];
+        for _ in 0..2 {
+            assert!(!crate::feature_sets::contains_additively(
+                &enabled,
+                &[],
+                &evidence
+            ));
+            assert!(crate::feature_sets::contains_additively(
+                &enabled, &enabled, &evidence
+            ));
+            evidence.merge(BTreeSet::new().into());
+        }
+        let mut known = FeatureEvidence::from(BTreeSet::new());
+        known.merge(evidence);
+        assert_eq!(known, FeatureEvidence::default());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn missing_scripts_and_unreadable_sources_are_not_additive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let scan = || non_additive_features_in_package_dir(root);
+        assert_eq!(scan(), FeatureEvidence::default());
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nbuild='gen.rs'\n[features]\nextra=[]",
+        )
+        .unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn run() {}").unwrap();
+        assert_eq!(scan(), FeatureEvidence::default());
+        std::fs::write(root.join("gen.rs"), "fn main() {}").unwrap();
+        assert_eq!(scan(), BTreeSet::new().into());
+        std::fs::write(root.join("lib.rs"), [0xff]).unwrap();
+        assert_eq!(scan(), FeatureEvidence::default());
+    }
+
+    #[test]
+    fn macro_switches_follow_the_invocation_and_dependency_alias() {
+        let manifest = r#"
+[features]
+dynamic = []
+extra = []
+full = ["dynamic"]
+[target.'cfg(unix)'.dependencies]
+dyn-loader = { package = "loader", version = "1" }
+"#;
+        let expected = BTreeSet::from(["dynamic".into(), "full".into()]);
+        let scan = |source| non_additive_features_in_sources(manifest, &[], &[source]);
+        for source in [
+            r#"dyn_loader::interface!(feature="dynamic", Api);"#,
+            r#"dyn_loader::interface!(Api, feature="dynamic");"#,
+            r#"custom! { Api, feature = "dynamic" }"#,
+            r#"use dyn_loader::interface as bindings; bindings! { feature = "dynamic", Api }"#,
+            r#"#[cfg(not(feature = "dynamic"))] pub fn call() { }"#,
+        ] {
+            assert_eq!(scan(source), expected, "{source}");
+        }
+        for source in [
+            r#"dyn_loader::interface!(Api, "lib");"#,
+            r"dyn_loader :: nested :: interface ! { Api }",
+            r"use dyn_loader::interface as bindings; bindings!(Api);",
+        ] {
+            assert_eq!(
+                scan(source),
+                BTreeSet::from(["dynamic".into(), "extra".into(), "full".into()]),
+                "{source}"
+            );
+        }
+        assert!(scan(r#"#[cfg(feature="extra")] pub fn extra() {}"#).is_empty());
+        assert!(scan(r"// dyn_loader::interface!(Api);").is_empty());
+        assert!(scan(r#"const DOC: &str = "dyn_loader::interface!(Api);";"#).is_empty());
+        assert!(scan(r##"const DOC: &str = r#"use dyn_loader::interface; cfg!(feature="extra")"#; interface!(Api);"##).is_empty());
+        let gates = scan("dyn_loader::interface!(Api);").into();
+        let feature = vec!["dynamic".to_owned()];
+        assert!(!crate::feature_sets::contains_additively(
+            &feature,
+            &[],
+            &gates
+        ));
+        assert!(crate::feature_sets::contains_additively(
+            &feature, &feature, &gates
+        ));
+    }
+
+    #[test]
+    fn build_helpers_and_generated_files_preserve_feature_switches() {
+        let manifest = r#"
+[features]
+native-backend = []
+native_backend = []
+default = ["native-backend"]
+docs = []
+"#;
+        let with_helper = format!(
+            "{manifest}\n[target.'cfg(unix)'.build-dependencies]\ntool = {{ package = \"builder\", version = \"1\" }}"
+        );
+        let scan = |manifest, source| non_additive_features_in_sources(manifest, &[source], &[]);
+        let backend = BTreeSet::from(["native-backend".into(), "default".into()]);
+        assert_eq!(
+            scan(
+                &with_helper,
+                r#"fn main() { if cfg!(feature="native-backend") { tool::link(); } }"#
+            ),
+            backend
+        );
+        assert_eq!(
+            scan(
+                manifest,
+                r#"fn main() { if cfg!(feature="native-backend") { write_to(env!("OUT_DIR")); } }"#
+            ),
+            backend
+        );
+        assert_eq!(
+            scan(
+                manifest,
+                r#"fn main() { if std::env::var_os("CARGO_FEATURE_NATIVE_BACKEND").is_some() { println!("cargo::rustc-env=MODE=x"); } }"#
+            ),
+            BTreeSet::from([
+                "native-backend".into(),
+                "native_backend".into(),
+                "default".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn same_name_does_not_prove_that_two_definitions_are_interchangeable() {
+        for (enabled, disabled) in [
+            ("pub fn value()->u32{1}", "pub fn value()->u32{2}"),
+            ("pub const VALUE:u32=1;", "pub const VALUE:u32=2;"),
+            ("pub use a::Value;", "pub use b::Value;"),
+            ("pub type Value=u32;", "pub type Value=u64;"),
+            ("pub struct Value(u8);", "pub struct Value(u16);"),
+            (
+                "#[macro_export] macro_rules! val { () => {1} }",
+                "#[macro_export] macro_rules! val { () => {0} }",
+            ),
+        ] {
+            let source = format!(
+                r#"#[cfg(feature="switch")] {enabled}
+                #[cfg(not(feature="switch"))] {disabled}"#
+            );
+            assert_eq!(
+                non_additive_features_in_sources(
+                    "[features]\nswitch=[]\nextra=[]",
+                    &[],
+                    &[&source]
+                ),
+                BTreeSet::from(["switch".to_owned()]),
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn features_switching_existing_functions_are_not_additive() {
@@ -1044,9 +1206,9 @@ macro_rules! helper_macro { () => { 1 }; }
 #[macro_export]
 macro_rules! helper_macro { () => { 0 }; }
 "#;
-        assert!(
-            non_additive_features_in_sources(once_cell_toml, &[], &[paired_pub_lib]).is_empty(),
-            "paired positive/negated definitions of the same public symbol remain additive"
+        assert_eq!(
+            non_additive_features_in_sources(once_cell_toml, &[], &[paired_pub_lib]),
+            BTreeSet::from(["std".into(), "default".into()])
         );
 
         let utf8_edge_lib = r#"
