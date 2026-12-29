@@ -166,26 +166,27 @@ impl LinuxSystemHeadersMemo {
     }
 }
 
-/// Shared by all cache directories in one daemon. Each concurrent Linux
-/// sandbox starts its own runner and a pool of broker workers.
+/// Shared by all cache directories in one daemon. Each concurrent
+/// sandbox starts its own runner and holds a worker for the child wait.
 #[derive(Debug)]
-#[cfg_attr(not(target_os = "linux"), derive(Default))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), derive(Default))]
 pub struct BuildScriptRuntime {
     pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     slots: Arc<tokio::sync::Semaphore>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     script_spawned: tokio::sync::Notify,
     // Every cache served by this process sees the same system include tree.
     #[cfg(target_os = "linux")]
     linux_system_headers: Mutex<Option<LinuxSystemHeadersMemo>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Default for BuildScriptRuntime {
     fn default() -> Self {
         Self {
             exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
+            #[cfg(target_os = "linux")]
             linux_system_headers: Mutex::default(),
             #[cfg(test)]
             script_spawned: tokio::sync::Notify::new(),
@@ -3319,7 +3320,6 @@ async fn run_confined_build_script(
 
     // Only misses queue. Leave OUT_DIR untouched until admitted, and
     // keep the permit through runner teardown and output restoration.
-    #[cfg(target_os = "linux")]
     let permit = Arc::clone(&runtime.slots)
         .acquire_owned()
         .await
@@ -3351,7 +3351,6 @@ async fn run_confined_build_script(
     // the backup and admission with the sandbox so even a disconnect while
     // reaping cannot restore OUT_DIR under a live process.
     crate::daemon::blocking(move || {
-        #[cfg(target_os = "linux")]
         let _permit = permit;
         drop(sandbox);
         if succeeded_cleanly {
@@ -3460,7 +3459,7 @@ async fn run_confined_in_prepared_out_dir(
             };
         }
     };
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     runtime.script_spawned.notify_one();
     collect_confined_child_output(&mut child, recorder).await
 }
@@ -3473,8 +3472,8 @@ async fn collect_confined_child_output(
     let child_stdout = child.take_stdout();
     let child_stderr = child.take_stderr();
     let (stdout_res, stderr_res, status_res) = futures_util::future::join3(
-        smol::unblock(move || read_bounded_stream(child_stdout, MAX_CAPTURED_STREAM_BYTES)),
-        smol::unblock(move || read_bounded_stream(child_stderr, MAX_CAPTURED_STREAM_BYTES)),
+        read_bounded_stream(child_stdout, MAX_CAPTURED_STREAM_BYTES),
+        read_bounded_stream(child_stderr, MAX_CAPTURED_STREAM_BYTES),
         child.wait(),
     )
     .await;
@@ -3753,15 +3752,21 @@ fn sanitize_sandbox_env(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn read_bounded_stream(stream: Option<fs::File>, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
-    let Some(mut reader) = stream else {
+async fn read_bounded_stream(
+    stream: Option<fs::File>,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt as _;
+
+    let Some(pipe) = stream else {
         return Ok((Vec::new(), false));
     };
+    let mut reader = tokio::net::unix::pipe::Receiver::from_file(pipe)?;
     let mut captured = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
-        let read = reader.read(&mut buf)?;
+        let read = reader.read(&mut buf).await?;
         if read == 0 {
             break;
         }
@@ -5309,7 +5314,7 @@ mod tests {
     // CI run 49061154469 measured 84.198 s for a successful cold burst.
     // The permit precedes sandbox setup. Start the script deadline
     // only when the first sandbox has spawned its child.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn first_script_progress<T>(
         runtime: &super::BuildScriptRuntime,
         progress: impl std::future::Future<Output = T>,
@@ -5425,9 +5430,32 @@ mod tests {
         assert_eq!(cache.runtime.slots.available_permits(), permits);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn linux_build_script_burst_drains_across_cache_directories() {
+    async fn script_pipes_drain_past_truncation_without_blocking_the_reactor() {
+        use std::os::fd::OwnedFd;
+        use tokio::io::AsyncWriteExt as _;
+
+        let capture = |bytes: Vec<u8>, limit| async move {
+            let (reader, writer) = std::io::pipe().unwrap();
+            let mut sender = tokio::net::unix::pipe::Sender::from_owned_fd(writer.into()).unwrap();
+            let drain = super::read_bounded_stream(Some(OwnedFd::from(reader).into()), limit);
+            let produce = async move { sender.write_all(&bytes).await };
+            let (result, ()) = tokio::try_join!(drain, produce).unwrap();
+            result
+        };
+        let (out, err) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(capture(vec![1; 1024 * 1024], 16), capture(vec![2; 16], 16))
+        })
+        .await
+        .expect("pipe did not drain");
+        assert_eq!(out, (vec![], true));
+        assert_eq!(err, (vec![2; 16], false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn build_script_burst_drains_across_cache_directories() {
         use std::sync::Arc;
         use std::time::Duration;
 
