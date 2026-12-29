@@ -160,15 +160,7 @@ pub async fn run(
     given_dir: Option<PathBuf>,
     #[cfg(unix)] inherited: Option<Inherited>,
 ) -> Result<()> {
-    // Heel waits for each admitted child on the same executor async-fs
-    // uses. Leave one filesystem worker per CPU even when all slots run.
-    let parallelism = std::thread::available_parallelism()?;
-    let workers = if cfg!(any(target_os = "macos", target_os = "linux")) {
-        parallelism.saturating_mul(std::num::NonZeroUsize::new(2).unwrap())
-    } else {
-        parallelism
-    };
-    blocking::set_max_blocking_threads(workers);
+    crate::build_script_cache::BuildScriptRuntime::configure_blocking_workers()?;
     let logs = SessionLogs::default();
     let (run_dir, log) = blocking({
         let logs = logs.clone();

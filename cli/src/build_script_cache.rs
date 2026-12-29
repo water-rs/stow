@@ -181,6 +181,21 @@ pub struct BuildScriptRuntime {
     linux_system_headers: Mutex<Option<LinuxSystemHeadersMemo>>,
 }
 
+impl BuildScriptRuntime {
+    /// Heel waits for each admitted child on the same executor async-fs
+    /// uses. Leave one filesystem worker per CPU even when all slots run.
+    pub(crate) fn configure_blocking_workers() -> std::io::Result<()> {
+        let parallelism = std::thread::available_parallelism()?;
+        let workers = if cfg!(any(target_os = "macos", target_os = "linux")) {
+            parallelism.saturating_mul(std::num::NonZeroUsize::new(2).unwrap())
+        } else {
+            parallelism
+        };
+        blocking::set_max_blocking_threads(workers);
+        Ok(())
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Default for BuildScriptRuntime {
     fn default() -> Self {
@@ -5345,6 +5360,7 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
+        super::BuildScriptRuntime::configure_blocking_workers().expect("daemon workers");
         let tmp = tempfile::tempdir().expect("fixture");
         let manifest = tmp
             .path()
@@ -5456,6 +5472,7 @@ mod tests {
 
         // The reported workload had about sixty simultaneous build scripts.
         const SCRIPTS: usize = 64;
+        super::BuildScriptRuntime::configure_blocking_workers().expect("daemon workers");
         let tmp = tempfile::tempdir().expect("burst fixture");
         let manifest = tmp
             .path()
