@@ -113,7 +113,7 @@ pub struct SemanticFetchRequest {
     pub build_script: stow_types::upload_plan::BuildScriptInputs,
     /// Non-additive features of this package detected from its unpacked
     /// source directory (stow#1668).
-    pub non_additive_features: BTreeSet<String>,
+    pub non_additive_features: stow_types::non_additive::FeatureEvidence,
     /// Only graph-approved candidates may change the requested feature set.
     pub allowed_supersets: BTreeSet<String>,
 }
@@ -1018,7 +1018,7 @@ pub mod tests {
             consumer,
             build_script,
             allowed_supersets: std::collections::BTreeSet::new(),
-            non_additive_features: std::collections::BTreeSet::new(),
+            non_additive_features: std::collections::BTreeSet::new().into(),
         };
         super::validate_semantic_bundle_identity(&bundle, &request, false)
             .expect("same inputs serve");
@@ -1040,7 +1040,25 @@ pub mod tests {
             "superset bundle with mismatched build-script link libs must be rejected"
         );
         request.build_script.link_libs.clear();
-        request.non_additive_features.insert("dlopen".to_owned());
+        request.non_additive_features = stow_types::non_additive::FeatureEvidence::default();
+        assert!(
+            super::validate_semantic_bundle_features(
+                &request,
+                &dlopen_bundle.manifest.config.features_json,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_semantic_bundle_features(
+                &request,
+                &bundle.manifest.config.features_json,
+                true
+            )
+            .is_ok()
+        );
+        request.non_additive_features =
+            std::collections::BTreeSet::from(["dlopen".to_owned()]).into();
         assert!(
             super::validate_semantic_bundle_identity(&dlopen_bundle, &request, true).is_err(),
             "superset bundle adding a non-additive feature must be rejected"

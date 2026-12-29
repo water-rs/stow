@@ -419,8 +419,11 @@ pub struct StowConfig {
     pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
 }
 
-pub type NonAdditiveCache =
-    Arc<std::sync::RwLock<std::collections::HashMap<PathBuf, std::collections::BTreeSet<String>>>>;
+pub type NonAdditiveCache = Arc<
+    std::sync::RwLock<
+        std::collections::HashMap<PathBuf, stow_types::non_additive::FeatureEvidence>,
+    >,
+>;
 
 pub type TierStaging = Arc<
     [tokio::sync::Mutex<std::collections::BTreeMap<String, Arc<crate::artifact_cache::StagingDir>>>;
