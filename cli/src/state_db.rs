@@ -227,6 +227,7 @@ enum PoolSlot {
 
 #[derive(Debug, Default)]
 struct StateDbInner {
+    eviction: crate::artifact_cache::AutomaticEviction,
     output_hashes: crate::artifact_cache::OutputHashes,
     host: tokio::sync::RwLock<PoolSlot>,
     tiers: [tokio::sync::RwLock<PoolSlot>; 3],
@@ -250,6 +251,10 @@ struct StateDbInner {
 pub struct StateDb(Arc<StateDbInner>);
 
 impl StateDb {
+    pub(crate) fn eviction(&self) -> &crate::artifact_cache::AutomaticEviction {
+        &self.0.eviction
+    }
+
     pub(crate) fn output_hashes(&self) -> &crate::artifact_cache::OutputHashes {
         &self.0.output_hashes
     }
@@ -258,6 +263,7 @@ impl StateDb {
     /// database (`stow-build`, stow#682).
     pub fn closed() -> Self {
         Self(Arc::new(StateDbInner {
+            eviction: crate::artifact_cache::AutomaticEviction::default(),
             output_hashes: crate::artifact_cache::OutputHashes::default(),
             host: tokio::sync::RwLock::new(PoolSlot::Closed),
             tiers: std::array::from_fn(|_| tokio::sync::RwLock::new(PoolSlot::Closed)),
