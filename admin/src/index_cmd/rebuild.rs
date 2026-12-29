@@ -11,14 +11,15 @@ use stow_types::error::Result;
 use stow_types::identity::{DependencyIdentity, TargetTriple, WireRustcVersion};
 use stow_types::index::{ArtifactIndex, ArtifactIndexRow, IndexChannel};
 use stow_types::public_cache::{ExplicitSpelling, UnitInvocation};
-use stow_types::records::{Withdrawals, published_tag, record_to_index_row};
+use stow_types::records::Withdrawals;
 use stow_types::stow_error;
 use stow_types::task_graph::{ResolvedTaskGraph, ResolvedTaskNode, TaskNodeIdentity};
-use stow_types::trusted_builder::TrustedWorkflow;
 
 use super::{PullContext, SliceHistory};
 use crate::Edge;
 use crate::script_context::{native_target, unpinned_twins};
+
+mod recovery;
 
 #[derive(Args)]
 pub struct RebuildArgs {
@@ -125,19 +126,35 @@ impl Inputs {
         let task = identity.task_id(&row.dependency_identity()?);
         let explicit = !identity.host_side
             && row.unit_shape.invocation == UnitInvocation::Target
-            && stow_types::api::runner_family(target.as_str())
-                .is_some_and(|family| family.host_triple() == target.as_str());
-        let input = self.0.entry(task).or_insert_with(|| Input {
-            identity,
-            deps: row.dependency_task_ids,
-            rebuild,
-            explicit: ExplicitSpelling::KeysAsNative,
-        });
-        input.rebuild |= rebuild;
-        if explicit {
-            input.explicit = ExplicitSpelling::KeysApart;
-        }
+            && native_target(target.as_str())?;
+        self.insert(
+            task,
+            Input {
+                identity,
+                deps: row.dependency_task_ids,
+                rebuild,
+                explicit: if explicit {
+                    ExplicitSpelling::KeysApart
+                } else {
+                    ExplicitSpelling::KeysAsNative
+                },
+            },
+        );
         Ok(())
+    }
+
+    // Rows and repeated publications can describe different invocations
+    // of one task. Neither pull order nor row order may lose a requirement.
+    fn insert(&mut self, id: String, node: Input) {
+        self.0
+            .entry(id)
+            .and_modify(|existing| {
+                existing.rebuild |= node.rebuild;
+                if node.explicit == ExplicitSpelling::KeysApart {
+                    existing.explicit = node.explicit;
+                }
+            })
+            .or_insert(node);
     }
 
     fn add(&mut self, index: ArtifactIndex) -> Result<()> {
@@ -185,36 +202,42 @@ impl Inputs {
             {
                 return Err(stow_error!("inconsistent signed repair input {id}"));
             }
-            self.0.entry(id).or_insert(Input {
-                identity: repair.node,
-                deps,
-                rebuild: false,
-                explicit: ExplicitSpelling::KeysAsNative,
-            });
+            self.insert(
+                id,
+                Input {
+                    identity: repair.node,
+                    deps,
+                    rebuild: false,
+                    explicit: ExplicitSpelling::KeysAsNative,
+                },
+            );
         }
         Ok(())
     }
 
     fn program(&mut self, program: super::LocalProcMacro) -> Result<()> {
-        self.0.entry(program.task_id()?).or_insert(Input {
-            identity: program.node,
-            deps: program.dependency_task_ids,
-            rebuild: false,
-            explicit: ExplicitSpelling::KeysAsNative,
-        });
+        self.insert(
+            program.verified_task_id()?,
+            Input {
+                identity: program.node,
+                deps: program.dependency_task_ids,
+                rebuild: false,
+                explicit: ExplicitSpelling::KeysAsNative,
+            },
+        );
         Ok(())
     }
 
-    fn restore_spellings(&mut self, explicit: BTreeSet<String>) {
+    fn restore_spellings(&mut self, explicit: BTreeSet<String>) -> Result<()> {
         for owner in explicit {
             if let Some(node) = self.0.get_mut(&owner)
                 && !node.identity.host_side
-                && stow_types::api::runner_family(node.identity.target.as_str())
-                    .is_some_and(|family| family.host_triple() == node.identity.target.as_str())
+                && native_target(node.identity.target.as_str())?
             {
                 node.explicit = ExplicitSpelling::KeysApart;
             }
         }
+        Ok(())
     }
 
     fn missing(&self) -> BTreeSet<String> {
@@ -416,44 +439,6 @@ impl Inputs {
     }
 }
 
-// A withdrawn dependency can still be reconstructed from its signed marker.
-// Its graph is data for a new build. No bundle is consumed here.
-async fn recover(context: &PullContext, rustc: &WireRustcVersion, id: String) -> Result<Inputs> {
-    let tag = published_tag(rustc.as_str(), &id);
-    let Some(pulled) = stow_oci::pull_optional_records_by_tag(&context.session, &tag).await? else {
-        return Ok(Inputs::default());
-    };
-    let policy = stow_oci::verify::ReleaseIdentity::new(TrustedWorkflow::BUILD);
-    if pulled.task_id != id
-        || !pulled.verify_marker(
-            &context.trust,
-            &context.repository.reference_base(),
-            rustc.as_str(),
-            &policy,
-        )
-    {
-        return Err(stow_error!("unverified build marker for {id}"));
-    }
-    let mut inputs = Inputs::default();
-    for record in pulled.records.artifacts {
-        if record.rustc_version == *rustc
-            && record.artifact_kind != stow_types::artifact::ArtifactKind::BuildScript
-        {
-            inputs.row(&record.target, rustc, record_to_index_row(&record), false)?;
-        }
-    }
-    for program in pulled.records.local_programs {
-        if program.node.rustc_version == *rustc {
-            inputs.program(program)?;
-        }
-    }
-    let node = inputs
-        .0
-        .remove(&id)
-        .ok_or_else(|| stow_error!("marker lacks {id}"))?;
-    Ok(Inputs(BTreeMap::from([(id, node)])))
-}
-
 async fn recover_missing(
     context: &PullContext,
     rustc: &WireRustcVersion,
@@ -462,6 +447,7 @@ async fn recover_missing(
     absent_roots: &BTreeSet<String>,
 ) -> Result<()> {
     let mut checked = BTreeSet::new();
+    let mut folded = recovery::Folded::default();
     loop {
         let mut missing = inputs.missing();
         missing.extend(
@@ -473,22 +459,13 @@ async fn recover_missing(
         if missing.is_empty() {
             break;
         }
-        let mut reads = futures_util::stream::iter(
-            missing
-                .iter()
-                .filter(|id| checked.insert((*id).clone()))
-                .cloned()
-                .map(|id| recover(context, rustc, id)),
-        )
-        .buffer_unordered(super::RECORDS_PULL_CONCURRENCY);
-        while let Some(recovered) = reads.try_next().await? {
-            for (id, mut node) in recovered.0 {
-                node.rebuild = absent_roots.contains(&id);
-                inputs.0.insert(id, node);
-            }
-        }
-        // Unsigned markers carry no authority. Follow the signed history of
-        // the missing task's own slice back through the withdrawal instead.
+        let unchecked = missing.difference(&checked).cloned().collect::<Vec<_>>();
+        folded
+            .recover(context, rustc, &unchecked, inputs, absent_roots)
+            .await?;
+        checked.extend(unchecked);
+        // No current record names the task. Continue through signed snapshots
+        // of its own slice, even when another target still has a longer history.
         let missing: BTreeSet<_> = missing
             .iter()
             .filter(|id| !inputs.0.contains_key(*id))
@@ -496,12 +473,9 @@ async fn recover_missing(
         let needed = previous
             .iter()
             .filter(|(target, _)| {
-                let segment = format!(
-                    "-{}-{}-d",
-                    stow_types::api::task_id_segment(target.as_str()),
-                    stow_types::api::task_id_segment(rustc.as_str())
-                );
-                missing.iter().any(|id| id.contains(&segment))
+                missing
+                    .iter()
+                    .any(|id| recovery::belongs_to(id, target.as_str(), rustc))
             })
             .map(|(target, digest)| (target.clone(), digest.clone()))
             .collect::<Vec<_>>();
@@ -522,7 +496,7 @@ async fn recover_missing(
             for &id in &missing {
                 if let Some(mut node) = prior.0.remove(id) {
                     node.rebuild = absent_roots.contains(id);
-                    inputs.0.insert(id.clone(), node);
+                    inputs.insert(id.clone(), node);
                 }
             }
         }
@@ -722,7 +696,7 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
         selection.ensure_complete()?,
     );
     recover_missing(&context, &rustc, &mut inputs, previous, &absent).await?;
-    inputs.restore_spellings(explicit);
+    inputs.restore_spellings(explicit)?;
     let trees = tokio::task::spawn_blocking(move || {
         rebuild_trees(inputs, args.priority, args.changed_hosts_only)
     })
@@ -757,6 +731,7 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index_cmd::tests::{prev_index, record};
+    use stow_types::records::record_to_index_row;
 
     #[test]
     fn only_consumers_of_a_former_runner_are_resolved_again() {
@@ -1078,7 +1053,7 @@ mod tests {
             inputs.batch(0, 1, selection.ensure_complete().unwrap()),
             (1, BTreeSet::new())
         );
-        inputs.restore_spellings(explicit);
+        inputs.restore_spellings(explicit).unwrap();
         assert_eq!(inputs.0[&owner].explicit, ExplicitSpelling::KeysApart);
     }
 
