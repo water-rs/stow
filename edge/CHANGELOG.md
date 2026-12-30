@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.2](https://github.com/water-rs/stow/compare/v0.35.1...v0.35.2) - 2026-12-30
+
+### Fixed
+
+- *(edge)* reopen completed tasks when local evidence expires
+- verify proc macro debug files for each Cargo invocation
+- *(admin)* keep signed build-script requirements after Cargo resolution
+
+### Other
+
+- Merge pull request #2518 from water-rs/fix/preview-2516
+- Merge pull request #2522 from water-rs/fix/gaps-2521
+- Merge pull request #2520 from water-rs/fix/macro-2519
+
 ## [0.35.1](https://github.com/water-rs/stow/compare/v0.35.0...v0.35.1) - 2026-12-30
 
 ### Other
