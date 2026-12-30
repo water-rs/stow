@@ -2014,7 +2014,7 @@ mod tests {
         crate::daemon::wrapper::Answer,
     ) {
         use crate::daemon::session::handler::answer_request;
-        use crate::daemon::wrapper::{Answer, CcPlanRequest, CcPreprocessedRequest, Request};
+        use crate::daemon::wrapper::{Answer, CcPlanRequest, Request};
 
         let path_env = std::env::var_os("PATH");
         let (plan_answer, _) = answer_request(
@@ -2051,23 +2051,27 @@ mod tests {
         .await
         .expect("preprocess")
         .expect("cacheable");
-        let (prep_answer, _) = answer_request(
-            session,
-            in_flight,
-            flight,
-            Request::CcPreprocessed(CcPreprocessedRequest {
-                cache_key: prep.cache_key.clone(),
-                learned_fingerprint: prep.learned_fingerprint.clone(),
-                direct: prep.direct.clone(),
-                included_paths: CcPreprocessedRequest::encode_included_paths(&prep.included_paths),
-                start_of_compilation_ns: Some(prep.start_of_compilation_ns),
-                source_sha256: Some(prep.source_sha256),
-                bucket_portable: prep.bucket_portable,
-            }),
-        )
-        .await
-        .split();
+        let (prep_answer, _) =
+            answer_request(session, in_flight, flight, preprocessed_request(&prep))
+                .await
+                .split();
         (prep, prep_answer)
+    }
+
+    #[cfg(unix)]
+    fn preprocessed_request(
+        prep: &crate::cc::PreprocessedForDaemon,
+    ) -> crate::daemon::wrapper::Request {
+        use crate::daemon::wrapper::{CcPreprocessedRequest, Request};
+        Request::CcPreprocessed(CcPreprocessedRequest {
+            cache_key: prep.cache_key.clone(),
+            learned_fingerprint: prep.learned_fingerprint.clone(),
+            direct: prep.direct.clone(),
+            included_paths: CcPreprocessedRequest::encode_included_paths(&prep.included_paths),
+            start_of_compilation_ns: Some(prep.start_of_compilation_ns),
+            source_sha256: Some(prep.source_sha256),
+            bucket_portable: prep.bucket_portable,
+        })
     }
 
     #[cfg(unix)]
@@ -2148,6 +2152,239 @@ mod tests {
             .split()
             .0
         }
+
+        async fn assert_uncached_report(
+            &self,
+            flight: &mut Option<
+                crate::daemon::session::handler::Flight<
+                    <Session as crate::daemon::session::handler::Handler>::Pending,
+                >,
+            >,
+            key: &str,
+            path: &Path,
+        ) {
+            use crate::daemon::session::handler::answer_request;
+            use crate::daemon::wrapper::Answer;
+            let (reply, work) = answer_request(
+                &self.session,
+                &self.in_flight,
+                flight,
+                completed_cc(key, path),
+            )
+            .await
+            .split();
+            assert_eq!(reply, Answer::Received);
+            assert!(work.is_none() && flight.is_none());
+            let (repeat, work) = answer_request(
+                &self.session,
+                &self.in_flight,
+                flight,
+                completed_cc(key, path),
+            )
+            .await
+            .split();
+            assert!(
+                matches!(repeat, Answer::Failed { message } if message.contains("no C/C++ miss"))
+            );
+            assert!(work.is_none());
+
+            assert!(
+                crate::cc::locate_cached_object(&self.config, key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn completed_cc(key: &str, path: &Path) -> crate::daemon::wrapper::Request {
+        use crate::daemon::wrapper::{CcCompiled, CcDiagnostics, Request};
+        Request::CcCompiled(CcCompiled::new(
+            key.to_owned(),
+            path,
+            true,
+            CcDiagnostics::default(),
+            false,
+        ))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cc_reports_reject_driver_changes_during_preprocessing_and_compilation() {
+        use crate::daemon::session::handler::answer_request;
+        use crate::daemon::wrapper::Answer;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let original = include_str!("../../../tests/fixtures/cc-replacement.sh");
+        let Some(mut ctx) = CcTestSession::open_with_work_setup(|work| {
+            fs::write(
+                work.join("value.c"),
+                "int value(void) { return STOW_TEST_VALUE; }",
+            )
+            .unwrap();
+            let driver = work.join("cc");
+            fs::write(&driver, original).unwrap();
+            fs::set_permissions(driver, fs::Permissions::from_mode(0o755)).unwrap();
+        })
+        .await
+        else {
+            return;
+        };
+        let driver = ctx.work.join("cc");
+        ctx.compiler = crate::cc::ResolvedCompiler::explicit(driver.clone().into_os_string());
+        let mtime = driver.metadata().unwrap().modified().unwrap();
+        let replace = |text: &str| {
+            assert_eq!(text.len(), original.len());
+            fs::write(&driver, text).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&driver)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        let changed = original.replace("VALUE=1", "VALUE=2");
+        assert_ne!(changed, original);
+        let args = ["-c", "value.c", "-o", "value.o"].map(OsString::from);
+        let object = ctx.work.join("value.o");
+        let mut flight = None;
+        assert_eq!(
+            ctx.plan_only(&mut flight, &args).await,
+            Answer::CcPreprocess {
+                compiler_fingerprint: None
+            }
+        );
+        replace(&changed);
+        let replaced = crate::cc::preprocess_for_daemon(
+            &ctx.compiler,
+            &[],
+            std::env::var_os("PATH").as_deref(),
+            &args,
+            &ctx.work,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (refusal, work) = answer_request(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight,
+            preprocessed_request(&replaced),
+        )
+        .await
+        .split();
+        assert!(
+            matches!(refusal, Answer::Failed { message } if message.contains("compiler or arguments changed"))
+        );
+        assert!(work.is_none() && flight.is_none());
+        replace(original);
+        let (prep, decision) = plan_and_preprocess_cc(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight,
+            &ctx.compiler,
+            &args,
+            &ctx.work,
+        )
+        .await;
+        assert_eq!(decision, Answer::CcMiss);
+        assert!(prep.learned_fingerprint.is_some());
+        assert_ne!(prep.cache_key, replaced.cache_key);
+        replace(&changed);
+        let status = async_process::Command::new(&driver)
+            .args(&args)
+            .current_dir(&ctx.work)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success() && object.is_file());
+        // A digest-only recheck would accept the original driver again.
+        replace(original);
+        ctx.assert_uncached_report(&mut flight, &prep.cache_key, &object)
+            .await;
+        ctx.session.end().await.expect("end session");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cc_reports_require_the_planned_key_path_and_nested_response_files() {
+        use crate::daemon::session::handler::answer_request;
+        use crate::daemon::wrapper::Answer;
+        use std::fs;
+
+        let Some(ctx) = CcTestSession::open_with_work_setup(|work| {
+            fs::write(work.join("value.c"), "int value(void) { return VALUE; }").unwrap();
+            fs::write(work.join("outer.rsp"), "-c value.c -o value.o @inner.rsp").unwrap();
+            fs::write(work.join("inner.rsp"), "-DVALUE=1").unwrap();
+        })
+        .await
+        else {
+            return;
+        };
+        let args = [OsString::from("@outer.rsp")];
+        let object = ctx.work.join("value.o");
+        let mut flight = None;
+        let (prep, decision) = plan_and_preprocess_cc(
+            &ctx.session,
+            &ctx.in_flight,
+            &mut flight,
+            &ctx.compiler,
+            &args,
+            &ctx.work,
+        )
+        .await;
+        assert_eq!(decision, Answer::CcMiss);
+        fs::write(ctx.work.join("inner.rsp"), "-DVALUE=2").unwrap();
+        let status = async_process::Command::new(&ctx.compiler.program)
+            .args(&args)
+            .current_dir(&ctx.work)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success() && object.is_file());
+        ctx.assert_uncached_report(&mut flight, &prep.cache_key, &object)
+            .await;
+        fs::write(ctx.work.join("inner.rsp"), "-DVALUE=1").unwrap();
+        let other = ctx.work.join("other.o");
+        fs::copy(&object, &other).unwrap();
+        let wrong_key = "0".repeat(prep.cache_key.len());
+        for (key, path, reason) in [
+            (&wrong_key, &object, "key"),
+            (&prep.cache_key, &other, "output"),
+        ] {
+            let (pending, decision) = plan_and_preprocess_cc(
+                &ctx.session,
+                &ctx.in_flight,
+                &mut flight,
+                &ctx.compiler,
+                &args,
+                &ctx.work,
+            )
+            .await;
+            assert_eq!(pending.cache_key, prep.cache_key);
+            assert_eq!(decision, Answer::CcMiss);
+            let (reply, work) = answer_request(
+                &ctx.session,
+                &ctx.in_flight,
+                &mut flight,
+                completed_cc(key, path),
+            )
+            .await
+            .split();
+            assert!(matches!(reply, Answer::Failed { message } if message.contains(reason)));
+            assert!(work.is_none() && flight.is_none());
+            assert!(
+                crate::cc::locate_cached_object(&ctx.config, key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        ctx.session.end().await.expect("end session");
     }
 
     #[cfg(unix)]

@@ -512,9 +512,13 @@ enum FlightKind<P> {
     /// daemon delegated a sandboxed `rustc --emit=dep-info` probe to the
     /// wrapper (`stow#1927`).
     RustcProbe(Box<PendingRustcProbe>),
-    /// An in-flight C/C++ compile between [`Request::CcPlan`],
-    /// [`Request::CcPreprocessed`], and [`Request::CcCompiled`].
-    Cc(Box<crate::cc::CcFlight>),
+    /// A driver selected for preprocessing.
+    CcPreprocess(Box<crate::cc::CcFlight>),
+    /// Only a miss on a planned compile can populate the object cache.
+    CcMiss {
+        plan: Box<crate::cc::CcFlight>,
+        cache_key: String,
+    },
 }
 
 /// The output paths a locally-compiled unit's bookkeeping records in
@@ -670,7 +674,8 @@ pub async fn answer_request<H: Handler>(
         }),
         Request::CcPlan(plan) => answer_cc_plan(handler, flight, plan).await,
         Request::CcPreprocessed(prep) => answer_cc_preprocessed(handler, flight, prep).await,
-        Request::CcLookup(lookup) => answer_cc_lookup(handler, lookup).await,
+        Request::CcLookup(lookup) if flight.is_none() => answer_cc_lookup(handler, lookup).await,
+        Request::CcLookup(_) => Reply::failed("a C/C++ lookup interrupted an unreported compile"),
         Request::CcCompiled(report) => answer_cc_compiled(handler, flight, report).await,
         Request::BuildScriptPlan(plan) => {
             Box::pin(answer_build_script_plan(handler, flight.is_some(), plan)).await
@@ -764,6 +769,11 @@ async fn answer_cc_plan<H: Handler>(
             flight: cc_flight,
         } => match locate_or_pull_cc_object(config, &matched.cache_key).await {
             Ok(Some(cached)) => {
+                let Some(cc_flight) = cc_flight.recheck_invocation().await else {
+                    return Reply::failed(
+                        "C/C++ compiler or arguments changed during direct lookup",
+                    );
+                };
                 let output_path = super::os_bytes::encode(cc_flight.parsed.output_path.as_os_str());
                 let depfile = matched
                     .depfile
@@ -789,7 +799,7 @@ async fn answer_cc_plan<H: Handler>(
                 // Object was evicted while the manifest remained: fall back to
                 // `cc -E`, still reusing the cached compiler fingerprint.
                 let compiler_fingerprint = cc_flight.compiler_fingerprint.clone();
-                *flight = Some(Flight(FlightKind::Cc(cc_flight)));
+                *flight = Some(Flight(FlightKind::CcPreprocess(cc_flight)));
                 Reply::answer(Answer::CcPreprocess {
                     compiler_fingerprint,
                 })
@@ -798,7 +808,7 @@ async fn answer_cc_plan<H: Handler>(
         },
         crate::cc::DaemonCcPlan::NeedPreprocess { flight: cc_flight } => {
             let compiler_fingerprint = cc_flight.compiler_fingerprint.clone();
-            *flight = Some(Flight(FlightKind::Cc(cc_flight)));
+            *flight = Some(Flight(FlightKind::CcPreprocess(cc_flight)));
             Reply::answer(Answer::CcPreprocess {
                 compiler_fingerprint,
             })
@@ -823,20 +833,28 @@ async fn answer_cc_preprocessed<H: Handler>(
     if !crate::cc::is_cache_key(&prep.cache_key) {
         return Reply::failed("malformed C/C++ cache key");
     }
-    let Some(Flight(FlightKind::Cc(mut cc_flight))) = flight.take() else {
+    let Some(Flight(FlightKind::CcPreprocess(cc_flight))) = flight.take() else {
         return Reply::failed("the connection has no C/C++ plan awaiting preprocessing");
     };
+    if prep.start_of_compilation_ns.is_none() || prep.source_sha256.is_none() {
+        return Reply::failed("C/C++ preprocessing omitted its source snapshot");
+    }
     let mut included_paths = match prep.included_paths() {
         Ok(paths) => paths,
         Err(error) => return Reply::failed(error),
     };
     cc_flight.bind_codegen_inputs(&mut prep.cache_key);
     included_paths.extend(cc_flight.codegen_paths());
+    if prep.learned_fingerprint.is_some() == cc_flight.compiler_fingerprint.is_some() {
+        return Reply::failed("compiler probe does not match the C/C++ plan");
+    }
+    let lookup = locate_or_pull_cc_object(config, &prep.cache_key).await;
+    let Some(mut cc_flight) = cc_flight.recheck_invocation().await else {
+        return Reply::failed("C/C++ compiler or arguments changed during preprocessing");
+    };
     if let Some(learned) = prep.learned_fingerprint {
-        if let Some(ref key) = cc_flight.fingerprint_key
-            && let Some(cc_cache) = handler.cc_cache()
-        {
-            cc_cache.insert_fingerprint(key.clone(), learned.clone());
+        if let Some(cc_cache) = handler.cc_cache() {
+            cc_cache.insert_fingerprint(cc_flight.driver.key.clone(), learned.clone());
         }
         cc_flight.compiler_fingerprint = Some(learned);
     }
@@ -853,7 +871,7 @@ async fn answer_cc_preprocessed<H: Handler>(
         Some(Box::new(crate::cc::PendingDirectManifest {
             cache_key: prep.cache_key.clone(),
             compiler_fingerprint: compiler_fingerprint.clone(),
-            compiler_env: cc_flight.compiler_env.clone(),
+            compiler_env: cc_flight.driver.env.clone(),
             ambient_env: cc_flight.ambient_env.clone(),
             parsed: cc_flight.parsed.clone(),
             cwd: cc_flight.cwd.clone(),
@@ -868,7 +886,7 @@ async fn answer_cc_preprocessed<H: Handler>(
         None
     };
 
-    match locate_or_pull_cc_object(config, &prep.cache_key).await {
+    match lookup {
         Ok(Some(cached)) => Reply {
             answer: Answer::CcHit {
                 object: super::os_bytes::encode(cached.object_path.as_os_str()),
@@ -885,7 +903,10 @@ async fn answer_cc_preprocessed<H: Handler>(
         },
         Ok(None) => {
             cc_flight.pending_manifest = pending_manifest.map(|boxed| *boxed);
-            *flight = Some(Flight(FlightKind::Cc(cc_flight)));
+            *flight = Some(Flight(FlightKind::CcMiss {
+                plan: cc_flight,
+                cache_key: prep.cache_key,
+            }));
             Reply::answer(Answer::CcMiss)
         }
         Err(error) => Reply::failed(format!("C/C++ cache lookup failed: {error}")),
@@ -936,20 +957,30 @@ async fn answer_cc_compiled<H: Handler>(
     flight: &mut Option<Flight<H::Pending>>,
     mut report: CcCompiled,
 ) -> Reply<H::Pending> {
-    let cc_flight = take_cc_flight(flight);
+    let Some(Flight(FlightKind::CcMiss {
+        mut plan,
+        cache_key,
+    })) = flight.take()
+    else {
+        return Reply::failed("the connection has no C/C++ miss awaiting a report");
+    };
     let Some(config) = handler.cc_config() else {
         return Reply::failed("the build has no config for the C/C++ cache");
     };
     if !crate::cc::is_cache_key(&report.cache_key) {
         return Reply::failed("malformed C/C++ cache key");
     }
-    if let Some(flight) = &cc_flight {
-        flight.bind_codegen_inputs(&mut report.cache_key);
+    plan.bind_codegen_inputs(&mut report.cache_key);
+    if report.cache_key != cache_key {
+        return Reply::failed("reported C/C++ key does not match the cache miss");
     }
     let output_path = match report.output_path() {
         Ok(path) => path,
         Err(error) => return Reply::failed(error),
     };
+    if !plan.matches_output(&output_path) {
+        return Reply::failed("reported C/C++ output does not match the planned output");
+    }
     let record = if report.success {
         if report.diagnostics_truncated {
             tracing::warn!(
@@ -959,27 +990,16 @@ async fn answer_cc_compiled<H: Handler>(
             );
             return Reply::answer(Answer::Received);
         }
-        let (direct_manifest, bucket_portable) = if let Some(mut cc_flight) = cc_flight {
-            let direct_manifest = cc_flight
-                .pending_manifest
-                .take()
-                .filter(|pending| pending.cache_key == report.cache_key)
-                .map(Box::new);
-            let bucket_portable = cc_flight.bucket_portable;
-            let inputs_stable =
-                smol::unblock(move || crate::cc::inputs_stable_after_compile(&cc_flight)).await;
-            if !inputs_stable {
-                tracing::warn!(
-                    cache_key = %report.cache_key,
-                    output_path = %output_path.display(),
-                    "C/C++ source or included header changed during compilation; skipping cache store"
-                );
-                return Reply::answer(Answer::Received);
-            }
-            (direct_manifest, bucket_portable)
-        } else {
-            (None, false)
-        };
+        let direct_manifest = plan.pending_manifest.take().map(Box::new);
+        let bucket_portable = plan.bucket_portable;
+        if !smol::unblock(move || crate::cc::inputs_stable_after_compile(&plan)).await {
+            tracing::warn!(
+                cache_key = %report.cache_key,
+                output_path = %output_path.display(),
+                "C/C++ compiler or inputs changed during compilation; skipping cache store"
+            );
+            return Reply::answer(Answer::Received);
+        }
         // The path is the wrapper's word and this process is not
         // sandboxed: the file is opened and checked as one descriptor,
         // and staged from it, so a refused path is never read.
@@ -1031,16 +1051,6 @@ async fn answer_cc_compiled<H: Handler>(
             completion: None,
             kind: ReportKind::Cc(record),
         }),
-    }
-}
-
-fn take_cc_flight<P>(flight: &mut Option<Flight<P>>) -> Option<Box<crate::cc::CcFlight>> {
-    match flight.take() {
-        Some(Flight(FlightKind::Cc(state))) => Some(state),
-        other => {
-            *flight = other;
-            None
-        }
     }
 }
 

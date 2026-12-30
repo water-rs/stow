@@ -31,9 +31,8 @@ pub enum Request {
     /// [`Answer::CcHit`] or [`Answer::CcMiss`]; a hit's records are
     /// written after the answer.
     CcLookup(CcLookup),
-    /// The C compiler wrapper reporting the compile a [`Answer::CcMiss`]
-    /// sent it to run. Answered with [`Answer::Received`] once the object
-    /// is snapshotted; the store and its records follow the answer.
+    /// The C compiler wrapper reporting a miss after [`Request::CcPreprocessed`]
+    /// on this connection. A key-only lookup carries no plan to validate.
     CcCompiled(CcCompiled),
     /// Whether the build's C/C++ object cache is on. Asked before the
     /// wrapper spends the compiler on a cache key. Answered with
@@ -501,7 +500,7 @@ impl CcDiagnostics {
     }
 }
 
-/// The wrapper reporting the compile a [`CcLookup`] miss sent it to run.
+/// The wrapper reporting a compile after a planned C/C++ miss.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CcCompiled {
     /// The key the miss was for.
