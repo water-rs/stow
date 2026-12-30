@@ -1088,11 +1088,15 @@ fn stable_output_name<'a>(
     record: &CapturedRustcArtifact,
     output: &'a CapturedRustcOutput,
 ) -> Option<&'a OsStr> {
-    if !record.extra_filename.is_empty()
+    bundled_name(&record.extra_filename, output)
+}
+
+pub fn bundled_name<'a>(suffix: &str, output: &'a CapturedRustcOutput) -> Option<&'a OsStr> {
+    if !suffix.is_empty()
         && output
             .path
             .file_stem()
-            .is_some_and(|stem| stem.to_string_lossy().ends_with(&record.extra_filename))
+            .is_some_and(|stem| stem.to_string_lossy().ends_with(suffix))
     {
         output.path.file_name()
     } else {
