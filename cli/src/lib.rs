@@ -9385,26 +9385,28 @@ async fn cached_non_additive_features(
     config: &StowConfig,
     dir: PathBuf,
 ) -> stow_types::non_additive::FeatureEvidence {
+    // Publish one scan per source directory. Parallel host and target
+    // requests must see the same evidence, even on an incomplete scan.
     let cached = config
         .non_additive_cache
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&dir)
         .cloned();
-    if let Some(cached) = cached {
-        return cached;
-    }
-    let scan_dir = dir.clone();
-    let found = smol::unblock(move || {
-        stow_types::non_additive::non_additive_features_in_package_dir(&scan_dir)
+    let cell = cached.unwrap_or_else(|| {
+        config
+            .non_additive_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(dir.clone())
+            .or_default()
+            .clone()
+    });
+    cell.get_or_init(|| {
+        smol::unblock(move || stow_types::non_additive::non_additive_features_in_package_dir(&dir))
     })
-    .await;
-    config
-        .non_additive_cache
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(dir, found.clone());
-    found
+    .await
+    .clone()
 }
 
 struct ExactInputs {
@@ -12157,6 +12159,34 @@ mod tests {
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
             exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_feature_lookups_share_one_scan_per_source() {
+        use stow_types::non_additive::FeatureEvidence;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = env_base_test_config(&tmp);
+        let dir = tmp.path().join("source");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[features]\nmode = []\n").unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[cfg(not(feature = \"mode\"))] pub fn f() {}",
+        )
+        .unwrap();
+        let load = || super::cached_non_additive_features(&config, dir.clone());
+        let expected = FeatureEvidence::from(std::collections::BTreeSet::from(["mode".to_owned()]));
+        let (host, target) = tokio::join!(load(), load());
+        assert_eq!(host, expected);
+        assert_eq!(target, expected);
+        let missing = tmp.path().join("missing");
+        assert_eq!(
+            super::cached_non_additive_features(&config, missing).await,
+            FeatureEvidence::default()
+        );
+        let cache = config.non_additive_cache.read().unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[&dir].get(), Some(&expected));
     }
 
     /// The shared `rustc -vV` the driver hands these tests.

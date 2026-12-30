@@ -211,14 +211,7 @@ impl SourceProgress {
                     "resolved source"
                 );
                 for (key, evidence) in source_non_additive {
-                    match non_additive.entry(key) {
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            entry.insert(evidence);
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut entry) => {
-                            entry.get_mut().merge(evidence);
-                        }
-                    }
+                    evidence.record(non_additive.entry(key));
                 }
                 sources.push(tasks);
             }

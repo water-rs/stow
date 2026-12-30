@@ -421,7 +421,10 @@ pub struct StowConfig {
 
 pub type NonAdditiveCache = Arc<
     std::sync::RwLock<
-        std::collections::HashMap<PathBuf, stow_types::non_additive::FeatureEvidence>,
+        std::collections::HashMap<
+            PathBuf,
+            Arc<OnceCell<stow_types::non_additive::FeatureEvidence>>,
+        >,
     >,
 >;
 

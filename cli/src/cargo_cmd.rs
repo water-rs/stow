@@ -9252,14 +9252,14 @@ mod tests {
             ("wasm32-unknown-unknown", true, "\"wasm32-unknown-unknown\""),
         ] {
             let unit_graph_json = overlay_test_unit_graph(dir.path(), platform_json);
-            let mut expanded = crate::workspace_deps::expanded_dependency_graph(
+            let expanded = crate::workspace_deps::expanded_dependency_graph(
                 unit_graph_json.as_bytes(),
                 target_given.then_some(target),
                 "x86_64-unknown-linux-gnu",
                 &rustc,
             )
             .expect("expand unit graph");
-            expanded.raw_unit_graph = unit_graph_json.into_bytes();
+            assert_eq!(expanded.raw_unit_graph, unit_graph_json.as_bytes());
 
             let project = ProjectFacts {
                 workspace_root: dir.path().to_path_buf(),

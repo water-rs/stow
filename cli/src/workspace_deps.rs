@@ -65,8 +65,7 @@ pub struct ExpandedDependencyGraph {
     /// The raw `cargo --unit-graph` stdout this graph was expanded
     /// from — the build stage's dependency-context check projects this
     /// onto the shared [`stow_types::unit_graph::TaskUnit`] model
-    /// (stow#588). Empty on rows decoded from a pre-588 cache.
-    #[serde(default)]
+    /// (stow#588).
     pub raw_unit_graph: Vec<u8>,
     /// Additional inputs in effect when Cargo resolved the graph.
     /// None means the arguments cannot be reproduced in a public build.
@@ -88,15 +87,12 @@ impl ExpandedDependencyGraph {
         (stow_types::identity::CrateName, semver::Version),
         stow_types::non_additive::FeatureEvidence,
     > {
-        self.non_additive_features
-            .iter()
-            .map(|entry| {
-                (
-                    (entry.crate_name.clone(), entry.version.clone()),
-                    entry.features.clone(),
-                )
-            })
-            .collect()
+        let mut observations = BTreeMap::new();
+        for entry in &self.non_additive_features {
+            let key = (entry.crate_name.clone(), entry.version.clone());
+            entry.features.clone().record(observations.entry(key));
+        }
+        observations
     }
 
     /// The units cargo's unit graph compiled, in the shared task-unit
@@ -108,8 +104,7 @@ impl ExpandedDependencyGraph {
     ///
     /// # Errors
     /// Re-parse failures and the conversion's consistency checks — see
-    /// [`unit_graph_task_units`]. An empty `raw_unit_graph` (a graph
-    /// decoded from a pre-588 cache) is an error, not an empty answer.
+    /// [`unit_graph_task_units`].
     pub fn task_units(
         &self,
         target: Option<&str>,
@@ -134,11 +129,15 @@ impl ExpandedDependencyGraph {
         target: Option<&str>,
         host_triple: &str,
     ) -> stow_types::error::Result<Vec<(stow_types::unit_graph::TaskUnit, u32)>> {
-        if self.raw_unit_graph.is_empty() {
-            return Err(stow_types::stow_error!(
-                "expanded dependency graph carries no raw unit graph (a pre-588 cached row) — cannot derive task units"
-            ));
-        }
+        unit_graph_task_units(
+            &self.unit_graph()?,
+            target,
+            host_triple,
+            self.compiler_inputs.as_ref(),
+        )
+    }
+
+    fn unit_graph(&self) -> stow_types::error::Result<UnitGraph<'_>> {
         let graph: UnitGraph<'_> = serde_json::from_slice(&self.raw_unit_graph)
             .wrap_err("parse cargo --unit-graph JSON")?;
         if graph.version != 1 {
@@ -147,7 +146,7 @@ impl ExpandedDependencyGraph {
                 graph.version
             ));
         }
-        unit_graph_task_units(&graph, target, host_triple, self.compiler_inputs.as_ref())
+        Ok(graph)
     }
 
     /// The compile profile cargo states for each node of this graph,
@@ -170,20 +169,7 @@ impl ExpandedDependencyGraph {
         &self,
         target: Option<&str>,
     ) -> stow_types::error::Result<crate::unit_node::NodeProfiles> {
-        if self.raw_unit_graph.is_empty() {
-            return Err(stow_types::stow_error!(
-                "expanded dependency graph carries no raw unit graph (a pre-588 cached row) — cannot derive node profiles"
-            ));
-        }
-        let graph: UnitGraph<'_> = serde_json::from_slice(&self.raw_unit_graph)
-            .wrap_err("parse cargo --unit-graph JSON")?;
-        if graph.version != 1 {
-            return Err(stow_types::stow_error!(
-                "cargo --unit-graph reported version {}; only version 1 is understood",
-                graph.version
-            ));
-        }
-        unit_node_profiles(&graph, target)
+        unit_node_profiles(&self.unit_graph()?, target)
     }
 
     /// Build the [`crate::unit_node::UnitNodeTable`] for this graph in one
@@ -197,20 +183,7 @@ impl ExpandedDependencyGraph {
         &self,
         target: Option<&str>,
     ) -> stow_types::error::Result<crate::unit_node::UnitNodeTable> {
-        if self.raw_unit_graph.is_empty() {
-            return Err(stow_types::stow_error!(
-                "expanded dependency graph carries no raw unit graph (a pre-588 cached row) — cannot derive node profiles"
-            ));
-        }
-        let graph: UnitGraph<'_> = serde_json::from_slice(&self.raw_unit_graph)
-            .wrap_err("parse cargo --unit-graph JSON")?;
-        if graph.version != 1 {
-            return Err(stow_types::stow_error!(
-                "cargo --unit-graph reported version {}; only version 1 is understood",
-                graph.version
-            ));
-        }
-        let (profiles, features) = unit_node_profiles_and_features(&graph, target)?;
+        let (profiles, features) = unit_node_profiles_and_features(&self.unit_graph()?, target)?;
         Ok(
             crate::unit_node::UnitNodeTable::from_expanded_with_unnamed_features(
                 &self.entries,
@@ -631,16 +604,14 @@ async fn expand_unit_graph_output(
             &env,
             target.as_deref().unwrap_or(&host_triple),
         )?;
-        let mut graph = expand_with_flags(
-            &stdout,
+        expand_with_flags(
+            stdout,
             target.as_deref(),
             &host_triple,
             &rustc_version,
             inputs,
             matching,
-        )?;
-        graph.raw_unit_graph = stdout;
-        Ok(graph)
+        )
     })
     .await
 }
@@ -807,7 +778,7 @@ pub fn expanded_dependency_graph(
     rustc_version: &stow_types::identity::WireRustcVersion,
 ) -> stow_types::error::Result<ExpandedDependencyGraph> {
     expand_with_flags(
-        unit_graph_json,
+        unit_graph_json.to_vec(),
         target,
         host_triple,
         rustc_version,
@@ -817,7 +788,7 @@ pub fn expanded_dependency_graph(
 }
 
 fn expand_with_flags(
-    unit_graph_json: &[u8],
+    unit_graph_json: Vec<u8>,
     target: Option<&str>,
     host_triple: &str,
     rustc_version: &stow_types::identity::WireRustcVersion,
@@ -825,7 +796,7 @@ fn expand_with_flags(
     matching: FeatureMatching,
 ) -> stow_types::error::Result<ExpandedDependencyGraph> {
     let graph: UnitGraph<'_> =
-        serde_json::from_slice(unit_graph_json).wrap_err("parse cargo --unit-graph JSON")?;
+        serde_json::from_slice(&unit_graph_json).wrap_err("parse cargo --unit-graph JSON")?;
     if graph.version != 1 {
         return Err(stow_types::stow_error!(
             "cargo --unit-graph reported version {} (toolchain {}); only version 1 is understood",
@@ -848,11 +819,7 @@ fn expand_with_flags(
         entries,
         direct_dependencies,
         local_manifests,
-        // `resolve_exact_dependency_graph` fills this from the stdout
-        // it already holds; direct parse callers get an empty marker —
-        // `task_units` fails on it rather than answering without the
-        // raw graph.
-        raw_unit_graph: Vec::new(),
+        raw_unit_graph: unit_graph_json,
         compiler_inputs,
         non_additive_features,
     })
@@ -872,18 +839,19 @@ fn collect_non_additive_features(graph: &UnitGraph<'_>) -> Vec<PackageNonAdditiv
         ) else {
             continue;
         };
-        let key = (crate_name.clone(), semver_ver.clone());
-        if !seen.insert(key) {
-            continue;
-        }
-        let features = unit
+        // Host, target and build script units often share one tree.
+        // A missing path is an observation too, in either order.
+        let root = unit
             .target
             .src_path
             .as_deref()
-            .and_then(stow_types::non_additive::enclosing_package_dir)
-            .map_or_default(|dir| {
-                stow_types::non_additive::non_additive_features_in_package_dir(&dir)
-            });
+            .and_then(stow_types::non_additive::enclosing_package_dir);
+        if !seen.insert((unit.pkg_id, root.clone())) {
+            continue;
+        }
+        let features = root
+            .as_deref()
+            .map_or_default(stow_types::non_additive::non_additive_features_in_package_dir);
         out.push(PackageNonAdditiveFeatures {
             crate_name,
             version: semver_ver,
@@ -4067,7 +4035,7 @@ mod observed_miss_tests {
 mod unit_graph_tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
 
@@ -5619,6 +5587,10 @@ mod unit_graph_tests {
         let expanded =
             super::expanded_dependency_graph(&raw, None, "x86_64-unknown-linux-gnu", rustc_test())
                 .expect("expand");
+        assert_eq!(expanded.raw_unit_graph, raw);
+        let mut incomplete = serde_json::to_value(&expanded).unwrap();
+        incomplete.as_object_mut().unwrap().remove("raw_unit_graph");
+        assert!(serde_json::from_value::<super::ExpandedDependencyGraph>(incomplete).is_err());
 
         // Remove the package directory so any filesystem re-walk would yield empty.
         std::fs::remove_dir_all(&pkg_dir).expect("remove pkg dir");
@@ -5636,6 +5608,63 @@ mod unit_graph_tests {
             Some(&std::collections::BTreeSet::from(["dlopen".to_owned()]).into()),
             "precomputed non-additive features must survive JSON round-trip without re-walking disk"
         );
+    }
+
+    #[test]
+    fn feature_evidence_survives_source_order_and_graph_reload() {
+        use stow_types::non_additive::FeatureEvidence;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = |name: &str| {
+            let root = tmp.path().join(name);
+            write(
+                &root,
+                "Cargo.toml",
+                "[package]\nname = \"example\"\nversion = \"1.0.0\"\n[features]\none = []\ntwo = []\n",
+            );
+            write(
+                &root,
+                "src/lib.rs",
+                &format!("#[cfg(not(feature = {name:?}))] pub fn f() {{}}"),
+            );
+            root.join("src/lib.rs")
+        };
+        let unit = |path: Option<PathBuf>| {
+            serde_json::json!({
+                "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#example@1.0.0",
+                "target": { "kind": ["lib"], "src_path": path },
+                "profile": { "name": "dev", "opt_level": "0", "debuginfo": 2, "debug_assertions": true, "overflow_checks": true, "panic": "unwind", "strip": { "deferred": "None" } },
+                "mode": "build",
+                "platform": null,
+            })
+        };
+        let a = unit(Some(source("one")));
+        let b = unit(Some(source("two")));
+        let missing = unit(None);
+        let both = FeatureEvidence::from(std::collections::BTreeSet::from([
+            "one".to_owned(),
+            "two".to_owned(),
+        ]));
+        for (second, expected) in [(&b, both), (&missing, FeatureEvidence::default())] {
+            for order in [[&a, second, &a], [second, &a, &a]] {
+                let data = serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "roots": [0,1,2], "units": order,
+                }))
+                .unwrap();
+                let graph = super::expanded_dependency_graph(
+                    &data,
+                    None,
+                    "x86_64-unknown-linux-gnu",
+                    rustc_test(),
+                )
+                .unwrap();
+                assert_eq!(graph.non_additive_features.len(), 2);
+                let decoded: super::ExpandedDependencyGraph =
+                    serde_json::from_slice(&serde_json::to_vec(&graph).unwrap()).unwrap();
+                let evidence = decoded.non_additive_features();
+                assert_eq!(evidence.len(), 1);
+                assert_eq!(evidence.values().next(), Some(&expected));
+            }
+        }
     }
 
     #[test]
@@ -5889,14 +5918,14 @@ mod unit_graph_tests {
                 "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
             );
             let raw = line_only_unit_graph_json(dir.path(), spelling);
-            let mut graph = super::expanded_dependency_graph(
+            let graph = super::expanded_dependency_graph(
                 &raw,
                 None,
                 "x86_64-unknown-linux-gnu",
                 rustc_test(),
             )
             .unwrap_or_else(|error| panic!("expand {spelling}: {error}"));
-            graph.raw_unit_graph = raw;
+            assert_eq!(graph.raw_unit_graph, raw);
 
             let entries = index(&graph.entries);
             assert!(
