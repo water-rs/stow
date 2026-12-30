@@ -20,6 +20,25 @@ pub fn assert_target_env() {
     }
 }
 
+#[cfg(unix)]
+pub fn check_socket_dir(grant: &std::path::Path) {
+    use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+
+    let dir = std::env::temp_dir();
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let run = dir.join("workspace/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let _listener = UnixListener::bind(run.join("ready.sock")).unwrap();
+    let helper = run.join("helper");
+    std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+    let status = std::process::Command::new(helper)
+        .arg("--list")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(grant.with_file_name("socket-dir"), dir.to_str().unwrap()).unwrap();
+}
+
 #[test]
 fn target_environment() {
     assert_target_env();
