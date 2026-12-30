@@ -21,6 +21,18 @@ struct Restrictions {
 pub struct FeatureEvidence(Option<Restrictions>);
 
 impl FeatureEvidence {
+    /// Retain all observations for a release, including an incomplete
+    /// first scan. An absent entry has no observations yet.
+    pub fn record<K: Ord>(self, entry: std::collections::btree_map::Entry<'_, K, Self>) {
+        use std::collections::btree_map::Entry;
+        match entry {
+            Entry::Vacant(slot) => {
+                slot.insert(self);
+            }
+            Entry::Occupied(mut slot) => slot.get_mut().merge(self),
+        }
+    }
+
     pub(crate) fn rejects(&self, feature: &str, requested: &[String]) -> bool {
         self.0.as_ref().is_none_or(|rules| {
             rules.always.contains(feature)
