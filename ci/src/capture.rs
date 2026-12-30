@@ -1326,19 +1326,23 @@ async fn build_capture_record(
     })?;
     let products = collect_outputs(parsed, original_alias_source, host)?;
     let outputs = macro_debug::collect(parsed, host, products).await?;
-    let outputs = snapshot_outputs(capture_dir, parsed, outputs).await?;
-    if outputs.is_empty() {
-        return Err(stow_types::stow_error!(
-            "cacheable rustc invocation produced no restorable outputs for {}",
-            parsed.crate_name
-        ));
-    }
-    let dependencies = load_recorded_dependencies(capture_dir, parsed).await?;
     let registry_identity = stow_types::public_cache::detect_registry_crate_version(parsed)?;
     let CapturedEnvironment {
         env_deps,
         nonrelocatable_program,
+        evidence,
     } = captured_environment(parsed).await?;
+    let required = evidence
+        .as_ref()
+        .map(|directory| {
+            registry_identity
+                .as_ref()
+                .map(|(package, _)| (package.as_str(), directory))
+                .ok_or_else(unshareable_directory)
+        })
+        .transpose()?;
+    let outputs = snapshot_outputs(capture_dir, parsed, outputs, required).await?;
+    let dependencies = load_recorded_dependencies(capture_dir, parsed).await?;
 
     Ok(CapturedRustcArtifact {
         crate_name: parsed.crate_name.clone(),
@@ -1393,6 +1397,13 @@ async fn build_capture_record(
 struct CapturedEnvironment {
     env_deps: Vec<stow_types::rustc::EnvDep>,
     nonrelocatable_program: bool,
+    evidence: Option<stow_cli::build_consume::OutputDirectory>,
+}
+
+fn unshareable_directory() -> stow_types::error::Error {
+    stow_types::stow_error!(
+        "unshareable rustc input: OUT_DIR used outside a relocatable include without verifiable output evidence"
+    )
 }
 
 async fn captured_environment(
@@ -1419,16 +1430,20 @@ async fn captured_environment(
     let program = proc_macro || parsed.is_build_script();
     smol::unblock(move || {
         let mut nonrelocatable_program = false;
+        let mut evidence = None;
         if let Some(dir) = out_dir.as_deref() {
             if !stow_cli::build_consume::relocatable_env_paths(&dep_info, dir, Some(&cwd)) {
-                if !proc_macro {
-                    return Err(stow_types::stow_error!(
-                        "unshareable rustc input: OUT_DIR used outside a relocatable include"
-                    ));
+                if proc_macro {
+                    // The scanner excludes the program from the upload plan.
+                    nonrelocatable_program = true;
+                } else if program {
+                    return Err(unshareable_directory());
+                } else {
+                    // A hash, length or other transformed path cannot prove
+                    // nonrelocatability to the publisher. Require the path
+                    // itself in a stable output before retaining this unit.
+                    evidence = Some(stow_cli::build_consume::OutputDirectory::new(dir));
                 }
-                // Keep the captured unit for the signed local-program claim.
-                // The scanner excludes its executable from the upload plan.
-                nonrelocatable_program = true;
             }
         } else if stow_types::rustc::parse_dep_info_env_deps(&dep_info)
             .iter()
@@ -1449,6 +1464,7 @@ async fn captured_environment(
         Ok(CapturedEnvironment {
             env_deps,
             nonrelocatable_program,
+            evidence,
         })
     })
     .await
@@ -1643,9 +1659,13 @@ async fn snapshot_outputs(
     capture_dir: &std::path::Path,
     parsed: &ParsedRustcArgs,
     outputs: Vec<CapturedRustcOutput>,
+    mut required: Option<(&str, &stow_cli::build_consume::OutputDirectory)>,
 ) -> stow_types::error::Result<Vec<CapturedRustcOutput>> {
     if outputs.is_empty() {
-        return Ok(outputs);
+        return Err(stow_types::stow_error!(
+            "cacheable rustc invocation produced no restorable outputs for {}",
+            parsed.crate_name
+        ));
     }
     let c_metadata = parsed.c_metadata.as_deref().unwrap_or("no-metadata");
     let stamp = SystemTime::now()
@@ -1707,8 +1727,18 @@ async fn snapshot_outputs(
                 output.path.display()
             ));
         }
+        if let Some((package, directory)) = required
+            && crate::dep_scan::bundled_name(&parsed.extra_filename, &output).is_some()
+            && directory.embedded_in(&snapshot_bytes)
+            && crate::embedded::directory_digest(package, &snapshot_bytes).is_some()
+        {
+            required = None;
+        }
         output.snapshot_path = Some(snapshot_path);
         snapshot_outputs.push(output);
+    }
+    if required.is_some() {
+        return Err(unshareable_directory());
     }
     Ok(snapshot_outputs)
 }
@@ -2064,8 +2094,13 @@ pub mod tests {
         std::os::unix::fs::symlink(&target, &rlib).expect("swap in symlink");
 
         let capture_dir = tempdir.path().join("capture");
-        let error = smol::block_on(super::snapshot_outputs(&capture_dir, &stable, outputs))
-            .expect_err("a swapped-in symlink must be refused");
+        let error = smol::block_on(super::snapshot_outputs(
+            &capture_dir,
+            &stable,
+            outputs,
+            None,
+        ))
+        .expect_err("a swapped-in symlink must be refused");
         assert!(
             error.to_string().contains("without following symlinks"),
             "{error}"
@@ -3337,6 +3372,45 @@ pub mod tests {
     }
 
     #[test]
+    fn directory_evidence_must_survive_bundling() {
+        let tempdir = tempdir().unwrap();
+        let dir = tempdir.path();
+        let generated = dir.join("build/demo/47d1962f861b84d6/out");
+        std::fs::create_dir_all(&generated).unwrap();
+        let directory = stow_cli::build_consume::OutputDirectory::new(&generated);
+        let stable = parsed_lib("demo", dir.to_owned(), "-47d1962f861b84d6");
+        let alias = parsed_lib("demo", dir.to_owned(), "-9168d4b8524764cc");
+        let capture = dir.join("capture");
+        let evidence = |parsed| {
+            smol::block_on(super::snapshot_outputs(
+                &capture,
+                &stable,
+                collect_outputs(parsed, None, "aarch64-apple-darwin").unwrap(),
+                Some(("demo", &directory)),
+            ))
+        };
+        let path = generated.as_os_str().as_encoded_bytes();
+        std::fs::write(alias.output_rlib_path().unwrap(), path).unwrap();
+        assert!(
+            evidence(&alias)
+                .unwrap_err()
+                .to_string()
+                .contains("without verifiable output evidence")
+        );
+        let library = stable.output_rlib_path().unwrap();
+        std::fs::write(
+            &library,
+            dir.join("build/demo/9168d4b8524764cc/out")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        assert!(evidence(&stable).is_err());
+        std::fs::write(&library, path).unwrap();
+        evidence(&stable).unwrap();
+    }
+
+    #[test]
     fn build_capture_record_captures_all_tracked_env_deps_on_rlib_excluding_out_dir() {
         let tempdir = tempdir().expect("tempdir");
         let out_dir = tempdir.path().join("deps");
@@ -3410,11 +3484,28 @@ pub mod tests {
                 "nonrelocatable_program remains scoped to build-scripts and proc-macros"
             );
             std::fs::write(&source, r#"const PATH: &str = env!("OUT_DIR");"#).unwrap();
-            let err = super::captured_environment(&stable).await.unwrap_err();
+            let env = super::captured_environment(&stable).await.unwrap();
+            let directory = env.evidence.as_ref().unwrap();
+            let freeze = |package| {
+                super::snapshot_outputs(
+                    &capture_dir,
+                    &stable,
+                    collect_outputs(&stable, None, "aarch64-apple-darwin").unwrap(),
+                    Some((package, directory)),
+                )
+            };
+            let err = freeze("demo").await.unwrap_err();
             assert!(
                 err.to_string()
                     .contains("OUT_DIR used outside a relocatable include")
             );
+            std::fs::write(
+                stable.output_rlib_path().unwrap(),
+                generated.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            assert!(freeze("unrelated").await.is_err());
+            freeze("demo").await.unwrap();
         });
     }
 }
