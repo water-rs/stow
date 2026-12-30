@@ -39,6 +39,9 @@ pub struct RebuildArgs {
     /// Select roots publishing these exact bundle digests instead of unbound rows.
     #[arg(long = "bundle", conflicts_with = "changed_hosts_only")]
     bundles: Vec<String>,
+    /// Select owners still missing signed library or build-script outputs.
+    #[arg(long, conflicts_with_all = ["bundles", "changed_hosts_only"])]
+    missing: bool,
     /// Revisit a submitted range for roots whose runner host changed.
     #[arg(long)]
     changed_hosts_only: bool,
@@ -51,6 +54,7 @@ pub struct RebuildArgs {
 /// a bundle and all of their publishing tasks must be rebuilt.
 #[derive(Default)]
 struct Selection {
+    missing_only: bool,
     requested: BTreeMap<String, bool>,
     owners: BTreeSet<String>,
     explicit: BTreeSet<String>,
@@ -71,7 +75,18 @@ impl Selection {
         })
     }
 
+    fn missing() -> Self {
+        Self {
+            missing_only: true,
+            ..Self::default()
+        }
+    }
+
     fn selects(&mut self, row: &ArtifactIndexRow) -> bool {
+        if self.missing_only {
+            // A hole belongs to a task, even when none of its rows survived.
+            return false;
+        }
         if self.requested.is_empty() {
             return Withdrawals::default().excludes_row(row);
         }
@@ -101,6 +116,20 @@ struct Input {
     deps: Vec<String>,
     rebuild: bool,
     explicit: ExplicitSpelling,
+}
+
+impl Input {
+    fn program(program: super::LocalProcMacro) -> Result<(String, Self)> {
+        Ok((
+            program.verified_task_id()?,
+            Self {
+                identity: program.node,
+                deps: program.dependency_task_ids,
+                rebuild: false,
+                explicit: ExplicitSpelling::KeysAsNative,
+            },
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -215,6 +244,16 @@ impl Inputs {
 
     fn add_selected(&mut self, index: ArtifactIndex, selection: &mut Selection) -> Result<()> {
         for (owner, keys) in &index.outputs.missing {
+            if selection.missing_only
+                && !keys.is_empty()
+                && !index
+                    .outputs
+                    .local_builds
+                    .get(owner)
+                    .is_some_and(stow_types::eligibility::GeneratedConflict::is_current)
+            {
+                selection.owners.insert(owner.clone());
+            }
             if keys
                 .values()
                 .any(|output| output.invocation == UnitInvocation::Target)
@@ -238,7 +277,11 @@ impl Inputs {
             |row| selection.selects(row),
         )?;
         for program in index.local_programs {
-            self.program(program)?;
+            let (id, node) = Input::program(program)?;
+            if selection.missing_only {
+                selection.owners.remove(&id);
+            }
+            self.insert(id, node);
         }
         for (id, repair) in index.outputs.repairs {
             let deps = repair.dependency_task_ids;
@@ -261,19 +304,6 @@ impl Inputs {
                 },
             );
         }
-        Ok(())
-    }
-
-    fn program(&mut self, program: super::LocalProcMacro) -> Result<()> {
-        self.insert(
-            program.verified_task_id()?,
-            Input {
-                identity: program.node,
-                deps: program.dependency_task_ids,
-                rebuild: false,
-                explicit: ExplicitSpelling::KeysAsNative,
-            },
-        );
         Ok(())
     }
 
@@ -730,7 +760,11 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
     {
         return Err(stow_error!("expected signed index manifest digests"));
     }
-    let mut selection = Selection::new(args.bundles)?;
+    let mut selection = if args.missing {
+        Selection::missing()
+    } else {
+        Selection::new(args.bundles)?
+    };
     let context = PullContext::connect_in(&rustc, IndexChannel::Live).await?;
     let mut inputs = Inputs::default();
     // Keep at most two decoded snapshots resident while projecting the graph.
@@ -788,7 +822,7 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index_cmd::tests::{prev_index, record};
+    use crate::index_cmd::tests::{evidence_task, local_program_pair, prev_index, record};
     use stow_types::api::ArtifactRecord;
     use stow_types::records::record_to_index_row;
 
@@ -1206,19 +1240,20 @@ mod tests {
         super::super::apply_withdrawals(&mut index, &Withdrawals::parse(&digest).unwrap()).unwrap();
         assert_eq!(index.rows, [leaf]);
         let encoded = stow_shim::encode_index(&index).unwrap();
-        let mut selection = Selection::new(vec![digest]).unwrap();
-        let mut inputs = Inputs::default();
-        inputs
-            .add_selected(ArtifactIndex::decode(&encoded).unwrap(), &mut selection)
-            .unwrap();
-        assert_eq!(
-            inputs.batch(0, 1, selection.ensure_complete().unwrap()),
-            (1, BTreeSet::new())
-        );
-        let tree = inputs.tree(1).unwrap();
-        let selected = &tree.nodes[tree.roots[0] as usize];
-        assert_eq!(selected.task_id, owner);
-        assert_eq!(tree.nodes[selected.deps[0] as usize].task_id, leaf_id);
+        for mut selection in [Selection::new(vec![digest]).unwrap(), Selection::missing()] {
+            let mut inputs = Inputs::default();
+            inputs
+                .add_selected(ArtifactIndex::decode(&encoded).unwrap(), &mut selection)
+                .unwrap();
+            assert_eq!(
+                inputs.batch(0, 1, selection.ensure_complete().unwrap()),
+                (1, BTreeSet::new())
+            );
+            let tree = inputs.tree(1).unwrap();
+            let selected = &tree.nodes[tree.roots[0] as usize];
+            assert_eq!(selected.task_id, owner);
+            assert_eq!(tree.nodes[selected.deps[0] as usize].task_id, leaf_id);
+        }
     }
 
     #[test]
@@ -1273,6 +1308,105 @@ mod tests {
         let owners = selection.ensure_complete().unwrap();
         assert_eq!(inputs.batch(1, 1, owners), (2, BTreeSet::from([other])));
         assert!(!inputs.0[&owner].rebuild);
+    }
+
+    #[test]
+    fn missing_is_independent_of_bundle_and_changed_host_ranges() {
+        use clap::Parser as _;
+        let args = [
+            "stow-admin",
+            "preheat",
+            "rebuild-inputs",
+            "--rustc-version",
+            "1.88.0",
+            "--manifests",
+            "{}",
+            "--priority",
+            "1",
+            "--missing",
+        ];
+        assert!(crate::Cli::try_parse_from(args).is_ok());
+        let digest = record("aaaa1111").bundle_digest;
+        for extra in [
+            &["--bundle", digest.as_str()][..],
+            &["--changed-hosts-only"],
+        ] {
+            let error = crate::Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()))
+                .err()
+                .expect("selectors conflict");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn missing_ranges_use_only_outstanding_owners_even_for_shared_scripts() {
+        let mut historical = record_to_index_row(&record("11111111"));
+        historical.output_instance = None;
+        let mut library = record_to_index_row(&record("22222222"));
+        library.crate_name = "zerocopy".parse().unwrap();
+        let mut index = prev_index(vec![historical.clone(), library.clone()], 9);
+        let existing = index.row_task_id(&library).unwrap();
+        let mut other = library.clone();
+        other.crate_name = "syn".parse().unwrap();
+        let absent = index.row_task_id(&other).unwrap();
+        let mut local = library;
+        local.crate_name = "quote".parse().unwrap();
+        let task = evidence_task(&index, &local);
+        let proof = stow_types::eligibility::GeneratedConflict::observed(
+            &task,
+            "rustc 1.88.0 (04b871bb4 2026-01-01)",
+            UnitInvocation::Native,
+            BTreeSet::new(),
+            "6".repeat(64),
+            ["7".repeat(64), "8".repeat(64)],
+            ["1".repeat(64), "1".repeat(64)],
+        )
+        .unwrap();
+        index.header.rustc_full_version = Some(proof.rustc_full_version.clone());
+        index
+            .outputs
+            .local_builds
+            .insert(task.task_id.clone(), proof);
+        let script = record("33333333");
+        let output = stow_types::index::TaskOutput {
+            bundle_digest: script.bundle_digest,
+            invocation: UnitInvocation::Target,
+        };
+        let (_, program) = local_program_pair();
+        let program_id = program.verified_task_id().unwrap();
+        index.local_programs.push(program);
+        for id in [&existing, &absent, &task.task_id, &program_id] {
+            let keys = BTreeMap::from([(script.compile_key.clone(), output.clone())]);
+            index.outputs.scripts.insert(id.clone(), keys.clone());
+            index.outputs.missing.insert(id.clone(), keys);
+        }
+        index
+            .outputs
+            .missing
+            .get_mut(&existing)
+            .unwrap()
+            .insert(record("44444444").compile_key, output);
+        let encoded = stow_shim::encode_index(&index).unwrap();
+        let sorted = BTreeSet::from([existing.clone(), absent.clone()]);
+        for (offset, id) in sorted.iter().enumerate() {
+            let mut inputs = Inputs::default();
+            let mut selection = Selection::missing();
+            inputs
+                .add_selected(ArtifactIndex::decode(&encoded).unwrap(), &mut selection)
+                .unwrap();
+            let explicit = std::mem::take(&mut selection.explicit);
+            let (total, recover) = inputs.batch(offset, 1, selection.ensure_complete().unwrap());
+            assert_eq!(total, 2);
+            assert_eq!(recover.contains(&absent), id == &absent);
+            inputs.restore_spellings(explicit).unwrap();
+            assert_eq!(inputs.0[&existing].explicit, ExplicitSpelling::KeysApart);
+            assert_eq!(inputs.0[&existing].rebuild, id == &existing);
+            assert!(!inputs.0[&program_id].rebuild);
+            assert!(!inputs.0[&index.row_task_id(&historical).unwrap()].rebuild);
+        }
+        let mut inputs = Inputs::default();
+        inputs.add(index).unwrap();
+        assert_eq!(inputs.batch(0, usize::MAX, BTreeSet::new()).0, 1);
     }
 
     #[test]

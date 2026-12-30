@@ -4310,7 +4310,7 @@ mod tests {
         parent_id
     }
 
-    fn evidence_task(
+    pub(super) fn evidence_task(
         base: &ArtifactIndex,
         owner: &ArtifactIndexRow,
     ) -> stow_types::api::BuildTaskPayload {
@@ -5024,13 +5024,7 @@ mod tests {
         assert_eq!(scripts, ["b5c00001", "b5c00002"]);
     }
 
-    /// The O(change) gate: a second export over N folded records plus k
-    /// new ones pulls exactly k records artifacts — the folded set, not
-    /// the store, is what a pass re-reads. And a second rustc's tags —
-    /// its records, and its own folded/index pair — are never pulled by
-    /// R's pass at all.
-    #[tokio::test]
-    async fn a_local_program_is_folded_and_reported_without_a_bundle() {
+    pub(super) fn local_program_pair() -> (ArtifactIndexRow, LocalProcMacro) {
         let mut row = record("aaaa1111");
         row.unit_shape.side = stow_types::public_cache::UnitSide::Host;
         row.unit_shape.kind = stow_types::public_cache::UnitKind::Linked;
@@ -5039,14 +5033,13 @@ mod tests {
         row.artifact_kind = ArtifactKind::ProcMacro;
         row.crate_types = vec![RustCrateType::ProcMacro];
         let old = record_to_index_row(&row);
-        let key = (row.target.clone(), row.rustc_version.clone());
         let program = LocalProcMacro {
             node: stow_types::task_graph::TaskNodeIdentity {
                 crate_name: row.crate_name,
                 version: row.version,
                 features_json: row.features_json,
                 target: row.target,
-                rustc_version: row.rustc_version.clone(),
+                rustc_version: row.rustc_version,
                 host_side: row.unit_shape.side == stow_types::public_cache::UnitSide::Host,
                 profile: row.node_profile,
             },
@@ -5056,6 +5049,16 @@ mod tests {
             c_metadata: row.c_metadata,
             unit_shape: row.unit_shape,
         };
+        (old, program)
+    }
+
+    #[tokio::test]
+    async fn a_local_program_is_folded_and_reported_without_a_bundle() {
+        let (old, program) = local_program_pair();
+        let key = (
+            program.node.target.clone(),
+            program.node.rustc_version.clone(),
+        );
         let programs = BTreeMap::from([(key.clone(), vec![program.clone()])]);
         let marks = BTreeMap::from([(key.clone(), BTreeSet::from(["records-test".to_owned()]))]);
         let slices = merge_exports(
@@ -5064,7 +5067,7 @@ mod tests {
             BTreeMap::new(),
             &programs,
             &marks,
-            &row.rustc_version,
+            &key.1,
             ExportOptions::default(),
         )
         .unwrap();
@@ -5206,6 +5209,11 @@ mod tests {
         }
     }
 
+    /// The O(change) gate: a second export over N folded records plus k
+    /// new ones pulls exactly k records artifacts — the folded set, not
+    /// the store, is what a pass re-reads. And a second rustc's tags —
+    /// its records, and its own folded/index pair — are never pulled by
+    /// R's pass at all.
     #[test]
     fn second_export_pulls_only_new_records() {
         let rustc = WireRustcVersion::parse(RUSTC).expect("rustc");

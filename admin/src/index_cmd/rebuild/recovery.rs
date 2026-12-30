@@ -54,7 +54,8 @@ fn project(id: &str, rustc: &WireRustcVersion, records: BuildRecords) -> Result<
         inputs.rows(&first.target, rustc, rows, |_| false)?;
     }
     for program in records.local_programs {
-        inputs.program(program)?;
+        let (task, node) = Input::program(program)?;
+        inputs.insert(task, node);
     }
     let node = inputs
         .0
