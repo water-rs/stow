@@ -2,7 +2,7 @@
 //! both commands talk to `api.github.com` directly with the operator's
 //! token; the edge is not involved.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -854,6 +854,24 @@ struct Coverage<Row> {
     gap: Incomplete,
     parent: Option<usize>,
     rows: BTreeMap<u64, Row>,
+    partial_ids: BTreeSet<u64>,
+}
+
+impl<Row> Coverage<Row> {
+    fn record_child(&mut self, child: &Incomplete) -> stow_types::error::Result<()> {
+        // A whole burst can fall in one half. Its filtered population
+        // can even grow during pagination. Creation times cannot move
+        // between disjoint children, so a repeated ID proves a bad read.
+        if (child.observed.is_empty() && self.gap.observed.is_empty())
+            || child
+                .observed
+                .iter()
+                .any(|id| !self.partial_ids.insert(*id))
+        {
+            return Err(child.error());
+        }
+        Ok(())
+    }
 }
 
 enum RangeOutcome<Row> {
@@ -958,7 +976,7 @@ where
 /// mid-read never join the answer — it does not freeze mutable row
 /// state: GitHub is not a snapshot, and rows changing status between
 /// pages can leave holes. Read disjoint halves of an incomplete
-/// window while the declared population shrinks. Every reconstructed
+/// window while the creation interval shrinks. Every reconstructed
 /// window must cover its own observed IDs and largest declared count.
 pub async fn runs_in_range<Row, F, Fut>(
     workflow: &str,
@@ -1003,10 +1021,8 @@ where
                 }
                 RangeOutcome::Split(a, b) => pending.extend([(a, check), (b, check)]),
                 RangeOutcome::Incomplete(gap) => {
-                    if let Some(parent) = check
-                        && gap.declared >= checks[parent].gap.declared
-                    {
-                        return Err(gap.error());
+                    if let Some(parent) = check {
+                        checks[parent].record_child(&gap)?;
                     }
                     let Some((a, b)) = gap.range.halves() else {
                         return Err(gap.error());
@@ -1016,6 +1032,7 @@ where
                         gap,
                         parent: check,
                         rows: BTreeMap::new(),
+                        partial_ids: BTreeSet::new(),
                     });
                     pending.extend([(a, Some(index)), (b, Some(index))]);
                 }
@@ -1024,7 +1041,10 @@ where
     }
     // Parents precede their children in the arena. Merge a child's
     // answer only after checking it independently of every sibling.
-    while let Some(Coverage { gap, parent, rows }) = checks.pop() {
+    while let Some(Coverage {
+        gap, parent, rows, ..
+    }) = checks.pop()
+    {
         if rows.len() < gap.declared || gap.observed.iter().any(|id| !rows.contains_key(id)) {
             return Err(gap.error());
         }
@@ -1330,6 +1350,58 @@ mod tests {
                 assert!(rows.unwrap().into_iter().map(|row| row.id).eq(0..695));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_burst_can_fill_one_half_and_keep_growing_during_recovery() {
+        for extra in [0, 1] {
+            let burst = |count: u32| {
+                FakeRuns::new(
+                    (0..count)
+                        .map(|id| (200 + i64::from(id % 200), u64::from(id)))
+                        .collect(),
+                )
+            };
+            let initial = burst(200);
+            let updated = burst(200 + extra);
+            let whole = CreatedRange::new(at(0), at(399)).query();
+            let right = CreatedRange::new(at(200), at(399)).query();
+            let rows = runs_in_range(
+                "build-crate.yml",
+                "status=completed",
+                at(0),
+                at(399),
+                |path| {
+                    let mut page = if path.contains(&whole) {
+                        initial.page(&path)
+                    } else {
+                        updated.page(&path)
+                    };
+                    if (path.contains(&whole) || path.contains(&right)) && path.ends_with("&page=2")
+                    {
+                        page.workflow_runs.pop();
+                    }
+                    std::future::ready(Ok(page))
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                rows.into_iter()
+                    .map(|row| row.id)
+                    .eq(0..u64::from(200 + extra))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_partial_listings_cannot_subdivide_indefinitely() {
+        let api = FakeRuns::declared_but_unserved(1, 0);
+        let error = enumerate(&api, "status=completed", 0, 1000)
+            .await
+            .expect_err("no evidence in either generation");
+        assert!(error.to_string().contains("after 0 distinct IDs"));
+        assert_eq!(api.queries().len(), 6);
     }
 
     #[tokio::test]
