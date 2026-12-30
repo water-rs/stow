@@ -1857,7 +1857,7 @@ async fn analyze_workspace_prediction(
 /// index rows (stow#608, stow#617, stow#805).
 ///
 /// Warm incremental builds short-circuit via an on-disk prediction cache
-/// keyed by `(expanded_cache_key, graph_inserted_at, slice_digest,
+/// scoped to the CLI release and keyed by `(expanded_cache_key, graph_inserted_at, slice_digest,
 /// host_slice_digest, target, rustc_version)` and overlay current
 /// `local_units` onto the cached `ServeMap` so unchanged inputs skip slice
 /// decompression and graph analysis even as local cache entries grow (stow#705).
@@ -2051,11 +2051,15 @@ fn prediction_cache_key(
     hasher.finalize().to_hex().to_string()
 }
 
+fn prediction_cache_file(key: &str) -> String {
+    format!("{}.json", crate::lockfile_graph_cache::analysis_key(key))
+}
+
 async fn load_prediction_cache(config: &StowConfig, key: &str) -> Option<WorkspacePrediction> {
     let path = config
         .cache_dir
         .join(PREDICTION_CACHE_DIR)
-        .join(format!("{key}.json"));
+        .join(prediction_cache_file(key));
     smol::unblock(move || {
         let bytes = std::fs::read(&path).ok()?;
         let entry: CachedPredictionEntry = serde_json::from_slice(&bytes).ok()?;
@@ -2075,7 +2079,7 @@ async fn store_prediction_cache(
     prediction: &WorkspacePrediction,
 ) {
     let dir = config.cache_dir.join(PREDICTION_CACHE_DIR);
-    let path = dir.join(format!("{key}.json"));
+    let path = dir.join(prediction_cache_file(key));
     let entry = CachedPredictionEntry {
         local_manifests: local_manifests.to_vec(),
         prediction: prediction.clone(),
@@ -9144,6 +9148,96 @@ mod tests {
                 "roots": [0]
             }}"#,
         )
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_keeps_the_journal_key_but_recomputes_graph_and_prediction() {
+        use crate::lockfile_graph_cache as graphs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = ProjectFacts {
+            workspace_root: root.to_owned(),
+            current_dir: root.to_owned(),
+            manifest_path: root.join("Cargo.toml"),
+            ..project_facts()
+        };
+        std::fs::write(
+            &project.manifest_path,
+            "[package]\nname='demo'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let env = SessionEnv::of_this_process().unwrap();
+        let config = test_config(&root.join("cache"));
+        let key = graphs::cache_key(&project, &env).unwrap();
+        let expanded = crate::workspace_deps::expanded_dependency_graph(
+            overlay_test_unit_graph(root, "null").as_bytes(),
+            None,
+            &project.host_target,
+            &stow_types::identity::WireRustcVersion::parse(&project.rustc_version).unwrap(),
+        )
+        .unwrap();
+        let pool = config.state_db_pool().await.unwrap();
+        let previous = i64::try_from(crate::state_db::now_millis()).unwrap();
+        sqlx::query("INSERT INTO lockfile_graph_cache (cache_key, inserted_at_ms, expanded_json) VALUES (?, ?, ?)")
+            .bind(&key)
+            .bind(previous)
+            .bind(serde_json::to_string(&expanded).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let probe = super::probe_lite_prediction_inputs(&project, &env, &config)
+            .await
+            .unwrap();
+        assert_eq!(probe.expanded_cache_key, key);
+        assert!(probe.pred_key.is_none());
+        assert!(graphs::load(&config, &key).await.unwrap().is_none());
+
+        graphs::store(&config, &key, &expanded).await.unwrap();
+        let probe = super::probe_lite_prediction_inputs(&project, &env, &config)
+            .await
+            .unwrap();
+        assert_eq!(probe.expanded_cache_key, key);
+        assert!(graphs::load(&config, &key).await.unwrap().is_some());
+        let timestamp = graphs::inserted_at(&config, &key).await.unwrap().unwrap();
+        let prediction_key = probe.pred_key.unwrap();
+        assert_eq!(
+            prediction_key,
+            super::prediction_cache_key(&key, timestamp, None, None, &project)
+        );
+
+        // Even the same graph timestamp and slice digests cannot make the
+        // previous release's on-disk prediction usable.
+        let old = super::CachedPredictionEntry {
+            local_manifests: expanded.local_manifests,
+            prediction: super::WorkspacePrediction::serve_map_only(crate::facade::ServeMap {
+                target: Vec::new(),
+                host: vec![("serde".to_owned(), "1.0.219".to_owned())],
+                pending: false,
+            }),
+        };
+        let directory = config.cache_dir.join(super::PREDICTION_CACHE_DIR);
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join(format!("{prediction_key}.json"));
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(
+            super::load_prediction_cache(&config, &prediction_key)
+                .await
+                .is_none()
+        );
+        super::store_prediction_cache(
+            &config,
+            &prediction_key,
+            &old.local_manifests,
+            &old.prediction,
+        )
+        .await;
+        std::fs::remove_file(file).unwrap();
+        assert!(
+            super::load_prediction_cache(&config, &prediction_key)
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

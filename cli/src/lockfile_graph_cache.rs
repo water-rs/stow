@@ -1,5 +1,4 @@
-//! P1.1: process-local cache for the result of
-//! `workspace_deps::resolve_exact_dependency_graph`.
+//! Persisted Cargo graphs and the feature evidence derived from them.
 //!
 //! The `cargo <subcommand> --unit-graph` re-run is the single most
 //! expensive thing on the cold path of `stow check` after the edge
@@ -263,6 +262,12 @@ fn hash_file_if_present(hasher: &mut Hasher, path: &Path) -> stow_types::error::
     }
 }
 
+/// Only derived data belongs to a CLI release. The miss journal keeps
+/// the Cargo input key so an upgrade can still rederive its graph.
+pub fn analysis_key(key: &str) -> String {
+    format!("{}-{key}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Timestamp (`inserted_at_ms`) of a non-expired cached expanded graph entry
 /// without reading or deserializing its JSON payload (stow#705).
 ///
@@ -277,7 +282,7 @@ pub async fn inserted_at(config: &StowConfig, key: &str) -> stow_types::error::R
         "SELECT inserted_at_ms FROM lockfile_graph_cache \
          WHERE cache_key = ? AND ? - inserted_at_ms < ?",
     )
-    .bind(key)
+    .bind(analysis_key(key))
     .bind(now_ms)
     .bind(ttl_ms)
     .fetch_optional(&pool)
@@ -299,7 +304,7 @@ pub async fn load(
         "SELECT expanded_json FROM lockfile_graph_cache \
          WHERE cache_key = ? AND ? - inserted_at_ms < ?",
     )
-    .bind(key)
+    .bind(analysis_key(key))
     .bind(now_ms)
     .bind(ttl_ms)
     .fetch_optional(&pool)
@@ -350,7 +355,7 @@ pub async fn store(
         "INSERT OR REPLACE INTO lockfile_graph_cache (cache_key, inserted_at_ms, expanded_json) \
          VALUES (?, ?, ?)",
     )
-    .bind(key)
+    .bind(analysis_key(key))
     .bind(now_ms)
     .bind(json)
     .execute(&pool)
