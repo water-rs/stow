@@ -237,7 +237,7 @@ impl Session<Cargo> {
         sessions: &Path,
     ) -> Result<Arc<Self>> {
         let cargo_home = SessionEnv::new(build.environ.clone(), build.cwd.clone())
-            .with_exec_write_gate(handles.exec_write_gate().clone())
+            .with_compilers(handles.compilers().clone())
             .cargo_home()
             .map(Path::to_path_buf);
         let mut initial_dirs = Vec::with_capacity(3);
@@ -277,7 +277,7 @@ impl<O: Origin> Session<O> {
             return;
         }
         let env = SessionEnv::new(self.build.environ.clone(), self.build.cwd.clone())
-            .with_exec_write_gate(self.handles.exec_write_gate().clone());
+            .with_compilers(self.handles.compilers().clone());
         let target_dir = self
             .build
             .roots
@@ -301,7 +301,7 @@ impl<O: Origin> Session<O> {
         let seed = origin.driver().map_or(&no_analysis, |driver| &driver.seed);
         let span = tracing::info_span!(crate::daemon::events::SESSION_SPAN, session = %id);
         let env = SessionEnv::new(build.environ.clone(), build.cwd.clone())
-            .with_exec_write_gate(handles.exec_write_gate().clone());
+            .with_compilers(handles.compilers().clone());
         let toolchain = BuildToolchain::from_facts(build.toolchain.clone(), &env)
             .await
             .map(Arc::new)
@@ -355,7 +355,7 @@ impl<O: Origin> Session<O> {
             config.clone(),
             toolchain,
             handles.held_slices(),
-            handles.toolchain_hashes().clone(),
+            handles.compilers().hashes.clone(),
         );
         let enrichment = spawn_session_background(SessionBackground {
             span: &span,

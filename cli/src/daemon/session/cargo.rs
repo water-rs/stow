@@ -273,12 +273,12 @@ pub async fn open_facts(
     table: &SessionTable,
 ) -> Result<BuildFacts, String> {
     let (environ, cwd) = environment.decode()?;
-    let gate = table.exec_write_gate();
+    let compilers = table.compilers();
     let opener_env =
-        SessionEnv::new(environ.clone(), cwd.clone()).with_exec_write_gate(gate.clone());
+        SessionEnv::new(environ.clone(), cwd.clone()).with_compilers(compilers.clone());
     let roots = output_roots(opener, &opener_env)?;
     let env =
-        SessionEnv::new(session_variables(environ.clone()), cwd.clone()).with_exec_write_gate(gate);
+        SessionEnv::new(session_variables(environ.clone()), cwd.clone()).with_compilers(compilers);
     let blocking_env = env.clone();
     let opener_manifest_dir = opener_env.var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
     let root_dirs = roots.dirs().to_vec();

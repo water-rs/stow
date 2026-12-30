@@ -98,7 +98,7 @@ const fn is_unix_nanos_settled(ts_nanos: i128, now_nanos: i128) -> bool {
 
 /// Stat stamp keying memoized BLAKE3 hashes of regular files without holding
 /// open file descriptors.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileStatKey {
     path: PathBuf,
     #[cfg(unix)]
@@ -259,6 +259,14 @@ impl FileStatKey {
     }
 }
 
+/// Compiler probes share the daemon's spawn gate and executable digest memo
+/// even before a session knows its cache directory.
+#[derive(Debug, Clone, Default)]
+pub struct CompilerContext {
+    pub(crate) exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    pub(crate) hashes: ToolchainFileHashCache,
+}
+
 /// Daemon-shared in-memory BLAKE3 file hash memo for toolchain executables
 /// (`rustc`, `clippy-driver`) and sysroot shared libraries, held in
 /// [`crate::daemon::session::CacheDirHandles`] (no global state).
@@ -275,19 +283,9 @@ impl ToolchainFileHashCache {
     /// Returns an I/O error when `path` cannot be canonicalized, is not a
     /// regular file, or cannot be read.
     pub fn hash_file(&self, path: &Path) -> std::io::Result<[u8; 32]> {
-        let canonical = std::fs::canonicalize(path)?;
-        let meta = std::fs::metadata(&canonical)?;
-        if !meta.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} is not a regular file", canonical.display()),
-            ));
-        }
-        let key = FileStatKey::settled_from_path(&canonical)?;
-        self.hash_canonical_with_key(&canonical, key)
+        self.hash_file_at(path, SystemTime::now())
     }
 
-    #[cfg(test)]
     fn hash_file_at(&self, path: &Path, now: SystemTime) -> std::io::Result<[u8; 32]> {
         let canonical = std::fs::canonicalize(path)?;
         let meta = std::fs::metadata(&canonical)?;
@@ -329,25 +327,6 @@ impl ToolchainFileHashCache {
         }
         Ok(digest)
     }
-}
-
-/// Fast native identity for settled compilers. An executable with fresh
-/// timestamps (or no reliable file index) needs a content digest instead.
-/// The digest is a probe key only and never enters a portable artifact.
-pub fn compiler_probe_stamp(path: &Path) -> Option<[u8; 32]> {
-    let path = std::fs::canonicalize(path).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    if let Some(stamp) = FileStatKey::settled_from_path(&path).ok()? {
-        serde_json::to_writer(&mut hasher, &stamp).ok()?;
-    } else {
-        if !path.is_file() {
-            return None;
-        }
-        hasher.update(path.as_os_str().as_encoded_bytes());
-        hasher.update(&[0]);
-        hasher.update(&blake3_file_uncached(&path).ok()?);
-    }
-    Some(*hasher.finalize().as_bytes())
 }
 
 pub fn blake3_file_uncached(path: &Path) -> std::io::Result<[u8; 32]> {
@@ -1442,9 +1421,12 @@ mod tests {
         // Once ctime/ChangeTime settles (simulated +10s), hash_file_at memoizes the digest.
         let settled_now = now + std::time::Duration::from_secs(10);
         let cache = super::ToolchainFileHashCache::default();
+        let fresh = cache.hash_file_at(&path, now).expect("hash fresh v1");
+        assert!(cache.hashes.lock().unwrap().is_empty());
         let digest_v1 = cache
             .hash_file_at(&path, settled_now)
             .expect("hash settled v1");
+        assert_eq!(fresh, digest_v1);
         assert_eq!(digest_v1, *blake3::hash(b"aaaa").as_bytes());
         assert_eq!(
             cache

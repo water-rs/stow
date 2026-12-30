@@ -171,7 +171,7 @@ impl LinuxSystemHeadersMemo {
 #[derive(Debug)]
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), derive(Default))]
 pub struct BuildScriptRuntime {
-    pub exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    pub(crate) compilers: crate::toolchain::CompilerContext,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     slots: Arc<tokio::sync::Semaphore>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -200,7 +200,7 @@ impl BuildScriptRuntime {
 impl Default for BuildScriptRuntime {
     fn default() -> Self {
         Self {
-            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
+            compilers: crate::toolchain::CompilerContext::default(),
             #[cfg(target_os = "linux")]
             linux_system_headers: Mutex::default(),
             #[cfg(test)]
@@ -242,7 +242,11 @@ impl BuildScriptDaemonCache {
     /// spawns on Unix.
     #[must_use]
     pub fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
-        &self.runtime.exec_write_gate
+        &self.compilers().exec_write_gate
+    }
+
+    pub(crate) fn compilers(&self) -> &crate::toolchain::CompilerContext {
+        &self.runtime.compilers
     }
     /// Compute or reuse the BLAKE3 hex digest of an immutable build-script
     /// binary at `path` (`.stow-real`, atomically renamed once and never edited
@@ -288,7 +292,7 @@ impl BuildScriptDaemonCache {
             return None;
         }
         let env = crate::session_env::SessionEnv::new(invocation_env.to_vec(), cwd.to_owned())
-            .with_exec_write_gate(self.exec_write_gate().clone());
+            .with_compilers(self.compilers().clone());
         let cache_key = crate::rustc_args::RustcProbeKey::from_executable(rustc, &env);
         self.rustc_verbose
             .probe(cache_key, || {
@@ -3385,6 +3389,7 @@ async fn run_confined_in_prepared_out_dir(
     // `Command::spawn` with `pre_exec` (forcing `fork` + `execve` inside the
     // daemon), so serialize it against concurrent executable writes (`stow#1933`).
     let sandbox = match runtime
+        .compilers
         .exec_write_gate
         .spawn_process_async(Sandbox::with_config(builder.build()))
         .await
@@ -3425,6 +3430,7 @@ async fn run_confined_in_prepared_out_dir(
     };
 
     let mut child = match runtime
+        .compilers
         .exec_write_gate
         .spawn_process_async(
             sandbox

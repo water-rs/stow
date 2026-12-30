@@ -744,7 +744,7 @@ pub struct CompilerFingerprintKey {
     /// Canonicalized Apple SDK path for macOS xcrun shims, if resolved.
     apple_sdk_path: Option<PathBuf>,
     /// Identity of the binary from which the compiler probes were taken.
-    binary_stamp: [u8; 32],
+    binary_digest: [u8; 32],
     /// SHA-256 of sorted `compiler_env` and sorted fingerprint-affecting
     /// ambient environment variables.
     sorted_env_hash: [u8; 32],
@@ -844,7 +844,7 @@ struct XcrunResolution {
 }
 
 /// Daemon-resident in-memory caches for C/C++ direct mode:
-/// - compiler fingerprints keyed by `(invoked, real_path, sdk, mtime_ns, len, env_hash)`
+/// - compiler fingerprints keyed by driver paths, SDK, executable digest and environment
 /// - settled-file `(size, sha256, has_time_macro)` memos for headers and sources
 ///
 /// Shared across every session on one cache directory through `CacheDirHandles`.
@@ -861,17 +861,15 @@ struct CcDaemonCacheInner {
     #[cfg(target_os = "macos")]
     xcrun_resolutions: RwLock<HashMap<XcrunCacheKey, XcrunResolution>>,
     manifest_writes: AtomicU64,
-    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    compilers: crate::toolchain::CompilerContext,
 }
 
 impl CcDaemonCache {
-    /// Create a daemon cache sharing `exec_write_gate` so compiler and SDK
-    /// probes never race with executable writes in the same daemon process.
     #[must_use]
-    pub fn with_exec_write_gate(exec_write_gate: crate::wrapper_shim::ExecWriteGate) -> Self {
+    pub(crate) fn with_compilers(compilers: crate::toolchain::CompilerContext) -> Self {
         Self {
             inner: Arc::new(CcDaemonCacheInner {
-                exec_write_gate,
+                compilers,
                 ..CcDaemonCacheInner::default()
             }),
         }
@@ -881,7 +879,7 @@ impl CcDaemonCache {
     /// spawns on Unix.
     #[must_use]
     pub fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
-        &self.inner.exec_write_gate
+        &self.inner.compilers.exec_write_gate
     }
     /// Look up a previously cached compiler fingerprint.
     #[must_use]
@@ -1232,12 +1230,17 @@ pub fn resolve_compiler_fingerprint_key_in_cache(
         ambient_env,
         cc_cache,
     )?;
-    let binary_stamp = crate::toolchain::compiler_probe_stamp(&real_path)?;
+    let binary_digest = cc_cache
+        .map_or_else(
+            || crate::toolchain::blake3_file_uncached(&real_path),
+            |cache| cache.inner.compilers.hashes.hash_file(&real_path),
+        )
+        .ok()?;
     Some(CompilerFingerprintKey {
         invoked_path,
         real_path,
         apple_sdk_path,
-        binary_stamp,
+        binary_digest,
         sorted_env_hash,
     })
 }
@@ -4479,11 +4482,6 @@ async fn touch_cc_cache_entry(
     Ok(())
 }
 
-fn hash_compiler_binary(path: &Path) -> stow_types::error::Result<[u8; 32]> {
-    crate::toolchain::blake3_file_uncached(path)
-        .wrap_err_with(|| format!("hash compiler binary {} for fingerprinting", path.display()))
-}
-
 fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
@@ -4494,7 +4492,7 @@ fn encode_compiler_fingerprint(
     driver_name: &str,
     version_stdout: &[u8],
     dumpmachine: Option<&[u8]>,
-    binary_digest: Option<&[u8; 32]>,
+    binary_digest: &[u8; 32],
     apple_sdk_path: Option<&Path>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
@@ -4511,13 +4509,9 @@ fn encode_compiler_fingerprint(
         }
         None => out.push(0),
     }
-    match binary_digest {
-        Some(digest) => {
-            out.push(1);
-            out.extend_from_slice(digest);
-        }
-        None => out.push(0),
-    }
+    // Preserve the digest-present tag in stow-cc-fp-v2.
+    out.push(1);
+    out.extend_from_slice(binary_digest);
     match apple_sdk_path {
         Some(sdk) => {
             out.push(1);
@@ -4611,13 +4605,12 @@ pub fn probe_compiler_fingerprint_blocking(
             .filter(|bytes| !bytes.is_empty());
         (version_output.stdout, dumpmachine)
     };
-    let binary_digest = hash_compiler_binary(key.real_path())?;
     Ok(encode_compiler_fingerprint(
         role,
         &driver_name,
         &version_bytes,
         dumpmachine.as_deref(),
-        Some(&binary_digest),
+        &key.binary_digest,
         key.apple_sdk_path.as_deref(),
     ))
 }
@@ -4668,32 +4661,28 @@ async fn compiler_fingerprint(
     let path_env_owned = path_env.map(OsStr::to_os_string);
     let cwd_owned = working_dir.to_path_buf();
     let binary_fut = smol::unblock(move || {
-        let key = resolve_compiler_fingerprint_key(
+        resolve_compiler_fingerprint_key(
             &program_owned,
             &compiler_env_owned,
             &ambient_env_owned,
             path_env_owned.as_deref(),
             &cwd_owned,
-        );
-        let Some(key) = key else {
-            return Ok::<_, stow_types::error::Error>((None, None));
-        };
-        let digest = hash_compiler_binary(key.real_path())?;
-        Ok((Some(digest), key.apple_sdk_path))
+        )
+        .ok_or_else(|| stow_types::stow_error!("cannot verify C/C++ compiler {program_owned:?}"))
     });
 
     let (version_res, dumpmachine, binary_res) =
         futures_util::future::join3(version_fut, dumpmachine_fut, binary_fut).await;
     let version_stdout = version_res?;
-    let (binary_digest, apple_sdk_path) = binary_res?;
+    let key = binary_res?;
 
     Ok(encode_compiler_fingerprint(
         role,
         &driver_name,
         &version_stdout,
         dumpmachine.as_deref(),
-        binary_digest.as_ref(),
-        apple_sdk_path.as_deref(),
+        &key.binary_digest,
+        key.apple_sdk_path.as_deref(),
     ))
 }
 
@@ -6974,6 +6963,23 @@ mod tests {
             super::resolve_compiler_fingerprint_key(cc.as_os_str(), &[], &[], None, dir.path())
                 .expect("resolve key1_repeat");
         assert_eq!(key1, key1_repeat);
+        // Fresh and settled files both key the same bytes, including
+        // when a build script and the daemon share the driver probe.
+        let cache = super::CcDaemonCache::default();
+        let cached = super::resolve_compiler_fingerprint_key_in_cache(
+            Some(&cache),
+            cc.as_os_str(),
+            &[],
+            &[],
+            None,
+            dir.path(),
+        )
+        .expect("daemon key");
+        assert_eq!(cached, key1);
+        assert_eq!(
+            cached.binary_digest,
+            *blake3::hash(&std::fs::read(&cc).unwrap()).as_bytes()
+        );
 
         // Changing a fingerprint-affecting env var (SDKROOT) invalidates the key.
         let key_sdk = super::resolve_compiler_fingerprint_key(
@@ -7971,6 +7977,12 @@ mod tests {
         let cc_fp = super::compiler_fingerprint(&cc, &[], path_env.as_deref(), dir.path())
             .await
             .expect("cc fingerprint");
+        // A version banner alone is insufficient when the build's search
+        // path does not identify which executable produced it.
+        let err = super::compiler_fingerprint(&cc, &[], Some(dir.path().as_os_str()), dir.path())
+            .await
+            .expect_err("missing driver on the supplied search path");
+        assert!(err.to_string().contains("cannot verify C/C++ compiler"));
         let cxx_fp = super::compiler_fingerprint(&cxx, &[], path_env.as_deref(), dir.path())
             .await
             .expect("c++ fingerprint");

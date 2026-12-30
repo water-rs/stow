@@ -2258,7 +2258,7 @@ mod tests {
     async fn plan_in(
         daemon: &Daemon<Machine>,
         session: SessionId,
-        out_dir: &std::path::Path,
+        request: &WrapperRequest,
     ) -> Response {
         let (mut wrapper, task) = connect(daemon);
         send(
@@ -2268,27 +2268,8 @@ mod tests {
             }),
         )
         .await;
-        let toolchain = BuildToolchain::for_tests().await;
-        let args: Vec<OsString> = ["--crate-name", "demo", "--crate-type", "lib", "--out-dir"]
-            .into_iter()
-            .map(OsString::from)
-            .chain([out_dir.as_os_str().to_owned()])
-            .collect();
-        send(
-            &mut wrapper,
-            &WrapperRequest::Plan(Plan::new(
-                toolchain.rustc().as_os_str(),
-                &args,
-                InvocationEnv::for_tests(),
-            )),
-        )
-        .await;
-        let response = loop {
-            match receive(&mut wrapper).await {
-                Response::Working => {}
-                other => break other,
-            }
-        };
+        send(&mut wrapper, request).await;
+        let response = answer(&mut wrapper).await;
         wrapper.shutdown().await.expect("shutdown");
         task.await.expect("join").expect("served");
         response
@@ -2370,8 +2351,9 @@ mod tests {
         let daemon = daemon(sessions.path());
         let (_control_a, _task_a, session_a) = open(&daemon, target_a.path()).await;
         let (_control_b, _task_b, _session_b) = open(&daemon, target_b.path()).await;
+        let request = unit_request(target_b.path()).await;
         let Response::Answer(Answer::Failed { message }) =
-            plan_in(&daemon, session_a, target_b.path()).await
+            plan_in(&daemon, session_a, &request).await
         else {
             panic!("a request naming another build's directory must fail");
         };
@@ -2620,6 +2602,7 @@ mod tests {
         let sessions = tempfile::tempdir().expect("sessions");
         let target = tempfile::tempdir().expect("target");
         let daemon = daemon(sessions.path());
+        let request = ControlRequest::OpenSession(Box::new(facts(target.path()).await));
         retire(&daemon).await;
         let (mut status, _task) = connect(&daemon);
         send(&mut status, &hello(Role::Control)).await;
@@ -2630,11 +2613,7 @@ mod tests {
         ));
         let (mut opener, _task) = connect(&daemon);
         send(&mut opener, &hello(Role::Control)).await;
-        send(
-            &mut opener,
-            &ControlRequest::OpenSession(Box::new(facts(target.path()).await)),
-        )
-        .await;
+        send(&mut opener, &request).await;
         assert!(matches!(
             receive(&mut opener).await,
             Response::Retiring { .. }
@@ -2655,9 +2634,12 @@ mod tests {
         let sessions = tempfile::tempdir().expect("sessions");
         let target = tempfile::tempdir().expect("target");
         let daemon = daemon(sessions.path());
+        // Probe the real compiler before the drain starts. The deadline
+        // covers serving a wrapper, not constructing its test fixture.
+        let request = unit_request(target.path()).await;
         let (_control, _task, id) = open(&daemon, target.path()).await;
         retire(&daemon).await;
-        let planned = plan_in(&daemon, id, &target.path().join("debug").join("deps")).await;
+        let planned = plan_in(&daemon, id, &request).await;
         assert!(
             matches!(planned, Response::Answer(Answer::Compile(_))),
             "{planned:?}"
@@ -2707,13 +2689,13 @@ mod tests {
     async fn a_probe_is_served_through_a_retirement() {
         let sessions = tempfile::tempdir().expect("sessions");
         let daemon = daemon(sessions.path());
-        retire(&daemon).await;
         let toolchain = BuildToolchain::for_tests().await;
         let probe = WrapperRequest::Plan(Plan::new(
             toolchain.rustc().as_os_str(),
             &[OsString::from("-vV")],
             InvocationEnv::for_tests(),
         ));
+        retire(&daemon).await;
         let (_wrapper, _task, first) = wrapper_of(&daemon, 11, 1, &probe).await;
         assert!(
             matches!(first, Response::Answer(Answer::Compile(_))),
