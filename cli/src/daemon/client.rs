@@ -20,7 +20,7 @@ use super::protocol::{
 };
 use super::relay::{RELAY_METHOD, RelayBody, RelayCall, mint_connection_id};
 use super::session::{SessionEnd, SessionFacts, SessionId};
-use super::start::{Succession, SyncStream, connect_sync, describe_daemon, end_too_old, status_of};
+use super::start::{Succession, SyncStream, connect_sync, describe_daemon, end_too_old};
 use super::{RunDir, Settings};
 use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
@@ -104,9 +104,16 @@ impl SessionLink {
 /// Connect once. A missing endpoint or a refused connection means the
 /// daemon is down: `None`.
 #[cfg(unix)]
-async fn try_open(endpoint: &Path, _answer: Duration) -> Result<Option<Stream>> {
+async fn try_open(endpoint: &Path, answer: Duration) -> Result<Option<Stream>> {
     use std::io::ErrorKind;
-    match Stream::connect(endpoint).await {
+    match tokio::time::timeout(answer, Stream::connect(endpoint))
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "connect to the stow daemon at {} within {answer:?}",
+                endpoint.display()
+            )
+        })? {
         Ok(stream) => Ok(Some(stream)),
         Err(error)
             if matches!(
@@ -154,6 +161,27 @@ async fn run_dir() -> Result<RunDir> {
     smol::unblock(|| RunDir::prepare(RunDir::locate()?)).await
 }
 
+/// A connected daemon can stop reading before the whole request fits in
+/// the socket. The answer bound covers both directions of the exchange.
+async fn control_reply<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: &mut S,
+    bytes: &[u8],
+    answer: Duration,
+) -> Result<Frame> {
+    tokio::time::timeout(answer, async {
+        stream
+            .write_all(bytes)
+            .await
+            .wrap_err("send the control request")?;
+        stream.flush().await.wrap_err("flush the control request")?;
+        read_frame_async(stream).await?.ok_or_else(|| {
+            stow_types::stow_error!("the daemon closed the connection without answering")
+        })
+    })
+    .await
+    .map_err(|_| stow_types::stow_error!("no answer within {answer:?}"))?
+}
+
 /// Reach the daemon and connect, starting it when it is down: a live
 /// daemon is one connect, and only a down one pays the start path.
 ///
@@ -166,7 +194,8 @@ pub async fn connect(exe: PathBuf, settings: Settings) -> Result<Stream> {
     if let Some(stream) = try_open(&run_dir.endpoint(), settings.answer).await? {
         return Ok(stream);
     }
-    connect_starting(exe, settings).await
+    let (stream, _) = connect_starting(Succession::new(settings, &exe)).await?;
+    Ok(stream)
 }
 
 /// Reach the daemon through the start path — which verifies it answers and
@@ -175,17 +204,19 @@ pub async fn connect(exe: PathBuf, settings: Settings) -> Result<Stream> {
 /// # Errors
 ///
 /// The daemon cannot be started, does not answer, or refuses this stow.
-pub async fn connect_starting(exe: PathBuf, settings: Settings) -> Result<Stream> {
+async fn connect_starting(mut succession: Succession) -> Result<(Stream, Succession)> {
     let run_dir = run_dir().await?;
-    smol::unblock(move || status_of(&exe, settings)).await?;
-    try_open(&run_dir.endpoint(), settings.answer)
+    let succession = smol::unblock(move || succession.status().map(|_| succession)).await?;
+    let settings = succession.limits(std::time::Instant::now())?;
+    let stream = try_open(&run_dir.endpoint(), settings.answer)
         .await?
         .ok_or_else(|| {
             stow_types::stow_error!(
                 "the stow daemon answered a status request but nothing listens at {}",
                 run_dir.endpoint().display()
             )
-        })
+        })?;
+    Ok((stream, succession))
 }
 
 /// A daemon that gave way to the stow installed at its successor's path.
@@ -225,19 +256,14 @@ pub async fn retire_onto(exe: &Path) -> Result<Option<Restarted>> {
             exe.display()
         )
     };
-    stream.write_all(&bytes).await.wrap_err_with(describe)?;
-    stream.flush().await.wrap_err_with(describe)?;
-    let frame = tokio::time::timeout(settings.answer, read_frame_async(&mut stream))
+    let frame = control_reply(&mut stream, &bytes, settings.answer)
         .await
-        .map_err(|_| stow_types::stow_error!("no answer within {} s", settings.answer.as_secs()))
-        .and_then(|read| read)
-        .wrap_err_with(describe)?
-        .ok_or_else(|| {
-            stow_types::stow_error!("the daemon closed the connection without answering")
-        })
         .wrap_err_with(describe)?;
-    let left = match read_response(&frame)? {
-        Response::Retiring { stow_version, .. } => stow_version,
+    let (left, until) = match read_response(&frame)? {
+        Response::Retiring {
+            stow_version,
+            until_millis,
+        } => (stow_version, Duration::from_millis(until_millis)),
         Response::Rejected { reason } => {
             return Err(stow_types::stow_error!(
                 "the stow daemon ({}) refused to retire onto {}: {reason}",
@@ -252,10 +278,12 @@ pub async fn retire_onto(exe: &Path) -> Result<Option<Restarted>> {
             ));
         }
     };
-    // The status client replays through the daemon's drain and its
-    // successor's start.
-    let exe = exe.to_owned();
-    let status = smol::unblock(move || status_of(&exe, settings)).await?;
+    drop(stream);
+    // The Retire reply starts the same clock as any subsequent Status.
+    let mut succession = Succession::new(settings, exe);
+    let pause = succession.retiring(std::time::Instant::now(), &left, until)?;
+    tokio::time::sleep(pause).await;
+    let status = smol::unblock(move || succession.status()).await?;
     Ok(Some(Restarted {
         left,
         now: status.stow_version,
@@ -998,14 +1026,12 @@ impl<S: BlockingFrameStream> SyncWrapperStream<S> {
 pub struct DirectConnection {
     stream: SyncWrapperStream<SyncStream>,
     session: SessionRef,
-    exe: PathBuf,
-    settings: Settings,
+    succession: Succession,
     reach: Reach,
 }
 
 impl DirectConnection {
     fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
-        let mut succession = Succession::new(self.settings, &self.exe);
         let mut ended = None;
         loop {
             let (stow_version, until) = match self.stream.exchange_replayable(request)? {
@@ -1016,13 +1042,14 @@ impl DirectConnection {
                 } => (stow_version, until),
                 Exchanged::TooOld { protocol, reason } => {
                     let pid = server_pid(&self.stream.stream).ok();
-                    ended = end_too_old(ended, protocol, &reason, pid, self.settings)
+                    ended = end_too_old(ended, protocol, &reason, pid, self.succession.settings)
                         .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
                     self.reconnect()?;
                     continue;
                 }
             };
-            let pause = succession
+            let pause = self
+                .succession
                 .retiring(std::time::Instant::now(), &stow_version, until)
                 .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
             std::thread::sleep(pause);
@@ -1034,13 +1061,13 @@ impl DirectConnection {
     /// hello again: the request that follows is the one made before,
     /// byte for byte.
     fn reconnect(&mut self) -> std::result::Result<(), String> {
-        let stream = connect_sync(&self.exe, self.settings)
+        let stream = connect_sync(&mut self.succession)
             .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
         self.stream = SyncWrapperStream::new(
             stream,
             self.session.clone(),
-            self.settings.answer,
-            &self.exe,
+            self.succession.settings.answer,
+            &self.succession.exe,
         )
         .reaching(self.reach.clone());
         Ok(())
@@ -1102,14 +1129,14 @@ impl WrapperConnection {
         // With no run directory there is no endpoint, log or pid to name.
         let reach = Reach::locate_sync()
             .map_err(|error| format!("{error:#} ({NO_BUILD_WITHOUT_DAEMON})"))?;
+        let mut succession = Succession::new(settings, &exe);
         let stream =
-            connect_sync(&exe, settings).map_err(|error| reach.explain(&format!("{error:#}")))?;
+            connect_sync(&mut succession).map_err(|error| reach.explain(&format!("{error:#}")))?;
         Ok(Self::Direct(Box::new(DirectConnection {
             stream: SyncWrapperStream::new(stream, session.clone(), settings.answer, &exe)
                 .reaching(reach.clone()),
             session,
-            exe,
-            settings,
+            succession,
             reach,
         })))
     }
@@ -1494,32 +1521,17 @@ impl DaemonSession {
         bytes.extend(encode(&ControlRequest::OpenSession(Box::new(facts)))?);
         let mut succession = Succession::new(settings, &exe);
         let (stream, id) = loop {
-            let mut stream = connect_starting(exe.clone(), settings).await?;
-            let opened = async {
-                stream
-                    .write_all(&bytes)
-                    .await
-                    .wrap_err("send the session's facts to the daemon")?;
-                stream.flush().await.wrap_err("send the session's facts")?;
-                tokio::time::timeout(settings.answer, read_frame_async(&mut stream))
-                    .await
-                    .map_err(|_| {
-                        stow_types::stow_error!("no answer within {} s", settings.answer.as_secs())
-                    })?
-            }
-            .await
-            .wrap_err_with(|| {
-                format!(
-                    "open a session on the stow daemon ({})",
-                    describe_daemon(&log)
-                )
-            })?
-            .ok_or_else(|| {
-                stow_types::stow_error!(
-                    "the stow daemon ({}) closed the connection while opening the session",
-                    describe_daemon(&log)
-                )
-            })?;
+            let mut stream;
+            (stream, succession) = connect_starting(succession).await?;
+            let settings = succession.limits(std::time::Instant::now())?;
+            let opened = control_reply(&mut stream, &bytes, settings.answer)
+                .await
+                .wrap_err_with(|| {
+                    format!(
+                        "open a session on the stow daemon ({})",
+                        describe_daemon(&log)
+                    )
+                })?;
             match read_response(&opened)? {
                 Response::SessionOpened { session } => break (stream, session),
                 // The daemon is giving way to another stow and acted on
@@ -1736,6 +1748,24 @@ fn record_log(record: &super::events::LogRecord) {
 mod tests {
     use super::{STOW_SESSION_ENV, SessionLink};
     use crate::daemon::session::SessionId;
+
+    #[tokio::test]
+    async fn a_stalled_control_write_obeys_the_answer_bound() {
+        use std::time::Duration;
+        let (mut client, _stalled) = tokio::io::duplex(1);
+        let bytes = super::encode(&super::ControlRequest::Status).unwrap();
+        assert!(bytes.len() > 1);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::control_reply(&mut client, &bytes, Duration::from_millis(5)),
+        )
+        .await
+        .expect("a stalled write must time out");
+        let Err(error) = result else {
+            panic!("the peer never read the request")
+        };
+        assert!(error.to_string().contains("no answer within"), "{error}");
+    }
 
     #[test]
     fn a_session_link_round_trips_through_its_spelling() {

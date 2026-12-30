@@ -161,6 +161,13 @@ impl Pending {
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
+
+    pub(super) fn reply(&self) -> Response {
+        Response::Retiring {
+            stow_version: env!("CARGO_PKG_VERSION").to_owned(),
+            until_millis: u64::try_from(self.remaining().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
 }
 
 /// Whether, and onto what, this daemon is retiring. Clones share the state.
@@ -233,10 +240,7 @@ impl Retirement {
     /// is retiring: nothing of the request was acted on.
     #[must_use]
     pub fn reply(&self) -> Option<Response> {
-        self.pending().map(|pending| Response::Retiring {
-            stow_version: env!("CARGO_PKG_VERSION").to_owned(),
-            until_millis: u64::try_from(pending.remaining().as_millis()).unwrap_or(u64::MAX),
-        })
+        self.state.borrow().as_ref().map(Pending::reply)
     }
 
     /// Resolves, with what stands, once a retirement has begun.
