@@ -37,16 +37,21 @@ fn project(id: &str, rustc: &WireRustcVersion, records: BuildRecords) -> Result<
         return Err(stow_error!("wrong build compiler for {id}"));
     }
     let mut inputs = Inputs::default();
-    for record in records.artifacts {
-        if record.artifact_kind == ArtifactKind::BuildScript {
-            continue;
-        }
-        inputs.row(
-            &record.target,
-            &record.rustc_version,
-            record_to_index_row(&record),
-            false,
-        )?;
+    let mut artifacts = records
+        .artifacts
+        .iter()
+        .filter(|r| r.artifact_kind != ArtifactKind::BuildScript)
+        .peekable();
+    if let Some(&first) = artifacts.peek() {
+        let rows = artifacts
+            .map(|record| {
+                if record.target != first.target || record.rustc_version != *rustc {
+                    return Err(stow_error!("conflicting signed rebuild inputs for {id}"));
+                }
+                Ok(record_to_index_row(record))
+            })
+            .collect::<Result<_>>()?;
+        inputs.rows(&first.target, rustc, rows, |_| false)?;
     }
     for program in records.local_programs {
         inputs.program(program)?;
@@ -247,6 +252,33 @@ mod tests {
         );
         folded.0.get_mut(target).unwrap().push("invalid".to_owned());
         assert!(folded.matching(rustc, &wanted).is_err());
+    }
+
+    #[test]
+    fn only_pair_verified_invocations_of_one_publication() {
+        let mut artifacts = super::super::tests::shared_records();
+        let index = prev_index(Vec::new(), 1);
+        let id = index
+            .row_task_id(&record_to_index_row(&artifacts[0]))
+            .unwrap();
+        let rustc = &index.header.rustc_version;
+        for _ in 0..2 {
+            artifacts.reverse();
+            let records = BuildRecords {
+                artifacts: artifacts.clone(),
+                ..BuildRecords::default()
+            };
+            assert_eq!(
+                project(&id, rustc, records.clone()).unwrap().explicit,
+                ExplicitSpelling::KeysAsNative
+            );
+            let mut mixed = records.clone();
+            mixed.artifacts[0].target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+            assert!(project(&id, rustc, mixed).is_err());
+            let mut mixed = records;
+            mixed.artifacts[0].rustc_version = WireRustcVersion::parse("1.99.0").unwrap();
+            assert!(project(&id, rustc, mixed).is_err());
+        }
     }
 
     #[test]

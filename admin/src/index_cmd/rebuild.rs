@@ -10,7 +10,7 @@ use stow_types::api::{
 use stow_types::error::Result;
 use stow_types::identity::{DependencyIdentity, TargetTriple, WireRustcVersion};
 use stow_types::index::{ArtifactIndex, ArtifactIndexRow, IndexChannel};
-use stow_types::public_cache::{ExplicitSpelling, UnitInvocation};
+use stow_types::public_cache::{ExplicitSpelling, UnitInvocation, UnitKind};
 use stow_types::records::Withdrawals;
 use stow_types::stow_error;
 use stow_types::task_graph::{ResolvedTaskGraph, ResolvedTaskNode, TaskNodeIdentity};
@@ -106,40 +106,90 @@ struct Input {
 #[derive(Default)]
 struct Inputs(BTreeMap<String, Input>);
 
+/// The publisher expands a verified shared capture into two rows differing
+/// only by invocation. Match those rows within one signed source, before
+/// merging requirements from other publications.
+fn spelling(rows: &mut [&mut ArtifactIndexRow]) -> ExplicitSpelling {
+    if rows
+        .iter()
+        .all(|row| row.unit_shape.invocation == UnitInvocation::Native)
+    {
+        return ExplicitSpelling::KeysAsNative;
+    }
+    rows.sort_unstable_by(|a, b| a.compile_key.cmp(&b.compile_key));
+    let mut linked = false;
+    let mut unlinked = false;
+    for group in rows.chunk_by_mut(|a, b| a.compile_key == b.compile_key) {
+        let [a, b] = group else {
+            return ExplicitSpelling::KeysApart;
+        };
+        if a.unit_shape.invocation == b.unit_shape.invocation {
+            return ExplicitSpelling::KeysApart;
+        }
+        // These owned rows have already been checked for selection. Compare
+        // every field after normalizing the sole difference the publisher adds.
+        b.unit_shape.invocation = a.unit_shape.invocation;
+        if a != b
+            || Withdrawals::default().excludes_row(a)
+            || blake3::Hash::from_hex(&a.compile_key).is_err()
+            || !stow_types::registry::is_sha256_digest(&a.bundle_digest)
+        {
+            return ExplicitSpelling::KeysApart;
+        }
+        match a.unit_shape.kind {
+            UnitKind::Linked => linked = true,
+            UnitKind::Unlinked => unlinked = true,
+        }
+    }
+    if linked && unlinked {
+        ExplicitSpelling::KeysAsNative
+    } else {
+        ExplicitSpelling::KeysApart
+    }
+}
+
 impl Inputs {
-    fn row(
+    fn rows(
         &mut self,
         target: &TargetTriple,
         rustc: &WireRustcVersion,
-        row: ArtifactIndexRow,
-        rebuild: bool,
+        mut rows: Vec<ArtifactIndexRow>,
+        mut selects: impl FnMut(&ArtifactIndexRow) -> bool,
     ) -> Result<()> {
-        let identity = TaskNodeIdentity::of_published_row(
-            &row.crate_name,
-            &row.version,
-            &row.features_json,
-            target,
-            rustc,
-            row.unit_shape.side,
-            row.node_profile.clone(),
-        );
-        let task = identity.task_id(&row.dependency_identity()?);
-        let explicit = !identity.host_side
-            && row.unit_shape.invocation == UnitInvocation::Target
-            && native_target(target.as_str())?;
-        self.insert(
-            task,
-            Input {
-                identity,
-                deps: row.dependency_task_ids,
-                rebuild,
-                explicit: if explicit {
-                    ExplicitSpelling::KeysApart
-                } else {
-                    ExplicitSpelling::KeysAsNative
+        let mut tasks = BTreeMap::new();
+        for row in &mut rows {
+            let identity = TaskNodeIdentity::of_published_row(
+                &row.crate_name,
+                &row.version,
+                &row.features_json,
+                target,
+                rustc,
+                row.unit_shape.side,
+                row.node_profile.clone(),
+            );
+            let task = identity.task_id(&row.dependency_identity()?);
+            let (_, rebuild, group) = tasks
+                .entry(task)
+                .or_insert_with(|| (identity, false, Vec::new()));
+            *rebuild |= selects(row);
+            group.push(row);
+        }
+        for (task, (identity, rebuild, mut group)) in tasks {
+            let explicit = if !identity.host_side && native_target(target.as_str())? {
+                spelling(&mut group)
+            } else {
+                ExplicitSpelling::KeysAsNative
+            };
+            self.insert(
+                task,
+                Input {
+                    identity,
+                    deps: std::mem::take(&mut group[0].dependency_task_ids),
+                    rebuild,
+                    explicit,
                 },
-            },
-        );
+            );
+        }
         Ok(())
     }
 
@@ -158,19 +208,21 @@ impl Inputs {
     }
 
     fn add(&mut self, index: ArtifactIndex) -> Result<()> {
-        self.add_selected(index, &mut Selection::default())
+        let mut selection = Selection::default();
+        self.add_selected(index, &mut selection)?;
+        self.restore_spellings(selection.explicit)
     }
 
     fn add_selected(&mut self, index: ArtifactIndex, selection: &mut Selection) -> Result<()> {
-        if !selection.requested.is_empty() {
-            for (owner, keys) in &index.outputs.missing {
-                if keys
-                    .values()
-                    .any(|output| output.invocation == UnitInvocation::Target)
-                {
-                    selection.explicit.insert(owner.clone());
-                }
+        for (owner, keys) in &index.outputs.missing {
+            if keys
+                .values()
+                .any(|output| output.invocation == UnitInvocation::Target)
+            {
+                selection.explicit.insert(owner.clone());
             }
+        }
+        if !selection.requested.is_empty() {
             for (owner, keys) in index.outputs.scripts.iter().chain(&index.outputs.missing) {
                 for output in keys.values() {
                     if selection.selects_digest(&output.bundle_digest) {
@@ -179,15 +231,12 @@ impl Inputs {
                 }
             }
         }
-        for row in index.rows {
-            let rebuild = selection.selects(&row);
-            self.row(
-                &index.header.target,
-                &index.header.rustc_version,
-                row,
-                rebuild,
-            )?;
-        }
+        self.rows(
+            &index.header.target,
+            &index.header.rustc_version,
+            index.rows,
+            |row| selection.selects(row),
+        )?;
         for program in index.local_programs {
             self.program(program)?;
         }
@@ -740,7 +789,136 @@ pub async fn run(args: RebuildArgs, edge: Option<&Edge>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index_cmd::tests::{prev_index, record};
+    use stow_types::api::ArtifactRecord;
     use stow_types::records::record_to_index_row;
+
+    pub(super) fn shared_records() -> Vec<ArtifactRecord> {
+        let mut rows = Vec::new();
+        for (kind, digit) in [(UnitKind::Linked, "a"), (UnitKind::Unlinked, "b")] {
+            let mut row = record(&digit.repeat(16));
+            row.compile_key = digit.repeat(64);
+            row.output_instance = Some(digit.repeat(64));
+            row.unit_shape.kind = kind;
+            if kind == UnitKind::Unlinked {
+                row.emit = vec!["metadata".to_owned()];
+            }
+            rows.push(row.clone());
+            row.unit_shape.invocation = UnitInvocation::Target;
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn shared_keys_do_not_force_explicit_builds_of_retained_consumers() {
+        let rows = shared_records().iter().map(record_to_index_row).collect();
+        let mut index = prev_index(rows, 7);
+        let leaf = index.row_task_id(&index.rows[0]).unwrap();
+        let mut parent = record_to_index_row(&record("cccc3333"));
+        parent.crate_name = "serde_json".parse().unwrap();
+        parent.dependency_task_ids.push(leaf.clone());
+        let owner = index.row_task_id(&parent).unwrap();
+        let digests = vec![
+            index.rows[0].bundle_digest.clone(),
+            index.rows[2].bundle_digest.clone(),
+            parent.bundle_digest.clone(),
+        ];
+        index.rows.push(parent);
+        for _ in 0..2 {
+            index.rows.reverse();
+            let mut selection = Selection::new(digests.clone()).unwrap();
+            let mut inputs = Inputs::default();
+            inputs.add_selected(index.clone(), &mut selection).unwrap();
+            assert_eq!(
+                inputs.batch(0, 2, selection.ensure_complete().unwrap()),
+                (2, BTreeSet::new())
+            );
+            let trees = rebuild_trees(inputs, 1, false).unwrap();
+            let [tree] = trees.as_slice() else {
+                panic!("expected a retained tree")
+            };
+            assert_eq!(tree.roots.len(), 2);
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .map(|n| &n.task_id)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([&leaf, &owner])
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .all(|n| n.explicit_spelling == ExplicitSpelling::KeysAsNative)
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_or_distinct_rows_keep_the_explicit_requirement() {
+        let shared: Vec<_> = shared_records().iter().map(record_to_index_row).collect();
+        let mut cases = vec![shared[..2].to_vec(), shared[1..].to_vec()];
+        for edit in [
+            |r: &mut ArtifactIndexRow| r.output_instance = None,
+            |r: &mut ArtifactIndexRow| r.output_instance = Some("e".repeat(64)),
+            |r: &mut ArtifactIndexRow| r.compile_key = "e".repeat(64),
+            |r: &mut ArtifactIndexRow| r.bundle_digest = format!("sha256:{}", "e".repeat(64)),
+            |r: &mut ArtifactIndexRow| r.emit.push("dep-info".to_owned()),
+        ] {
+            let mut rows = shared.clone();
+            edit(&mut rows[1]);
+            cases.push(rows);
+        }
+        let mut unbound = shared.clone();
+        for row in &mut unbound {
+            row.output_instance = None;
+        }
+        cases.push(unbound);
+        let mut conflicting = shared.clone();
+        let mut duplicate = conflicting[0].clone();
+        duplicate.output_instance = Some("f".repeat(64));
+        conflicting.push(duplicate);
+        cases.push(conflicting.clone());
+        conflicting.reverse();
+        cases.push(conflicting);
+        let mut extra = shared;
+        let mut distinct = extra[1].clone();
+        distinct.compile_key = "f".repeat(64);
+        extra.push(distinct);
+        cases.push(extra);
+        for rows in cases {
+            let mut inputs = Inputs::default();
+            inputs.add(prev_index(rows, 7)).unwrap();
+            assert_eq!(inputs.0.len(), 1);
+            assert_eq!(
+                inputs.0.first_key_value().unwrap().1.explicit,
+                ExplicitSpelling::KeysApart
+            );
+        }
+    }
+
+    #[test]
+    fn signed_history_keeps_a_missing_explicit_key_over_surviving_pairs() {
+        let mut index = prev_index(
+            shared_records().iter().map(record_to_index_row).collect(),
+            7,
+        );
+        let owner = index.row_task_id(&index.rows[0]).unwrap();
+        index
+            .outputs
+            .missing
+            .entry(owner.clone())
+            .or_default()
+            .insert(
+                "c".repeat(64),
+                stow_types::index::TaskOutput {
+                    invocation: UnitInvocation::Target,
+                    bundle_digest: record("cccc3333").bundle_digest,
+                },
+            );
+        let mut inputs = Inputs::default();
+        inputs.add(index).unwrap();
+        assert_eq!(inputs.0[&owner].explicit, ExplicitSpelling::KeysApart);
+    }
 
     #[test]
     fn only_consumers_of_a_former_runner_are_resolved_again() {
