@@ -261,6 +261,49 @@ impl SessionRequest {
             basic_auth: None,
         }
     }
+
+    // A registry can acknowledge a blob before the manifest endpoint
+    // sees it. Replay only a manifest naming every reported digest.
+    fn missing_manifest_blobs(&self, response: &Response) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Refusal {
+            errors: Vec<MissingBlob>,
+        }
+        #[derive(serde::Deserialize)]
+        struct MissingBlob {
+            code: String,
+            detail: String,
+        }
+        if response.status != StatusCode::BAD_REQUEST
+            || self.method != Method::PUT
+            || self
+                .headers
+                .get(header::CONTENT_TYPE)
+                .is_none_or(|value| value != stow_types::bundle::OCI_IMAGE_MANIFEST_MEDIA_TYPE)
+        {
+            return false;
+        }
+        let Ok(refusal) = serde_json::from_slice::<Refusal>(&response.body) else {
+            return false;
+        };
+        let Some(body) = &self.body else {
+            return false;
+        };
+        let Ok(manifest) = serde_json::from_slice::<oci_client::manifest::OciImageManifest>(body)
+        else {
+            return false;
+        };
+        !refusal.errors.is_empty()
+            && refusal.errors.iter().all(|error| {
+                error.code == "MANIFEST_BLOB_UNKNOWN"
+                    && stow_types::registry::is_sha256_digest(&error.detail)
+                    && (manifest.config.digest == error.detail
+                        || manifest
+                            .layers
+                            .iter()
+                            .any(|layer| layer.digest == error.detail))
+            })
+    }
 }
 
 /// Whether `method` writes — the verbs GHCR counts against its write cap.
@@ -450,7 +493,9 @@ impl RegistryHttp {
                 headers,
                 body,
             };
-            if !stow_types::transient::is_transient_status(status.as_u16()) {
+            if !stow_types::transient::is_transient_status(status.as_u16())
+                && !request.missing_manifest_blobs(&response)
+            {
                 return Ok(response);
             }
             if attempt >= MAX_ATTEMPTS {
@@ -1467,14 +1512,38 @@ mod tests {
 
     type Answer = (u16, String, &'static str);
 
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt as _;
+        let mut request = Vec::new();
+        loop {
+            let byte = stream.read_u8().await.expect("request byte");
+            request.push(byte);
+            if request.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8(request).expect("request headers");
+        let length = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("content length"))
+            })
+            .unwrap_or_default();
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.expect("request body");
+        (request, body)
+    }
+
     /// An anonymous registry on loopback answering each connection with
     /// the next scripted answer; the script is built from the server's
     /// own URL because the challenge names it. The task returns every
-    /// request line.
+    /// request line and its body.
     async fn scripted_registry(
         script: impl FnOnce(&str) -> Vec<Answer>,
-    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    ) -> (String, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
+        use tokio::io::AsyncWriteExt as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1484,10 +1553,11 @@ mod tests {
             let mut lines = Vec::new();
             for (status, headers, body) in script {
                 let (mut stream, _) = listener.accept().await.expect("accept");
-                let mut buffer = vec![0_u8; 8192];
-                let read = stream.read(&mut buffer).await.expect("read");
-                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
-                lines.push(request.lines().next().unwrap_or_default().to_owned());
+                let (request, bytes) = read_request(&mut stream).await;
+                lines.push((
+                    request.lines().next().expect("request line").to_owned(),
+                    bytes,
+                ));
                 let response = format!(
                     "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}",
                     body.len()
@@ -1600,7 +1670,7 @@ mod tests {
     /// Neither blob may wait for its sibling's response before starting.
     #[tokio::test]
     async fn blob_pair_overlaps_reads_and_uploads() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1618,15 +1688,7 @@ mod tests {
                     let mut pending = Vec::new();
                     for _ in 0..count {
                         let (mut stream, _) = listener.accept().await.expect("accept");
-                        let mut request = Vec::new();
-                        loop {
-                            let byte = stream.read_u8().await.expect("request byte");
-                            request.push(byte);
-                            if request.ends_with(b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        let request = String::from_utf8(request).expect("request headers");
+                        let (request, body) = read_request(&mut stream).await;
                         let mut words = request.lines().next().expect("request line").split_whitespace();
                         assert_eq!(words.next(), Some(method));
                         let path = words.next().expect("request path");
@@ -1638,12 +1700,6 @@ mod tests {
                         } else {
                             let request_url = reqwest::Url::parse(&url).expect("url").join(path).expect("upload url");
                             let digest = request_url.query_pairs().find(|(key, _)| key == "digest").expect("digest").1.into_owned();
-                            let length = request.lines().find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().expect("content length"))
-                            }).expect("body length");
-                            let mut body = vec![0; length];
-                            stream.read_exact(&mut body).await.expect("blob body");
                             assert_eq!(stow_types::registry::sha256_digest(&body), digest);
                             uploaded.push(digest.clone());
                             format!("HTTP/1.1 201 Created\r\ndocker-content-digest: {digest}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
@@ -1672,6 +1728,99 @@ mod tests {
     const MANIFEST_UNKNOWN: &str =
         r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#;
 
+    // The refusal for the uploaded layer in stow#2543.
+    const LAYER_MISSING: &str = r#"{"errors":[{"code":"MANIFEST_BLOB_UNKNOWN","message":"blob unknown to registry","detail":"sha256:dc2155a7b9c7465491022add7d99f66a9de1c2d646080584786e03a0d65ee9dc"}]}"#;
+
+    fn manifest_for_missing_layer() -> Vec<u8> {
+        let refusal: serde_json::Value = serde_json::from_str(LAYER_MISSING).unwrap();
+        crate::artifacts::bundle_manifest(refusal["errors"][0]["detail"].as_str().unwrap(), 1)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_late_blob_retries_the_manifest_and_still_checks_the_stored_digest() {
+        let manifest = manifest_for_missing_layer();
+        let expected = super::sha256_digest(&manifest);
+        for stored in [expected.clone(), super::sha256_digest(b"changed")] {
+            let (url, task) = scripted_registry(|url| {
+                let mut answers = script(url, false, vec![(400, LAYER_MISSING)]);
+                answers.push((201, format!("docker-content-digest: {stored}\r\n"), ""));
+                answers
+            })
+            .await;
+            let (session, _http) = session_on(&url).await;
+            let tag = session.reference("bundle").unwrap();
+            let result = session.put_manifest(&tag, &manifest).await;
+            if stored == expected {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("stored manifest"));
+            }
+            let lines = task.await.unwrap();
+            assert_eq!(lines.len(), 4);
+            assert!(lines[2].0.starts_with("PUT ") && lines[2].0.contains("/manifests/bundle "));
+            assert_eq!(lines[2].1, manifest);
+            assert_eq!(lines[2], lines[3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn persistently_missing_blob_preserves_the_final_refusal() {
+        let (url, task) = scripted_registry(|url| {
+            script(
+                url,
+                false,
+                vec![(400, LAYER_MISSING); super::MAX_ATTEMPTS as usize],
+            )
+        })
+        .await;
+        let (session, _http) = session_on(&url).await;
+        let tag = session.reference("bundle").unwrap();
+        let manifest = manifest_for_missing_layer();
+        let error = session.put_manifest(&tag, &manifest).await.unwrap_err();
+        assert!(error.to_string().contains(LAYER_MISSING), "{error}");
+        let lines = task.await.unwrap();
+        assert_eq!(lines.len(), 2 + super::MAX_ATTEMPTS as usize);
+        assert!(lines[2..].iter().all(|(_, body)| *body == manifest));
+    }
+
+    #[test]
+    fn a_missing_layer_must_belong_to_the_put_and_explain_the_whole_refusal() {
+        let mut request = super::SessionRequest::new(super::Method::PUT, String::new());
+        request.body = Some(manifest_for_missing_layer());
+        let mut response = super::Response {
+            status: super::StatusCode::BAD_REQUEST,
+            headers: super::HeaderMap::new(),
+            body: LAYER_MISSING.as_bytes().to_vec(),
+        };
+        assert!(!request.missing_manifest_blobs(&response));
+        request.headers.insert(
+            super::header::CONTENT_TYPE,
+            super::HeaderValue::from_static(stow_types::bundle::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+        );
+        assert!(request.missing_manifest_blobs(&response));
+        request.method = super::Method::POST;
+        assert!(!request.missing_manifest_blobs(&response));
+        request.method = super::Method::PUT;
+        let mut mixed: serde_json::Value = serde_json::from_str(LAYER_MISSING).unwrap();
+        mixed["errors"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"code":"DENIED","detail":"unauthorized"}));
+        for body in [
+            b"bad json".to_vec(),
+            br#"{"errors":[]}"#.to_vec(),
+            serde_json::to_vec(&mixed).unwrap(),
+        ] {
+            response.body = body;
+            assert!(!request.missing_manifest_blobs(&response));
+        }
+        response.body = LAYER_MISSING.as_bytes().to_vec();
+        request.body =
+            Some(crate::artifacts::bundle_manifest(&super::sha256_digest(b"other"), 5).unwrap());
+        assert!(!request.missing_manifest_blobs(&response));
+    }
+
     /// A manifest the caller listed answers `404` once, then `200`: the
     /// pull retries and returns the manifest.
     #[tokio::test]
@@ -1688,8 +1837,14 @@ mod tests {
         assert_eq!(bytes, b"{}");
         let lines = task.await.expect("server");
         assert_eq!(lines.len(), 4, "{lines:?}");
-        assert!(lines[2].contains("/manifests/records-listed "), "{lines:?}");
-        assert!(lines[3].contains("/manifests/records-listed "), "{lines:?}");
+        assert!(
+            lines[2].0.contains("/manifests/records-listed "),
+            "{lines:?}"
+        );
+        assert!(
+            lines[3].0.contains("/manifests/records-listed "),
+            "{lines:?}"
+        );
     }
 
     /// A manifest nothing vouches for answers `404` once and the pull
@@ -1719,7 +1874,7 @@ mod tests {
         let (session, _http) = session_on(&url).await;
         assert!(session.has_tags().await.expect("has tags"));
         let lines = task.await.expect("server");
-        assert!(lines[2].contains("/tags/list?n=1 "), "{lines:?}");
+        assert!(lines[2].0.contains("/tags/list?n=1 "), "{lines:?}");
     }
 
     /// An absent package, an empty repository and `"tags": null` hold no tags.
@@ -1807,8 +1962,8 @@ mod tests {
         );
         let lines = task.await.expect("server");
         assert_eq!(lines.len(), 5, "three listing pages plus authentication");
-        assert!(!lines[2].contains("last="), "{lines:?}");
-        assert!(lines[3].contains("last=records-b "), "{lines:?}");
-        assert!(lines[4].contains("last=index.x "), "{lines:?}");
+        assert!(!lines[2].0.contains("last="), "{lines:?}");
+        assert!(lines[3].0.contains("last=records-b "), "{lines:?}");
+        assert!(lines[4].0.contains("last=index.x "), "{lines:?}");
     }
 }
