@@ -530,7 +530,6 @@ async fn top_binaries(
         %rustc_version,
         "planned top-binaries preheat tasks"
     );
-    let published = crate::manual::coverage_for_trees(&plan.trees).await?;
     render::mutation(
         output,
         plan,
@@ -569,9 +568,7 @@ async fn top_binaries(
             out
         },
         edge.map(|edge| {
-            async move |plan: &BinariesPlan| {
-                crate::projects::submit_chunked(edge, &plan.trees, &published).await
-            }
+            async move |plan: &BinariesPlan| crate::manual::submit_resolved(edge, &plan.trees).await
         }),
     )
     .await

@@ -426,17 +426,103 @@ fn missed_invalid_inputs_fail_without_network() {
     );
 }
 
-/// `stow-admin preheat …` with the edge's environment stripped: no
-/// `STOW_EDGE_URL`, no Actions OIDC. The analytics base, when a test
-/// needs it, is still the loopback seam.
-fn edgeless_command(args: &[&str]) -> Command {
+/// No operator credentials or edge configuration.
+fn without_edge(args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_stow-admin"));
-    cmd.arg("preheat")
-        .args(args)
+    cmd.args(args)
         .env_remove("STOW_EDGE_URL")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
     cmd
+}
+
+fn preheat_without_edge(args: &[&str]) -> Command {
+    let mut cmd = without_edge(&["preheat"]);
+    cmd.args(args);
+    cmd
+}
+
+fn requires_edge(cmd: Command) {
+    let out = run(cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("missing STOW_EDGE_URL"),
+        "{stderr}"
+    );
+}
+
+fn requires_edge_to_apply(args: &[&str]) {
+    let mut cmd = without_edge(args);
+    // Exercise direct execution inside Actions. No token is minted before
+    // the required edge URL has been checked.
+    cmd.arg("--yes")
+        .env("ACTIONS_ID_TOKEN_REQUEST_URL", "http://127.0.0.1/oidc")
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "test-request");
+    requires_edge(cmd);
+}
+
+#[test]
+fn setting_previews_are_local_but_status_and_writes_require_the_edge() {
+    for args in [
+        &["dispatch-freeze", "engage"][..],
+        &["dispatch-freeze", "clear"],
+        &["dispatch-cap", "set", "--jobs", "30"],
+        &["dispatch-rate", "set", "--per-minute", "12"],
+        &["release-priority", "set", "--percent", "25"],
+        &["min-cli-version", "set", "--version", "0.30.1"],
+        &["cost-budget", "set", "--multiplier", "2"],
+        &[
+            "memory-line",
+            "set",
+            "--normal",
+            "100",
+            "--small",
+            "120",
+            "--small-increment",
+            "5",
+        ],
+    ] {
+        let mut cmd = without_edge(args);
+        cmd.arg("--json");
+        let out = run(cmd);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let preview: Value = serde_json::from_slice(&out.stdout).expect("setting preview");
+        assert_eq!(preview["dry_run"], true);
+        assert!(preview["plan"].is_object() && preview.get("result").is_none());
+        requires_edge(without_edge(&[args[0], "status"]));
+        requires_edge_to_apply(args);
+    }
+}
+
+#[test]
+fn submit_validates_without_login_and_checks_the_edge_before_resolving_a_write() {
+    let args = [
+        "submit",
+        "--crate-name",
+        "serde",
+        "--version",
+        "invalid",
+        "--features-json",
+        "[]",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--rustc-version",
+        "1.98.1",
+    ];
+    let plan = run(without_edge(&args));
+    assert!(!plan.status.success());
+    let stderr = String::from_utf8_lossy(&plan.stderr);
+    assert!(
+        stderr.contains("version") && !stderr.contains("STOW_EDGE_URL"),
+        "{stderr}"
+    );
+    requires_edge_to_apply(&args);
 }
 
 #[test]
@@ -454,7 +540,7 @@ fn plan_only_lanes_need_no_edge() {
         },
         VecDeque::new(),
     );
-    let mut cmd = edgeless_command(&[
+    let mut cmd = preheat_without_edge(&[
         "missed",
         "--rustc-version",
         "1.98.1",
@@ -498,7 +584,7 @@ fn a_submit_without_an_edge_fails_before_it_resolves() {
             "1.98.1",
         ],
     ] {
-        let plan_only = run(edgeless_command(
+        let plan_only = run(preheat_without_edge(
             &[lane.as_slice(), &["--targets", "not-a-triple"]].concat(),
         ));
         assert!(!plan_only.status.success());
@@ -508,7 +594,7 @@ fn a_submit_without_an_edge_fails_before_it_resolves() {
             "{lane:?} plan-only stderr:\n{stderr}"
         );
 
-        let submit = run(edgeless_command(
+        let submit = run(preheat_without_edge(
             &[lane.as_slice(), &["--targets", "not-a-triple", "--yes"]].concat(),
         ));
         assert!(!submit.status.success());
