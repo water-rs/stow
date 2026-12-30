@@ -12,6 +12,19 @@ struct Restrictions {
     // Removing an implementation guarded by all(feature = "a", not(feature = "b"))
     // matters to consumers already using a. Adding b alone removes no such item.
     when_active: BTreeMap<String, BTreeSet<String>>,
+    // Record the cause of a transitive restriction. A feature the
+    // caller already requested cannot be added a second time.
+    implies: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Restrictions {
+    fn rejects_directly(&self, feature: &str, requested: &[String]) -> bool {
+        self.always.contains(feature)
+            || self
+                .when_active
+                .get(feature)
+                .is_some_and(|guards| requested.iter().any(|item| guards.contains(item)))
+    }
 }
 
 /// Evidence from the package being served. An incomplete scan only
@@ -23,11 +36,13 @@ pub struct FeatureEvidence(Option<Restrictions>);
 impl FeatureEvidence {
     pub(crate) fn rejects(&self, feature: &str, requested: &[String]) -> bool {
         self.0.as_ref().is_none_or(|rules| {
-            rules.always.contains(feature)
-                || rules
-                    .when_active
-                    .get(feature)
-                    .is_some_and(|guards| requested.iter().any(|item| guards.contains(item)))
+            rules.rejects_directly(feature, requested)
+                || rules.implies.get(feature).is_some_and(|causes| {
+                    causes.iter().any(|cause| {
+                        requested.binary_search(cause).is_err()
+                            && rules.rejects_directly(cause, requested)
+                    })
+                })
         })
     }
 
@@ -38,6 +53,9 @@ impl FeatureEvidence {
             ours.always.extend(theirs.always);
             for (feature, guards) in theirs.when_active {
                 ours.when_active.entry(feature).or_default().extend(guards);
+            }
+            for (feature, causes) in theirs.implies {
+                ours.implies.entry(feature).or_default().extend(causes);
             }
         } else {
             self.0 = None;
