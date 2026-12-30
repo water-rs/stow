@@ -492,9 +492,8 @@ fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-// With an explicit Cargo target, only host rustc invocations lack
-// --target. A pinned target twin can have the same stable key as this
-// host library. Consuming it would leave the host task without a row.
+// The phase identifies the linked host compilation. In a native check
+// the metadata-only target still has no --target and must remain served.
 fn owns_host_library(
     parsed: &ParsedRustcArgs,
     package: &str,
@@ -504,6 +503,7 @@ fn owns_host_library(
     let Some(owner) = owner else { return Ok(false) };
     let (name, release): (String, String) = serde_json::from_slice(owner.as_encoded_bytes())?;
     Ok(parsed.target.is_none()
+        && parsed.emit.contains("link")
         && !parsed.is_build_script()
         && name == package
         && release == version)
@@ -1974,6 +1974,9 @@ pub mod tests {
             super::owns_host_library(parsed, "libc", "0.2.192", owner).unwrap()
         };
         assert!(owns(&parsed));
+        parsed.emit.remove("link");
+        assert!(!owns(&parsed));
+        parsed.emit.insert("link".to_owned());
         assert!(!super::owns_host_library(&parsed, "libc", "0.2.191", owner).unwrap());
         assert!(!super::owns_host_library(&parsed, "other", "0.2.192", owner).unwrap());
         assert!(!super::owns_host_library(&parsed, "libc", "0.2.192", None).unwrap());

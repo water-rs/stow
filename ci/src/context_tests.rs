@@ -2643,9 +2643,7 @@ fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
                 .iter()
                 .find(|graph| graph.phase() == CargoSubcommand::Build && graph.target().is_none())
                 .unwrap_or_else(|| panic!("{label} emits a native build graph"));
-            let units = native_graph
-                .task_units(host.as_str())
-                .unwrap_or_else(|error| panic!("{label} units: {error}"));
+            let units = native_graph.task_units();
             let md_host_units = units
                 .iter()
                 .filter(|unit| {
@@ -2668,8 +2666,11 @@ fn outcome3_host_task_mints_a_distinct_id_and_verifies() {
                     "{label}: Cargo's native sharing decision preserves the default identity"
                 );
             }
-            let edges = stow_types::unit_graph::self_twin_edges(&units).expect("sharing predicate");
+            let edges = stow_types::unit_graph::self_twin_edges(units).expect("sharing predicate");
             if *label == "o3" {
+                // Cargo links both sides separately. Keep consuming the
+                // pinned target even though the task owns its host twin.
+                assert!(native_graph.host_library_env(&task).unwrap().is_none());
                 assert_eq!(
                     edges.len(),
                     1,
@@ -2764,10 +2765,7 @@ fn scriptless_library_rejects_a_spurious_target_pin() {
     });
 }
 
-#[test]
-fn shared_script_pins_the_target_in_every_cargo_phase() {
-    let (cargo_home, reg) = registry_home();
-    let scratch = tempfile::tempdir().unwrap();
+fn publish_scripted(reg: &Path) {
     let fixture = Fixture {
         name: "scripted",
         version: "1.0.0",
@@ -2778,7 +2776,92 @@ fn shared_script_pins_the_target_in_every_cargo_phase() {
     };
     let mut manifest = fixture_manifest(&fixture, &[]);
     manifest["package"]["build"] = json!("build.rs");
-    publish_manifest(&reg, &fixture, &manifest);
+    publish_manifest(reg, &fixture, &manifest);
+}
+
+#[test]
+fn configured_native_host_keeps_its_shared_linked_library() {
+    configured_native_host_ownership(true);
+}
+
+#[test]
+fn configured_native_host_with_distinct_settings_has_no_target_pin() {
+    configured_native_host_ownership(false);
+}
+
+fn configured_native_host_ownership(shared: bool) {
+    let (home, reg) = registry_home();
+    publish_scripted(&reg);
+    let dir = tempfile::tempdir().unwrap();
+    let both = json!({"scripted":"1"});
+    let manifest = consumer_project(dir.path(), &both, &both);
+    let mut project = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    let profile = json!({"debug":1, "codegen-units":16,
+        "build-override":{"debug":1,"codegen-units": if shared {16} else {8}}});
+    project.insert(
+        "profile".to_owned(),
+        toml::Value::try_from(json!({"dev":profile})).unwrap(),
+    );
+    std::fs::write(&manifest, toml::to_string(&project).unwrap()).unwrap();
+    let host = host_triple();
+    let stow_resolver::ProjectResolve::Resolved(preheat) = resolver_at(home.path())
+        .resolve_project_dir(
+            dir.path(),
+            std::slice::from_ref(&host),
+            pinned_rustc_version(),
+            0,
+        )
+        .unwrap()
+    else {
+        panic!("native consumer must resolve")
+    };
+    let tasks: Vec<_> = preheat
+        .targets
+        .into_iter()
+        .flat_map(|(_, tasks)| tasks)
+        .filter(|t| !t.profile.is_release())
+        .map(|t| payload_for(&t))
+        .collect();
+    assert_eq!(tasks.len(), 2);
+    smol::block_on(async {
+        for task in tasks {
+            assert!(task.profile.effective().is_some());
+            assert_eq!(
+                task.dependency_subgraph.nodes.len(),
+                usize::from(shared && task.host_side)
+            );
+            let (_root, workspace) = wrapper_workspace(&reg, &task).await;
+            task::fetch_workspace_dependencies(home.path(), &task, &workspace)
+                .await
+                .unwrap();
+            let graphs =
+                task::phase_unit_graphs(home.path(), &task, &workspace, CargoSubcommand::Build)
+                    .await
+                    .unwrap();
+            assert!(matches!(
+                task::verify_dependency_context(&task, &graphs).unwrap(),
+                task::Projection::Build(_)
+            ));
+            assert_eq!(graphs.len(), 2);
+            for graph in graphs {
+                assert!(graph.target().is_none());
+                let owner = graph.host_library_env(&task).unwrap();
+                let owns_link =
+                    task.host_side && (shared || graph.phase() == CargoSubcommand::Check);
+                assert_eq!(owner.is_some(), owns_link, "{}", graph.label());
+            }
+        }
+    });
+}
+
+#[test]
+fn shared_script_pins_the_target_in_every_cargo_phase() {
+    let (cargo_home, reg) = registry_home();
+    let scratch = tempfile::tempdir().unwrap();
+    publish_scripted(&reg);
     let resolve = |label: &str, deps: Value| {
         let path = consumer_project(&scratch.path().join(label), &deps, &json!({"scripted":"1"}));
         let requests = resolve_requests(cargo_home.path(), &path);

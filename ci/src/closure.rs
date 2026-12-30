@@ -190,37 +190,9 @@ pub async fn resolve(
 /// they came from decides what they may join — `check` and `build` graphs
 /// name publishable packages, only a `build` graph demands coverage, and a
 /// `test` graph's units are dev-dependencies no plan may name.
-struct PhaseUnits {
+struct PhaseUnits<'a> {
     phase: CargoSubcommand,
-    units: Vec<TaskUnit>,
-}
-
-/// Every phase×invocation graph's units projected once, tagged with the
-/// phase each answers for — the host triple is the one
-/// `verify_dependency_context` resolves the same graphs at.
-fn phase_units(
-    task: &BuildTaskPayload,
-    unit_graphs: &[task::PhaseUnitGraph],
-) -> stow_types::error::Result<Vec<PhaseUnits>> {
-    let host_triple = task::runner_host_triple(task)?;
-    unit_graphs
-        .iter()
-        .map(|graph| {
-            let units = graph.task_units(host_triple).map_err(|error| {
-                stow_types::stow_error!(
-                    "task {} {} ({}): {} unit graph does not convert: {error}",
-                    task.crate_name.as_str(),
-                    task.version,
-                    task.target,
-                    graph.label(),
-                )
-            })?;
-            Ok(PhaseUnits {
-                phase: graph.phase(),
-                units,
-            })
-        })
-        .collect()
+    units: &'a [TaskUnit],
 }
 
 /// `(packages, lib_packages)` — the two sets `closure_packages` returns:
@@ -237,7 +209,13 @@ pub fn package_sets(
     task: &BuildTaskPayload,
     unit_graphs: &[task::PhaseUnitGraph],
 ) -> stow_types::error::Result<PackageSets> {
-    let phases = phase_units(task, unit_graphs)?;
+    let phases: Vec<_> = unit_graphs
+        .iter()
+        .map(|graph| PhaseUnits {
+            phase: graph.phase(),
+            units: graph.task_units(),
+        })
+        .collect();
     closure_packages(task, &phases)
 }
 
@@ -249,12 +227,12 @@ pub fn package_sets(
 /// compiled, never publishable.
 fn closure_packages(
     task: &BuildTaskPayload,
-    phases: &[PhaseUnits],
+    phases: &[PhaseUnits<'_>],
 ) -> stow_types::error::Result<PackageSets> {
     let proc_macros = phases
         .iter()
         .filter(|phase| phase.phase != CargoSubcommand::Test)
-        .flat_map(|phase| &phase.units)
+        .flat_map(|phase| phase.units)
         .flat_map(|unit| &unit.deps)
         .filter(|dep| dep.proc_macro)
         .map(|dep| Ok((dep.name.clone(), semver::Version::parse(&dep.version)?)))
@@ -265,7 +243,7 @@ fn closure_packages(
         if phase.phase == CargoSubcommand::Test {
             continue;
         }
-        for unit in &phase.units {
+        for unit in phase.units {
             if !unit.is_crates_io {
                 continue;
             }
@@ -380,7 +358,7 @@ mod tests {
         }
     }
 
-    fn phase(phase: CargoSubcommand, units: Vec<TaskUnit>) -> PhaseUnits {
+    fn phase(phase: CargoSubcommand, units: &[TaskUnit]) -> PhaseUnits<'_> {
         PhaseUnits { phase, units }
     }
 
@@ -399,7 +377,7 @@ mod tests {
             &task(),
             &[phase(
                 CargoSubcommand::Build,
-                vec![
+                &[
                     unit("demo", "1.0.0", TaskUnitKind::Lib),
                     unit("helper", "2.0.0", TaskUnitKind::Lib),
                 ],
@@ -419,7 +397,7 @@ mod tests {
             &task(),
             &[phase(
                 CargoSubcommand::Build,
-                vec![
+                &[
                     unit("demo", "1.0.0", TaskUnitKind::Lib),
                     unit("rustc_version", "0.4.1", TaskUnitKind::BuildScript),
                 ],
@@ -439,14 +417,14 @@ mod tests {
             &[
                 phase(
                     CargoSubcommand::Check,
-                    vec![
+                    &[
                         unit("demo", "1.0.0", TaskUnitKind::Lib),
                         unit("meta_only", "2.0.0", TaskUnitKind::Lib),
                     ],
                 ),
                 phase(
                     CargoSubcommand::Build,
-                    vec![unit("demo", "1.0.0", TaskUnitKind::Lib)],
+                    &[unit("demo", "1.0.0", TaskUnitKind::Lib)],
                 ),
             ],
         )
@@ -464,11 +442,11 @@ mod tests {
             &[
                 phase(
                     CargoSubcommand::Build,
-                    vec![unit("demo", "1.0.0", TaskUnitKind::Lib)],
+                    &[unit("demo", "1.0.0", TaskUnitKind::Lib)],
                 ),
                 phase(
                     CargoSubcommand::Test,
-                    vec![
+                    &[
                         unit("demo", "1.0.0", TaskUnitKind::Lib),
                         unit("devdep", "3.0.0", TaskUnitKind::Lib),
                     ],
@@ -489,7 +467,7 @@ mod tests {
             &task(),
             &[phase(
                 CargoSubcommand::Build,
-                vec![
+                &[
                     path_unit("stow-ci-wrapper", "0.0.0"),
                     unit("demo", "1.0.0", TaskUnitKind::Lib),
                 ],
@@ -512,7 +490,7 @@ mod tests {
             &[
                 phase(
                     CargoSubcommand::Check,
-                    vec![
+                    &[
                         unit("derive_more", "2.1.1", TaskUnitKind::Lib),
                         unit("derive_more-impl", "2.1.1", TaskUnitKind::Lib),
                         unit("demo", "1.0.0", TaskUnitKind::Lib),
@@ -520,7 +498,7 @@ mod tests {
                 ),
                 phase(
                     CargoSubcommand::Build,
-                    vec![
+                    &[
                         unit("derive_more", "2.1.1", TaskUnitKind::Lib),
                         unit("derive_more-impl", "2.1.1", TaskUnitKind::Lib),
                         unit("demo", "1.0.0", TaskUnitKind::Lib),
@@ -544,7 +522,7 @@ mod tests {
             &task(),
             &[phase(
                 CargoSubcommand::Build,
-                vec![unit("helper", "2.0.0", TaskUnitKind::Lib)],
+                &[unit("helper", "2.0.0", TaskUnitKind::Lib)],
             )],
         )
         .unwrap_err();
