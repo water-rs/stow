@@ -646,17 +646,7 @@ async fn drain_journal(
     }
 }
 
-/// The prepare half of draining a journal: claim it, parse it, group
-/// it, and resolve each group's graph — the memoized load first, else
-/// a derivation through `gate`, which is where a stow command can stop
-/// this drain's cargo (stow#667). `None` is a journal this drain did
-/// not claim or could not read.
-async fn prepare_journal(
-    config: &StowConfig,
-    journal: &Path,
-    gate: &mut crate::derive_gate::DerivationGate,
-    env: &SessionEnv,
-) -> Option<PreparedJournal> {
+fn claim_journal(journal: &Path) -> Option<(PathBuf, PathBuf, Vec<JournalEntry>)> {
     let file_name = journal
         .file_name()
         .and_then(OsStr::to_str)
@@ -710,6 +700,22 @@ async fn prepare_journal(
         let _ = std::fs::remove_file(&work);
         return None;
     }
+    Some((journal, work, entries))
+}
+
+/// The prepare half of draining a journal: claim it, parse it, group
+/// it, and resolve each group's graph — the memoized load first, else
+/// a derivation through `gate`, which is where a stow command can stop
+/// this drain's cargo (stow#667). `None` is a journal this drain did
+/// not claim or could not read.
+async fn prepare_journal(
+    config: &StowConfig,
+    journal: &Path,
+    gate: &mut crate::derive_gate::DerivationGate,
+    env: &SessionEnv,
+) -> Option<PreparedJournal> {
+    let journal = journal.to_owned();
+    let (journal, work, entries) = smol::unblock(move || claim_journal(&journal)).await?;
     // One journal is one build: every explicit `--target` or recorded
     // project target in it names the same consumer, and a native
     // build's consumer is the host it built on — all recorded at write
@@ -742,11 +748,13 @@ async fn prepare_journal(
             .push(entry);
     }
     let mut prepared_groups = Vec::new();
+    let detached = context.as_ref().is_some_and(|ctx| ctx.cwd() != env.cwd());
     for (key, group) in groups {
+        let env = env.clone().for_project(detached);
         if let Some(prepared) = prepare_group(
             config,
             &journal,
-            PrepareContext::new(&consumer_target, &build_host, consumer_spelled_target, env),
+            PrepareContext::new(&consumer_target, &build_host, consumer_spelled_target, &env),
             &key,
             context.as_ref(),
             group,
@@ -819,7 +827,7 @@ const CONTEXT_PREFIX: &str = "stow-context.";
 
 /// The sidecar's serialized `cache_key` inputs: the owned mirror of
 /// `KeyInputs` the drain hands back to `key_of` (stow#588).
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct SidecarKeyInputs {
     action: String,
     cargo_args: Vec<OsString>,
@@ -1007,6 +1015,12 @@ impl PrepareContext<'_> {
 }
 
 impl JournalContext {
+    fn cwd(&self) -> &Path {
+        self.cache_key
+            .as_ref()
+            .map_or(&self.manifest_dir, |key| &key.current_dir)
+    }
+
     async fn resolve(
         &self,
         ctx: &PrepareContext<'_>,
@@ -1015,11 +1029,10 @@ impl JournalContext {
     ) -> stow_types::error::Result<Option<crate::ExpandedDependencyGraph>> {
         let target = ctx.drain.consumer_target;
         let spelled = ctx.drain.spelled.then_some(target);
-        let (manifest, action, args, cwd): (
+        let (manifest, action, args): (
             std::borrow::Cow<'_, Path>,
             &str,
             std::borrow::Cow<'_, [OsString]>,
-            &Path,
         ) = self.cache_key.as_ref().map_or_else(
             || {
                 (
@@ -1030,7 +1043,6 @@ impl JournalContext {
                         .flat_map(|triple| [OsString::from("--target"), OsString::from(triple)])
                         .collect::<Vec<_>>()
                         .into(),
-                    self.manifest_dir.as_path(),
                 )
             },
             |key| {
@@ -1038,7 +1050,6 @@ impl JournalContext {
                     key.manifest_path.as_path().into(),
                     key.action.as_str(),
                     key.cargo_args.as_slice().into(),
-                    key.current_dir.as_path(),
                 )
             },
         );
@@ -1047,7 +1058,7 @@ impl JournalContext {
             action,
             &args,
             spelled,
-            cwd,
+            self.cwd(),
             ctx.graph_host(),
             rustc,
             ctx.env,
@@ -1084,11 +1095,9 @@ async fn rederive_memoized_graph(
         expanded_cache_key,
     } = key;
     if !expanded_cache_key.is_empty() {
-        match context
-            .cache_key
-            .as_ref()
-            .map(|inputs| inputs.key_of(ctx.env))
-        {
+        let inputs = context.cache_key.clone();
+        let env = ctx.env.clone();
+        match smol::unblock(move || inputs.map(|inputs| inputs.key_of(&env))).await {
             Some(Ok(drain_key)) if drain_key == *expanded_cache_key => {}
             Some(Ok(drain_key)) => {
                 tracing::warn!(

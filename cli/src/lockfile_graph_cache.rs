@@ -159,7 +159,7 @@ pub struct KeyInputs<'a> {
 /// the build and the drain's memo check call.
 pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     let mut hasher = Hasher::new();
-    hasher.update(b"stow-lockfile-graph-cache-v14");
+    hasher.update(b"stow-lockfile-graph-cache-v15");
     hasher.update(project.action.as_bytes());
     hasher.update(&[0]);
     for arg in normalized_args(project.action, project.cargo_args) {
@@ -196,7 +196,7 @@ pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     // resolver's settings and the profile — so a change misses rather
     // than serving a stale graph. The output directories change where artifacts land, never
     // which units exist, so `CARGO_TARGET_DIR` and every
-    // `CARGO_BUILD_*` other than the three named stay out (stow#617).
+    // `CARGO_BUILD_*` other than the named inputs stay out (stow#617).
     for (key, value) in project.env.environ() {
         let Some(key) = key.to_str() else { continue };
         // The hashed name is one spelling per variable — the listed
@@ -209,9 +209,16 @@ pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
                 "RUSTFLAGS",
                 "CARGO_ENCODED_RUSTFLAGS",
                 "RUSTC",
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "RUSTUP_TOOLCHAIN",
+                "RUSTUP_HOME",
+                "RUSTC_BOOTSTRAP",
                 "CARGO_BUILD_TARGET",
                 "CARGO_BUILD_RUSTFLAGS",
                 "CARGO_BUILD_RUSTC",
+                "CARGO_BUILD_RUSTC_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
             ],
         )
         .or_else(|| env_name::matching(key, &stow_types::node_profile::DeploymentTargets::NAMES))
@@ -233,15 +240,28 @@ pub fn key_of(project: &KeyInputs<'_>) -> stow_types::error::Result<String> {
     // Every config document cargo reads — files in merge order plus
     // each `--config` value — hashed as cargo sees them (source label
     // + parsed form).
+    let mut conditional = false;
     for (name, document) in crate::mold::cargo_config_documents(
         project.current_dir,
         project.cargo_args,
         project.env.cargo_home(),
     ) {
+        conditional |= crate::workspace_deps::conditional_target(&document);
         hasher.update(name.as_bytes());
         hasher.update(&[0]);
         hasher.update(document.to_string().as_bytes());
         hasher.update(&[0]);
+    }
+    if conditional {
+        // The same wrapper spelling can select different flags between
+        // sessions. Key the compiler's answer, including for a drain.
+        let inputs = crate::workspace_deps::project_inputs(
+            project.current_dir,
+            project.cargo_args,
+            project.env,
+            project.target,
+        )?;
+        serde_json::to_writer(&mut hasher, &inputs).wrap_err("hash Cargo compiler inputs")?;
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -470,6 +490,80 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn conditional_flags_key_the_compilers_answer_at_the_same_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manifest = root.join("Cargo.toml");
+        std::fs::write(&manifest, "[workspace]").unwrap();
+        let project = project(root, &manifest);
+        let home = root.join(".cargo");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            include_str!("../tests/fixtures/conditional-flags.toml"),
+        )
+        .unwrap();
+        let compiler = root.join("rustc");
+        std::fs::write(
+            &compiler,
+            include_bytes!("../tests/fixtures/config-probe.sh"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = SessionEnv::new(
+            vec![
+                ("RUSTC".into(), compiler.into_os_string()),
+                ("CARGO_HOME".into(), home.into_os_string()),
+            ],
+            root.to_owned(),
+        );
+        let key = |session: &SessionEnv, answer| {
+            std::fs::write(root.join("rustc.cfg"), answer).unwrap();
+            cache_key(&project, session)
+        };
+        let session = || env.clone().for_project(false);
+        let build = session();
+        let first = key(&build, "unix\n").unwrap();
+        assert_eq!(first, key(&build, "fail\n").unwrap());
+        let inputs = crate::workspace_deps::project_inputs;
+        let target = project.target.as_str();
+        assert!(inputs(root, &[], &build, "aarch64-unknown-linux-gnu").is_err());
+        assert!(inputs(&root.join("nested"), &[], &build, target).is_err());
+        assert!(
+            inputs(
+                root,
+                &["--config=build.rustflags=['-Copt-level=3']".into()],
+                &build,
+                target
+            )
+            .is_err()
+        );
+        assert_ne!(first, key(&session(), "windows\n").unwrap());
+        assert_eq!(first, key(&session(), "unix\n").unwrap());
+        assert!(key(&session(), "fail\n").is_err());
+    }
+
+    fn check_compiler_environment(key: impl Fn(&[(&str, &str)], &[&str]) -> String) {
+        for name in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "RUSTUP_TOOLCHAIN",
+            "RUSTUP_HOME",
+            "RUSTC_BOOTSTRAP",
+        ] {
+            assert_ne!(key(&[(name, "a")], &[]), key(&[(name, "b")], &[]));
+        }
+        for name in stow_types::node_profile::DeploymentTargets::NAMES {
+            assert_ne!(key(&[(name, "12.0")], &[]), key(&[(name, "12.1")], &[]));
+            assert_ne!(key(&[(name, "12.0")], &[]), key(&[], &[]));
+        }
+    }
+
     /// The output directory picks where artifacts land, never which
     /// units exist — `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`,
     /// `CARGO_BUILD_JOBS` and a spelled `--target-dir` must not split
@@ -499,19 +593,17 @@ mod tests {
         };
 
         // Output and scheduling inputs: different values, same key.
-        assert_eq!(
-            key(&[("CARGO_TARGET_DIR", "/a")], &[]),
-            key(&[("CARGO_TARGET_DIR", "/b")], &[]),
-            "CARGO_TARGET_DIR selects the output dir, not the graph"
-        );
-        assert_eq!(
-            key(&[("CARGO_BUILD_TARGET_DIR", "/a")], &[]),
-            key(&[("CARGO_BUILD_TARGET_DIR", "/b")], &[]),
-        );
-        assert_eq!(
-            key(&[("CARGO_BUILD_JOBS", "4")], &[]),
-            key(&[("CARGO_BUILD_JOBS", "8")], &[]),
-        );
+        for (name, first, second) in [
+            ("CARGO_TARGET_DIR", "/a", "/b"),
+            ("CARGO_BUILD_TARGET_DIR", "/a", "/b"),
+            ("CARGO_BUILD_JOBS", "4", "8"),
+        ] {
+            assert_eq!(
+                key(&[(name, first)], &[]),
+                key(&[(name, second)], &[]),
+                "{name}"
+            );
+        }
         assert_eq!(key(&[], &[]), key(&[("CARGO_TARGET_DIR", "/a")], &[]));
         assert_eq!(
             key(&[], &["--target-dir", "/a"]),
@@ -547,10 +639,7 @@ mod tests {
         }
 
         // Graph inputs: different values, different keys.
-        for name in stow_types::node_profile::DeploymentTargets::NAMES {
-            assert_ne!(key(&[(name, "12.0")], &[]), key(&[(name, "12.1")], &[]));
-            assert_ne!(key(&[(name, "12.0")], &[]), key(&[], &[]));
-        }
+        check_compiler_environment(key);
         assert_ne!(
             key(&[("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu")], &[]),
             key(&[("CARGO_BUILD_TARGET", "aarch64-unknown-linux-gnu")], &[]),

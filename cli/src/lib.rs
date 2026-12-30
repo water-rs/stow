@@ -193,6 +193,11 @@ fn try_run() -> stow_types::error::Result<()> {
     // The daemon drops what it inherited before anything of its own is
     // opened, so this runs first.
     let args = process_args();
+    if let [_, role, target, cargo_args @ ..] = args.as_slice()
+        && role == workspace_deps::CONFIG_PROBE
+    {
+        return workspace_deps::write_project_inputs(target, cargo_args);
+    }
     #[cfg(target_os = "linux")]
     if let [_, role, cache_dir] = args.as_slice()
         && role == fuse_cow::SERVE_FUSE

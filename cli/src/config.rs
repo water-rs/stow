@@ -972,8 +972,26 @@ pub fn require_cargo_home() -> stow_types::error::Result<PathBuf> {
 /// own lookup instead of the process's.
 pub fn cargo_home_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     env("CARGO_HOME")
+        .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .or_else(|| home_dir_with(env).map(|home| home.join(".cargo")))
+}
+
+/// Cargo's `GlobalContext::walk_tree` visits the global config only when
+/// no ancestor's .cargo resolves to the same directory. Keep Cargo's
+/// path spelling for paths relative to the selected config file.
+pub fn distinct_config_home(dir: &Path, home: &Path) -> Option<PathBuf> {
+    let home = dir.join(home);
+    let Ok(canonical) = home.canonicalize() else {
+        return Some(home);
+    };
+    let seen = dir.ancestors().any(|parent| {
+        let local = parent.join(".cargo");
+        local == home
+            || local == canonical
+            || local.canonicalize().is_ok_and(|path| path == canonical)
+    });
+    (!seen).then_some(home)
 }
 
 /// The home directory the environment `env` reads names, as cargo's

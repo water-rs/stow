@@ -187,6 +187,7 @@ impl Origin for Cargo {
     fn journal(
         &self,
         build: &BuildFacts,
+        _env: &SessionEnv,
         id: SessionId,
         observations: &[artifact_cache::ObservedUnit],
     ) -> bool {
@@ -288,7 +289,9 @@ pub async fn open_facts(
         tokio::task::spawn_blocking(move || {
             let (config, isolation) = StowConfig::load_for_build(&blocking_env, StateDb::default())
                 .map_err(|error| format!("load the build's configuration: {error:#}"))?;
-            let cargo_config = load_cargo_config(&blocking_env)?;
+            let cargo_config = blocking_env
+                .cargo_config(blocking_env.cwd())
+                .map_err(|error| format!("load the build's cargo configuration: {error}"))?;
             let wrapper = cargo_config.build.rustc_workspace_wrapper.clone();
             let registry_sources = crate::RegistrySources::from_cargo_config(&blocking_env)
                 .map_err(|error| format!("read the build's registry sources: {error:#}"))?;
@@ -341,15 +344,6 @@ pub async fn open_facts(
         registry_sources,
         rustc_extra_args,
     })
-}
-
-/// Load the build's Cargo configuration from the same chain Cargo reads it from.
-fn load_cargo_config(env: &SessionEnv) -> Result<cargo_config2::Config, String> {
-    let options = cargo_config2::ResolveOptions::default()
-        .cargo_home(env.cargo_home().map(Path::to_path_buf))
-        .env(env.environ().iter().cloned());
-    cargo_config2::Config::load_with_options(env.cwd(), options)
-        .map_err(|error| format!("load the build's cargo configuration: {error}"))
 }
 
 /// Infer the workspace root of an implicit plain `cargo` session from its

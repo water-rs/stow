@@ -89,6 +89,7 @@ pub trait Origin: Send + Sync + 'static {
     fn journal(
         &self,
         build: &BuildFacts,
+        env: &SessionEnv,
         id: SessionId,
         observations: &[artifact_cache::ObservedUnit],
     ) -> bool;
@@ -112,11 +113,11 @@ impl Origin for DriverFacts {
     fn journal(
         &self,
         build: &BuildFacts,
+        env: &SessionEnv,
         id: SessionId,
         observations: &[artifact_cache::ObservedUnit],
     ) -> bool {
         let facts = &self.project;
-        let env = SessionEnv::new(build.environ.clone(), build.cwd.clone());
         let target_dir = build
             .roots
             .dirs()
@@ -125,7 +126,7 @@ impl Origin for DriverFacts {
         // The drain mints each miss's dependency subgraph off the build's
         // persisted expanded graph when it can load it, and off the
         // journal's context sidecar when it cannot (stow#588).
-        let expanded_cache_key = crate::lockfile_graph_cache::cache_key(facts, &env)
+        let expanded_cache_key = crate::lockfile_graph_cache::cache_key(facts, env)
             .unwrap_or_else(|error| {
                 tracing::warn!(error = %error, "could not key the expanded graph for the miss journal");
                 String::new()
@@ -140,7 +141,7 @@ impl Origin for DriverFacts {
             target: &facts.target,
             target_given: facts.target_given,
             rustc_version: &facts.rustc_version,
-            env: &env,
+            env,
         };
         let consumer = miss_journal::JournalConsumer {
             build_host: &facts.host_target,
@@ -176,6 +177,7 @@ pub struct Session<O = DriverFacts> {
     /// events to the driver that owns it.
     span: tracing::Span,
     build: BuildFacts,
+    env: SessionEnv,
     origin: O,
     dir: SessionDir,
     build_dir_lease: Option<crate::file_lock::FileLock>,
@@ -276,8 +278,6 @@ impl<O: Origin> Session<O> {
         if !config.cache.reaches_network() {
             return;
         }
-        let env = SessionEnv::new(self.build.environ.clone(), self.build.cwd.clone())
-            .with_compilers(self.handles.compilers().clone());
         let target_dir = self
             .build
             .roots
@@ -285,7 +285,7 @@ impl<O: Origin> Session<O> {
             .first()
             .expect("a build's output roots start with its target directory");
         let report_due = crate::report::report_due_today(config).await;
-        miss_journal::spawn_drain(target_dir.to_owned(), env, report_due).await;
+        miss_journal::spawn_drain(target_dir.to_owned(), self.env.clone(), report_due).await;
         crate::report::bump_build(config).await;
     }
 
@@ -301,7 +301,8 @@ impl<O: Origin> Session<O> {
         let seed = origin.driver().map_or(&no_analysis, |driver| &driver.seed);
         let span = tracing::info_span!(crate::daemon::events::SESSION_SPAN, session = %id);
         let env = SessionEnv::new(build.environ.clone(), build.cwd.clone())
-            .with_compilers(handles.compilers().clone());
+            .with_compilers(handles.compilers().clone())
+            .for_project(true);
         let toolchain = BuildToolchain::from_facts(build.toolchain.clone(), &env)
             .await
             .map(Arc::new)
@@ -362,7 +363,7 @@ impl<O: Origin> Session<O> {
             seed,
             driver: origin.driver(),
             config,
-            env,
+            env: env.clone(),
             circuit: env_cache.circuit.clone(),
             cell: channels.analysis,
             map: channels.serve_map_writer,
@@ -377,6 +378,7 @@ impl<O: Origin> Session<O> {
             id,
             span: span.clone(),
             build,
+            env,
             origin,
             dir,
             build_dir_lease,
@@ -444,11 +446,12 @@ impl<O: Origin> Session<O> {
     /// # Errors
     ///
     /// The session directory cannot be removed.
-    pub(crate) async fn end(&self) -> Result<SessionEnd> {
+    pub(crate) async fn end(self: &Arc<Self>) -> Result<SessionEnd> {
         self.stop_enrichment().await;
         self.reports.drain(CONNECTION_DRAIN_BUDGET).await;
         self.flush_stats().await;
-        let journal_written = self.write_journal();
+        let session = Arc::clone(self);
+        let journal_written = smol::unblock(move || session.write_journal()).await;
         self.record_manifests().await;
         self.spawn_post_session_gc();
         let refusals = self
@@ -561,7 +564,7 @@ impl<O: Origin> Session<O> {
             return false;
         }
         self.origin
-            .journal(&self.build, self.id, &self.observations())
+            .journal(&self.build, &self.env, self.id, &self.observations())
     }
 
     /// The build's registry of units whose bookkeeping has not finished.
@@ -1396,6 +1399,8 @@ impl Session {
         Arc::new(Self {
             id,
             span: tracing::Span::none(),
+            env: SessionEnv::new(facts.build.environ.clone(), facts.build.cwd.clone())
+                .for_project(true),
             build: facts.build,
             origin: facts.driver,
             dir: SessionDir::create(sessions, id).expect("create the session directory"),
