@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.2](https://github.com/water-rs/stow/compare/stow-cli/v0.30.1...stow-cli/v0.30.2) - 2026-12-30
+
+### Fixed
+
+- *(cli)* bound pipe writes and restore wrapper timeouts after handoff
+- *(cli)* answer daemon clients while closing cache directories
+
+### Other
+
+- Merge pull request #2515 from water-rs/fix/drain-2512
+
 ## [0.30.1](https://github.com/water-rs/stow/compare/stow-cli/v0.30.0...stow-cli/v0.30.1) - 2026-12-30
 
 ### Fixed
