@@ -892,29 +892,6 @@ impl CcDaemonCache {
         self.inner.fingerprints.insert(key, fingerprint);
     }
 
-    pub(crate) fn probe_fingerprint(
-        &self,
-        key: &CompilerFingerprintKey,
-        compiler: &OsStr,
-        compiler_env: &[(OsString, OsString)],
-        ambient_env: &[(OsString, OsString)],
-        cwd: &Path,
-    ) -> Option<Vec<u8>> {
-        self.inner
-            .fingerprints
-            .probe(Some(key.clone()), || {
-                probe_compiler_fingerprint_blocking(
-                    key,
-                    compiler,
-                    compiler_env,
-                    ambient_env,
-                    cwd,
-                    self.exec_write_gate(),
-                )
-            })
-            .ok()
-    }
-
     #[cfg(target_os = "macos")]
     fn get_xcrun_resolution(&self, key: &XcrunCacheKey) -> Option<XcrunResolution> {
         self.inner
@@ -1528,7 +1505,8 @@ fn compute_direct_key(
     source_sha256: &[u8; 32],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-direct-v3");
+    // An older manifest can refer to an object stored by an unbound report.
+    hasher.update(b"stow-cc-direct-v4");
     if codegen_input_paths(&parsed.compile_hash_args)
         .next()
         .is_some()
@@ -1628,10 +1606,11 @@ pub struct PendingDirectManifest {
 #[derive(Debug)]
 pub struct CcFlight {
     codegen_inputs: Vec<(PathBuf, [u8; 32])>,
-    pub fingerprint_key: Option<CompilerFingerprintKey>,
+    response_files: Vec<(PathBuf, [u8; 32])>,
+    planned_at_ns: i64,
+    pub driver: CompilerSelection,
     pub compiler_fingerprint: Option<Vec<u8>>,
     pub parsed: ParsedCcInvocation,
-    pub compiler_env: Vec<(OsString, OsString)>,
     pub ambient_env: Vec<(OsString, OsString)>,
     pub cwd: PathBuf,
     pub out_dir: Option<OsString>,
@@ -1643,7 +1622,120 @@ pub struct CcFlight {
     pub pending_manifest: Option<PendingDirectManifest>,
 }
 
+impl CompilerFingerprintKey {
+    fn unchanged_since(&self, start: i64) -> bool {
+        // Replacing the driver and restoring it before the report leaves
+        // the original digest but changes the file's metadata.
+        let unchanged = |meta: std::fs::Metadata| !file_modified_at_or_after(&meta, start);
+        self.real_path.metadata().is_ok_and(unchanged)
+            && (self.invoked_path == self.real_path
+                || self.invoked_path.symlink_metadata().is_ok_and(unchanged))
+    }
+}
+
+/// The compiler chosen by the original program name and search path.
+/// Keep this per invocation. Only the content identity belongs in the memo.
+#[derive(Debug, Clone)]
+pub struct CompilerSelection {
+    compiler: OsString,
+    pub env: Vec<(OsString, OsString)>,
+    path_env: Option<OsString>,
+    cache: CcDaemonCache,
+    pub key: CompilerFingerprintKey,
+    selected_at_ns: i64,
+}
+
+impl CompilerSelection {
+    pub(crate) fn resolve(
+        cache: &CcDaemonCache,
+        compiler: &OsStr,
+        env: Vec<(OsString, OsString)>,
+        ambient: &[(OsString, OsString)],
+        path: Option<&OsStr>,
+        cwd: &Path,
+    ) -> Option<Self> {
+        let selected_at_ns = now_unix_nanos();
+        let key = resolve_compiler_fingerprint_key_in_cache(
+            Some(cache),
+            compiler,
+            &env,
+            ambient,
+            path,
+            cwd,
+        )?;
+        Some(Self {
+            compiler: compiler.to_owned(),
+            env,
+            path_env: path.map(OsStr::to_owned),
+            cache: cache.clone(),
+            key,
+            selected_at_ns,
+        })
+    }
+
+    /// Repeat the search even if the originally selected file still exists.
+    pub(crate) fn matches(&self, ambient: &[(OsString, OsString)], cwd: &Path) -> bool {
+        let current = resolve_compiler_fingerprint_key_in_cache(
+            Some(&self.cache),
+            &self.compiler,
+            &self.env,
+            ambient,
+            self.path_env.as_deref(),
+            cwd,
+        );
+        current.as_ref() == Some(&self.key) && self.key.unchanged_since(self.selected_at_ns)
+    }
+
+    pub(crate) fn probe(
+        &self,
+        ambient: &[(OsString, OsString)],
+        cwd: &Path,
+    ) -> stow_types::error::Result<Vec<u8>> {
+        self.cache
+            .inner
+            .fingerprints
+            .probe(Some(self.key.clone()), || {
+                let fp = probe_compiler_fingerprint_blocking(
+                    &self.key,
+                    &self.compiler,
+                    &self.env,
+                    ambient,
+                    cwd,
+                    self.cache.exec_write_gate(),
+                )?;
+                if !self.matches(ambient, cwd) {
+                    return Err(stow_types::stow_error!(
+                        "C/C++ compiler changed during probe"
+                    ));
+                }
+                Ok(fp)
+            })
+    }
+}
+
 impl CcFlight {
+    fn invocation_matches(&self) -> bool {
+        self.driver.matches(&self.ambient_env, &self.cwd)
+            && self.response_files.iter().all(|(path, digest)| {
+                path.metadata()
+                    .is_ok_and(|meta| !file_modified_at_or_after(&meta, self.planned_at_ns))
+                    && read_regular_file_bytes(path)
+                        .is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == *digest)
+            })
+            && codegen_inputs(&self.parsed, &self.cwd).as_ref() == Some(&self.codegen_inputs)
+    }
+
+    /// The client reports the absolute name derived from its own cwd.
+    pub fn matches_output(&self, reported: &Path) -> bool {
+        std::path::absolute(self.cwd.join(&self.parsed.output_path))
+            .is_ok_and(|expected| expected == reported)
+    }
+
+    /// A driver replacement must not relabel a probe or a downloaded hit.
+    pub async fn recheck_invocation(self: Box<Self>) -> Option<Box<Self>> {
+        smol::unblock(move || self.invocation_matches().then_some(self)).await
+    }
+
     /// Bind the preprocessed key supplied by the compiler client to the
     /// additional files read only during code generation.
     pub fn bind_codegen_inputs(&self, key: &mut String) {
@@ -1680,12 +1772,14 @@ fn codegen_inputs(parsed: &ParsedCcInvocation, cwd: &Path) -> Option<Vec<(PathBu
 /// or if the source file's SHA-256 changed.
 #[must_use]
 pub fn inputs_stable_after_compile(flight: &CcFlight) -> bool {
-    if codegen_inputs(&flight.parsed, &flight.cwd).as_ref() != Some(&flight.codegen_inputs) {
+    let (Some(start_ns), Some(expected_sha256)) =
+        (flight.start_of_compilation_ns, flight.source_sha256)
+    else {
+        return false;
+    };
+    if !flight.invocation_matches() {
         return false;
     }
-    let Some(start_ns) = flight.start_of_compilation_ns else {
-        return true;
-    };
     let source_abs = clean_join(&flight.cwd, &flight.parsed.source_path);
     let Ok(mut source_file) = open_regular_for_hash(&source_abs) else {
         return false;
@@ -1696,15 +1790,13 @@ pub fn inputs_stable_after_compile(flight: &CcFlight) -> bool {
     if !source_meta.is_file() || file_modified_at_or_after(&source_meta, start_ns) {
         return false;
     }
-    if let Some(expected_sha256) = flight.source_sha256 {
-        let mut bytes = Vec::with_capacity(usize::try_from(source_meta.len()).unwrap_or(0));
-        if std::io::Read::read_to_end(&mut source_file, &mut bytes).is_err() {
-            return false;
-        }
-        let actual_sha256: [u8; 32] = Sha256::digest(&bytes).into();
-        if actual_sha256 != expected_sha256 {
-            return false;
-        }
+    let mut bytes = Vec::with_capacity(usize::try_from(source_meta.len()).unwrap_or(0));
+    if std::io::Read::read_to_end(&mut source_file, &mut bytes).is_err() {
+        return false;
+    }
+    let actual_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+    if actual_sha256 != expected_sha256 {
+        return false;
     }
     for raw_header in &flight.included_paths {
         let header_abs = clean_join(&flight.cwd, raw_header);
@@ -1758,7 +1850,11 @@ pub fn plan_cc_in_daemon_blocking(
     if has_passthrough_env(&compiler_env, &ambient_env) {
         return DaemonCcPlan::Passthrough;
     }
-    let Ok(expanded) = expand_response_args_in(args, &cwd) else {
+    let planned_at_ns = now_unix_nanos();
+    let mut response_files = Vec::new();
+    let Ok(expanded) = expand_response_args_in(args, &cwd, |path, bytes| {
+        response_files.push((path.to_owned(), Sha256::digest(bytes).into()));
+    }) else {
         return DaemonCcPlan::Passthrough;
     };
     let Ok(Some(mut parsed)) = ParsedCcInvocation::parse_for_compiler(compiler, &expanded) else {
@@ -1767,17 +1863,17 @@ pub fn plan_cc_in_daemon_blocking(
     if has_direct_disable_env(&compiler_env, &ambient_env) {
         parsed.direct_eligible = false;
     }
-    let Some(fingerprint_key) = resolve_compiler_fingerprint_key_in_cache(
-        Some(cc_cache),
+    let Some(driver) = CompilerSelection::resolve(
+        cc_cache,
         compiler,
-        &compiler_env,
+        compiler_env,
         &ambient_env,
         path_env,
         &cwd,
     ) else {
         return DaemonCcPlan::Passthrough;
     };
-    let cached_fp = cc_cache.get_fingerprint(&fingerprint_key);
+    let cached_fp = cc_cache.get_fingerprint(&driver.key);
     let out_dir_prefixes = out_dir_prefixes_from(out_dir.as_deref());
 
     let direct_match = if let Some(ref fp) = cached_fp
@@ -1787,7 +1883,7 @@ pub fn plan_cc_in_daemon_blocking(
             config,
             cc_cache,
             fp,
-            &compiler_env,
+            &driver.env,
             &ambient_env,
             &parsed,
             &cwd,
@@ -1803,10 +1899,11 @@ pub fn plan_cc_in_daemon_blocking(
     };
     let flight = Box::new(CcFlight {
         codegen_inputs,
-        fingerprint_key: Some(fingerprint_key),
+        response_files,
+        planned_at_ns,
+        driver,
         compiler_fingerprint: cached_fp,
         parsed,
-        compiler_env,
         ambient_env,
         cwd,
         out_dir,
@@ -3406,7 +3503,7 @@ pub async fn preprocess_for_daemon(
         return Ok(None);
     }
     let start_of_compilation_ns = now_unix_nanos();
-    let expanded_args = expand_response_args_in(compiler_args, working_dir)?;
+    let expanded_args = expand_response_args_in(compiler_args, working_dir, |_, _| {})?;
     let Some(mut parsed) =
         ParsedCcInvocation::parse_for_compiler(&compiler.program, &expanded_args)?
     else {
@@ -3701,16 +3798,17 @@ pub async fn serve_cached_object(
 
 #[cfg(test)]
 fn expand_response_args(args: &[OsString]) -> stow_types::error::Result<Vec<OsString>> {
-    expand_response_args_in(args, Path::new(""))
+    expand_response_args_in(args, Path::new(""), |_, _| {})
 }
 
 fn expand_response_args_in(
     args: &[OsString],
     cwd: &Path,
+    mut record: impl FnMut(&Path, &[u8]),
 ) -> stow_types::error::Result<Vec<OsString>> {
     let mut expanded = Vec::with_capacity(args.len());
     for arg in args {
-        expand_response_arg(arg, cwd, 0, &mut expanded)?;
+        expand_response_arg(arg, cwd, 0, &mut expanded, &mut record)?;
     }
     Ok(expanded)
 }
@@ -3847,6 +3945,7 @@ fn expand_response_arg(
     cwd: &Path,
     depth: usize,
     output: &mut Vec<OsString>,
+    record: &mut impl FnMut(&Path, &[u8]),
 ) -> stow_types::error::Result<()> {
     if depth > 8 {
         return Err(stow_types::stow_error!(
@@ -3873,13 +3972,14 @@ fn expand_response_arg(
     };
     let raw_bytes = std::fs::read(&resolved)
         .wrap_err_with(|| format!("read C compiler response file {}", resolved.display()))?;
+    record(&resolved, &raw_bytes);
     let contents = decode_response_file_bytes(&raw_bytes)
         .wrap_err_with(|| format!("decode C compiler response file {}", resolved.display()))?;
     let tokens = tokenize_response_file(&contents)
         .wrap_err_with(|| format!("parse C compiler response file {}", resolved.display()))?;
     for token in tokens {
         let nested = OsString::from(token);
-        expand_response_arg(&nested, cwd, depth + 1, output)?;
+        expand_response_arg(&nested, cwd, depth + 1, output, record)?;
     }
     Ok(())
 }
@@ -5309,7 +5409,8 @@ fn cache_key(
         out_dir_prefixes
     };
     let mut hasher = Sha256::new();
-    hasher.update(b"stow-cc-v6");
+    // Earlier misses accepted objects without a matching compile plan.
+    hasher.update(b"stow-cc-v7");
     hasher.update(source_sha256);
     hash_bytes(&mut hasher, compiler_fingerprint);
     hasher.update(b"input-language");
@@ -7145,10 +7246,8 @@ mod tests {
             .expect("preprocess")
             .expect("cacheable");
             let fp = if let Some(learned) = prep.learned_fingerprint {
-                self.cc_cache.insert_fingerprint(
-                    flight.fingerprint_key.clone().expect("fp key"),
-                    learned.clone(),
-                );
+                self.cc_cache
+                    .insert_fingerprint(flight.driver.key.clone(), learned.clone());
                 learned
             } else {
                 flight.compiler_fingerprint.expect("cached fp")
@@ -8397,7 +8496,7 @@ mod tests {
         .expect("cacheable");
         let fp = prep.learned_fingerprint.clone().expect("learned fp");
         fx.cc_cache
-            .insert_fingerprint(flight.fingerprint_key.clone().expect("fp key"), fp.clone());
+            .insert_fingerprint(flight.driver.key.clone(), fp.clone());
 
         flight.start_of_compilation_ns = Some(prep.start_of_compilation_ns);
         flight.source_sha256 = Some(prep.source_sha256);

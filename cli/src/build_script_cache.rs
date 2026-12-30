@@ -64,7 +64,7 @@ use stow_types::public_cache::detect_registry_package_slot_of_path;
 
 use crate::RegistrySources;
 use crate::artifact_cache::BUILD_SCRIPTS_DIR;
-use crate::cc::CcDaemonCache;
+use crate::cc::{CcDaemonCache, CompilerSelection};
 use crate::config::StowConfig;
 use crate::daemon::session::invocation::OutputRoots;
 use crate::file_lock::FileLock;
@@ -76,8 +76,8 @@ use crate::toolchain::{BuildToolchain, FileStatKey};
 /// Entries carrying any other version are rejected immediately (`stow#1881`).
 const BUILD_SCRIPT_CACHE_FORMAT_VERSION: u32 = 4;
 
-/// Domain tag mixed into every build-script execution cache key (`stow#1881`, `stow#1924`).
-const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v5\0";
+/// Earlier executions could omit a compiler whose probe failed.
+const CACHE_KEY_DOMAIN: &[u8] = b"stow-build-script-exec-v6\0";
 
 /// Linux `/usr` prefix containing system C headers (`/usr/include`) and
 /// `pkgconfig` trees (`/usr/share/pkgconfig`, `/usr/lib/pkgconfig`,
@@ -466,15 +466,13 @@ struct PreparedBuildScript {
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     real_exe: PathBuf,
     out_dir: PathBuf,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     cwd: PathBuf,
     invocation_env: Vec<(OsString, OsString)>,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     dep_paths: Vec<PathBuf>,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     resolved_rustc: Option<PathBuf>,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-    compiler_grant_paths: Vec<PathBuf>,
+    compilers: Vec<CompilerSelection>,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     apple_sdk_path: Option<PathBuf>,
 }
@@ -796,7 +794,7 @@ fn try_serve_cached_build_script(
 }
 
 /// Probes toolchains under `invocation_env`, hashes `DEP_*` inputs, and
-/// constructs the [`PreparedBuildScript`] carrying the computed v4 cache key.
+/// constructs the [`PreparedBuildScript`] carrying the computed cache key.
 fn prepare_build_script(
     bs_cache: &BuildScriptDaemonCache,
     cc_cache: &CcDaemonCache,
@@ -888,13 +886,13 @@ fn prepare_build_script(
         invocation_env,
         dep_paths: hashed_deps.granted_paths,
         resolved_rustc,
-        compiler_grant_paths: native_probes.compiler_grant_paths,
+        compilers: native_probes.compilers,
         apple_sdk_path: native_probes.apple_sdk_path,
     })
 }
 
 /// Blocking lookup phase: verify eligibility, probe toolchains strictly under
-/// `invocation_env`, hash `DEP_*` contents, compute the v4 cache key, and
+/// `invocation_env`, hash `DEP_*` contents, compute the cache key, and
 /// materialize a valid hit (cleaning `OUT_DIR` and stamping fresh `mtime`
 /// under a shared per-slot lock).
 #[allow(clippy::too_many_arguments)]
@@ -978,6 +976,15 @@ fn try_record_build_script(
     stdout: &[u8],
     stderr: &[u8],
 ) -> stow_types::error::Result<()> {
+    if prepared
+        .compilers
+        .iter()
+        .any(|driver| !driver.matches(&prepared.invocation_env, &prepared.cwd))
+    {
+        return Err(stow_types::stow_error!(
+            "C/C++ compiler changed while the build script ran"
+        ));
+    }
     if has_cargo_error_directive(stdout) {
         return Err(stow_types::stow_error!(
             "build script emitted a cargo error directive"
@@ -2069,7 +2076,7 @@ struct NativeToolchainProbes {
     tool_fingerprints: Vec<(String, Vec<u8>)>,
     apple_sdk: Option<(Vec<u8>, Vec<u8>)>,
     linux_system_headers: Option<[u8; 32]>,
-    compiler_grant_paths: Vec<PathBuf>,
+    compilers: Vec<CompilerSelection>,
     apple_sdk_path: Option<PathBuf>,
 }
 
@@ -2129,7 +2136,6 @@ fn extract_executable_token(raw: &OsStr, cwd: &Path) -> Option<OsString> {
     Some(OsString::from(token))
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
 fn probe_native_toolchains_under_env(
     bs_cache: &BuildScriptDaemonCache,
     cc_cache: &CcDaemonCache,
@@ -2149,7 +2155,7 @@ fn probe_native_toolchains_under_env(
         host_str,
         cwd,
         &mut probes,
-    );
+    )?;
     probe_build_tools_under_env(bs_cache, invocation_env, path_env, cwd, &mut probes);
     probe_apple_sdk_under_env(
         bs_cache,
@@ -2219,11 +2225,15 @@ fn collect_c_compiler_candidates(
 
     #[cfg(unix)]
     {
-        if !found_c_var {
-            cc_candidates.push(("default_cc".to_owned(), OsString::from("cc")));
-        }
-        if !found_cxx_var {
-            cc_candidates.push(("default_cxx".to_owned(), OsString::from("c++")));
+        let path = lookup_env(invocation_env, "PATH");
+        // Rust-only hosts may have no default C or C++ driver.
+        for (explicit, label, program) in [
+            (found_c_var, "default_cc", "cc"),
+            (found_cxx_var, "default_cxx", "c++"),
+        ] {
+            if !explicit && which::which_in(program, path, cwd).is_ok() {
+                cc_candidates.push((label.to_owned(), OsString::from(program)));
+            }
         }
     }
     #[cfg(not(unix))]
@@ -2240,60 +2250,37 @@ fn probe_c_compilers_under_env(
     host_str: Option<&str>,
     cwd: &Path,
     probes: &mut NativeToolchainProbes,
-) {
-    let cc_candidates = collect_c_compiler_candidates(invocation_env, target_str, host_str, cwd);
-
-    for (label, prog) in cc_candidates {
-        if let Some(key) = crate::cc::resolve_compiler_fingerprint_key_in_cache(
-            Some(cc_cache),
-            &prog,
-            &[],
-            invocation_env,
-            path_env,
-            cwd,
-        ) {
-            let fp = cc_cache.probe_fingerprint(&key, &prog, &[], invocation_env, cwd);
-            if let Some(fp) = fp {
-                probes.compiler_fingerprints.push((label, fp));
-                probes
-                    .compiler_grant_paths
-                    .push(key.real_path().to_path_buf());
-                probes
-                    .compiler_grant_paths
-                    .push(key.invoked_path().to_path_buf());
-            }
-        }
+) -> Result<(), String> {
+    let mut probe = |label: String, compiler: &OsStr, env| {
+        let Some(driver) =
+            CompilerSelection::resolve(cc_cache, compiler, env, invocation_env, path_env, cwd)
+        else {
+            return Err(format!(
+                "cannot identify {label} compiler {}",
+                compiler.display()
+            ));
+        };
+        let fingerprint = driver
+            .probe(invocation_env, cwd)
+            .map_err(|e| format!("probe {label}: {e}"))?;
+        probes.compiler_fingerprints.push((label, fingerprint));
+        probes.compilers.push(driver);
+        Ok(())
+    };
+    for (label, prog) in collect_c_compiler_candidates(invocation_env, target_str, host_str, cwd) {
+        probe(label, &prog, Vec::new())?;
     }
-
-    // Windows MSVC `cl.exe` probe via `find_msvc_tools` when TARGET/HOST is msvc.
     #[cfg(windows)]
-    if target_str.is_some_and(|t| t.to_ascii_lowercase().contains("msvc"))
-        || host_str.is_some_and(|h| h.to_ascii_lowercase().contains("msvc"))
+    if target_str
+        .into_iter()
+        .chain(host_str)
+        .any(|t| t.to_ascii_lowercase().contains("msvc"))
     {
-        if let Ok(resolved) = crate::cc::resolve_compiler(crate::cc::CcKind::C, target_str)
-            && let Some(key) = crate::cc::resolve_compiler_fingerprint_key_in_cache(
-                Some(cc_cache),
-                &resolved.program,
-                &resolved.env,
-                invocation_env,
-                path_env,
-                cwd,
-            )
-        {
-            let fp = cc_cache.probe_fingerprint(
-                &key,
-                &resolved.program,
-                &resolved.env,
-                invocation_env,
-                cwd,
-            );
-            if let Some(fp) = fp {
-                probes
-                    .compiler_fingerprints
-                    .push(("msvc_cl".to_owned(), fp));
-            }
-        }
+        let resolved = crate::cc::resolve_compiler(crate::cc::CcKind::C, target_str)
+            .map_err(|e| format!("resolve MSVC compiler: {e}"))?;
+        probe("msvc_cl".to_owned(), &resolved.program, resolved.env)?;
     }
+    Ok(())
 }
 
 fn probe_build_tools_under_env(
@@ -3120,8 +3107,12 @@ async fn collect_confinement_grants(
     if let Some(resolved_rustc) = &prepared.resolved_rustc {
         push_toolchain_exe_grants(&mut raw_grants, resolved_rustc);
     }
-    for compiler_path in &prepared.compiler_grant_paths {
-        let canon = fs::canonicalize(compiler_path).unwrap_or_else(|_| compiler_path.clone());
+    for compiler_path in prepared
+        .compilers
+        .iter()
+        .flat_map(|c| [c.key.real_path(), c.key.invoked_path()])
+    {
+        let canon = fs::canonicalize(compiler_path).unwrap_or_else(|_| compiler_path.to_owned());
         if canon.starts_with("/opt/homebrew") || canon.starts_with("/usr/local") {
             push_existing_grant(&mut raw_grants, canon, Access::READ | Access::EXEC);
         } else if let Some(parent) = canon.parent() {
@@ -4539,26 +4530,18 @@ mod tests {
         let cc_cache = CcDaemonCache::default();
         let toolchain = test_toolchain(tmp.path());
 
-        let env_a = vec![
-            (
-                OsString::from("RUSTC"),
-                fake_rustc.as_os_str().to_os_string(),
-            ),
-            (OsString::from("CC"), fake_cc.as_os_str().to_os_string()),
-            (OsString::from("PROBE_TAG"), OsString::from("alpha")),
-            (OsString::from("SDKROOT"), OsString::from("/sdk/v1")),
-            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
-        ];
-        let env_b = vec![
-            (
-                OsString::from("RUSTC"),
-                fake_rustc.as_os_str().to_os_string(),
-            ),
-            (OsString::from("CC"), fake_cc.as_os_str().to_os_string()),
-            (OsString::from("PROBE_TAG"), OsString::from("alpha")),
-            (OsString::from("SDKROOT"), OsString::from("/sdk/v2")),
-            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
-        ];
+        let environment = |sdk: &str| {
+            vec![
+                (OsString::from("RUSTC"), fake_rustc.as_os_str().to_owned()),
+                (OsString::from("CC"), fake_cc.as_os_str().to_owned()),
+                (OsString::from("CXX"), fake_cc.as_os_str().to_owned()),
+                (OsString::from("PROBE_TAG"), OsString::from("alpha")),
+                (OsString::from("SDKROOT"), OsString::from(sdk)),
+                (OsString::from("PATH"), bin_dir.as_os_str().to_owned()),
+            ]
+        };
+        let env_a = environment("/sdk/v1");
+        let env_b = environment("/sdk/v2");
 
         let (vv_a, _) =
             super::probe_rustc_verbose_under_env(&bs_cache, &toolchain, &env_a, tmp.path())
@@ -4568,16 +4551,31 @@ mod tests {
             "rustc probe must observe invocation_env variables"
         );
 
-        let probes_a =
-            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_a, tmp.path())
-                .expect("probe native toolchains a");
-        let probes_b =
-            super::probe_native_toolchains_under_env(&bs_cache, &cc_cache, &env_b, tmp.path())
-                .expect("probe native toolchains b");
+        let probe = |env: &[(OsString, OsString)]| {
+            let mut probes = NativeToolchainProbes::default();
+            super::probe_c_compilers_under_env(
+                &cc_cache,
+                env,
+                Some(bin_dir.as_os_str()),
+                None,
+                None,
+                tmp.path(),
+                &mut probes,
+            )?;
+            Ok::<_, String>(probes)
+        };
+        let probes_a = probe(&env_a).expect("probe native toolchains a");
+        let probes_b = probe(&env_b).expect("probe native toolchains b");
+        assert_eq!(probes_a.compilers.len(), 2);
         assert_ne!(
             probes_a.compiler_fingerprints, probes_b.compiler_fingerprints,
             "CC probe must run under invocation_env and reflect its SDKROOT differences"
         );
+        let selected = &probes_a.compilers[0];
+        assert!(selected.matches(&env_a, tmp.path()));
+        std::fs::copy(which::which("false").expect("false"), &fake_cc).expect("replace compiler");
+        assert!(!selected.matches(&env_a, tmp.path()));
+        assert!(probe(&env_a).is_err());
     }
 
     #[test]
