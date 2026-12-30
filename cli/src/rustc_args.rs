@@ -99,11 +99,19 @@ impl RustcProbeKey {
     }
 
     pub(crate) fn from_executable(resolved: &Path, env: &SessionEnv) -> Option<Self> {
-        let mut hasher = blake3::Hasher::new_derive_key("stow.rustc-probe.v2");
-        hasher.update(resolved.as_os_str().as_encoded_bytes());
-        hasher.update(&[0]);
-        hasher.update(&crate::toolchain::compiler_probe_stamp(resolved)?);
-        let real = std::fs::canonicalize(resolved).ok()?;
+        let mut hasher = blake3::Hasher::new_derive_key("stow.rustc-probe.v3");
+        // Preserve the invoked and canonical names for multi-call drivers.
+        // Timestamps control memoization only. Aging alone cannot change a key.
+        let mut executable = |path: &Path| {
+            let real = std::fs::canonicalize(path).ok()?;
+            for name in [path, &real] {
+                hasher.update(name.as_os_str().as_encoded_bytes());
+                hasher.update(&[0]);
+            }
+            hasher.update(&env.compilers.hashes.hash_file(&real).ok()?);
+            Some(real)
+        };
+        let real = executable(resolved)?;
         let rustup = real.with_file_name(format!("rustup{}", std::env::consts::EXE_SUFFIX));
         let proxy = match same_file::is_same_file(&rustup, &real) {
             Ok(same) => same,
@@ -127,9 +135,7 @@ impl RustcProbeKey {
             if !selected.is_absolute() || same_file::is_same_file(selected, resolved).ok()? {
                 return None;
             }
-            hasher.update(selected.as_os_str().as_encoded_bytes());
-            hasher.update(&[0]);
-            hasher.update(&crate::toolchain::compiler_probe_stamp(selected)?);
+            executable(selected)?;
         } else if env.cargo_home().is_some_and(|home| {
             let bin = home.join("bin");
             resolved.starts_with(&bin) || real.starts_with(bin)
@@ -330,7 +336,7 @@ pub async fn rustc_print(rustc: &OsStr, env: &SessionEnv, kind: &str) -> Result<
 }
 
 /// The toolchain's sysroot directory reported by `rustc --print sysroot`
-/// under `env`, cached on disk by executable stamp and rustup selection.
+/// under `env`, cached on disk by executable digest and rustup selection.
 pub async fn rustc_sysroot(rustc: &OsStr, env: &SessionEnv) -> Result<PathBuf, String> {
     let sysroot = rustc_print(rustc, env, "sysroot").await?;
     let trimmed = sysroot.trim();

@@ -39,7 +39,6 @@ pub struct CacheDirHandles {
     fuse_mount: Arc<tokio::sync::Mutex<Option<FuseMount>>>,
     cc_cache: crate::cc::CcDaemonCache,
     build_script_cache: BuildScriptDaemonCache,
-    toolchain_hashes: crate::toolchain::ToolchainFileHashCache,
     non_additive_cache: NonAdditiveCache,
     stats_buffer: Arc<std::sync::Mutex<StatsDelta>>,
     inflight_prefetches: crate::prefetch::InflightPrefetches,
@@ -64,11 +63,8 @@ impl CacheDirHandles {
             bucket_handles: BucketCacheHandles::default(),
             #[cfg(target_os = "linux")]
             fuse_mount: Arc::default(),
-            cc_cache: crate::cc::CcDaemonCache::with_exec_write_gate(
-                runtime.exec_write_gate.clone(),
-            ),
+            cc_cache: crate::cc::CcDaemonCache::with_compilers(runtime.compilers.clone()),
             build_script_cache: BuildScriptDaemonCache::new(runtime),
-            toolchain_hashes: crate::toolchain::ToolchainFileHashCache::default(),
             non_additive_cache: Arc::default(),
             stats_buffer: Arc::default(),
             inflight_prefetches: crate::prefetch::InflightPrefetches::default(),
@@ -155,11 +151,8 @@ impl CacheDirHandles {
         &self.build_script_cache
     }
 
-    /// Daemon-shared BLAKE3 file-hash memo for toolchain executables (`rustc`,
-    /// `clippy-driver`) and sysroot shared libraries.
-    #[must_use]
-    pub const fn toolchain_hashes(&self) -> &crate::toolchain::ToolchainFileHashCache {
-        &self.toolchain_hashes
+    pub(crate) fn compilers(&self) -> &crate::toolchain::CompilerContext {
+        self.build_script_cache.compilers()
     }
 
     /// Process-wide daemon gate coordinating executable writes with subprocess
@@ -180,10 +173,8 @@ pub struct Resources {
 }
 
 impl Resources {
-    /// Share the daemon's spawn gate with sessions before their cache directory is known.
-    #[must_use]
-    pub fn exec_write_gate(&self) -> crate::wrapper_shim::ExecWriteGate {
-        self.runtime.exec_write_gate.clone()
+    pub(crate) fn compilers(&self) -> crate::toolchain::CompilerContext {
+        self.runtime.compilers.clone()
     }
 
     /// The handles of `cache_dir`, created the first time it is asked for.

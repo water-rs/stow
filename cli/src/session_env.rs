@@ -22,9 +22,7 @@ pub struct SessionEnv {
     /// resolved from `environ` the way cargo does. `None` when neither
     /// `CARGO_HOME` nor a home directory is available.
     cargo_home: Option<PathBuf>,
-    /// Coordinates daemon-side child spawns against concurrent executable
-    /// writes on Unix (`ETXTBSY`).
-    exec_write_gate: crate::wrapper_shim::ExecWriteGate,
+    pub(crate) compilers: crate::toolchain::CompilerContext,
 }
 
 impl SessionEnv {
@@ -43,22 +41,27 @@ impl SessionEnv {
             environ,
             cwd,
             cargo_home,
-            exec_write_gate: crate::wrapper_shim::ExecWriteGate::default(),
+            compilers: crate::toolchain::CompilerContext::default(),
         }
     }
 
-    /// Attach the daemon's process-wide executable-write / spawn gate to this
-    /// session environment.
+    /// Coordinate process creation with writes to executables.
     #[must_use]
     pub fn with_exec_write_gate(mut self, gate: crate::wrapper_shim::ExecWriteGate) -> Self {
-        self.exec_write_gate = gate;
+        self.compilers.exec_write_gate = gate;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_compilers(mut self, compilers: crate::toolchain::CompilerContext) -> Self {
+        self.compilers = compilers;
         self
     }
 
     /// The executable-write / spawn gate carried by this session environment.
     #[must_use]
     pub const fn exec_write_gate(&self) -> &crate::wrapper_shim::ExecWriteGate {
-        &self.exec_write_gate
+        &self.compilers.exec_write_gate
     }
 
     /// The environment and working directory of this process: what a
@@ -175,7 +178,7 @@ impl SessionEnv {
         &self,
         command: &mut async_process::Command,
     ) -> std::io::Result<std::process::Output> {
-        output_async_command(&self.exec_write_gate, command).await
+        output_async_command(self.exec_write_gate(), command).await
     }
 }
 
