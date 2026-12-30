@@ -12,6 +12,7 @@ use crate::artifact_cache::{
 use crate::budget::{CacheBudget, MAX_BUDGET};
 use crate::config::StowConfig;
 use crate::fetch::{self, BundleRef, FetchError};
+use crate::index::{HeldSlices, SliceIndex};
 use crate::verify;
 
 /// Identity of a remote bundle currently being prefetched or downloaded into
@@ -192,6 +193,7 @@ impl PrefetchSummary {
 #[tracing::instrument(name = "stow.prefetch.warm_exact_artifacts", skip_all, fields(requests = requests.len()))]
 pub async fn warm_exact_artifacts(
     config: &StowConfig,
+    held: &HeldSlices,
     requests: &[PrefetchArtifact],
     budget: &CacheBudget,
 ) -> stow_types::error::Result<PrefetchSummary> {
@@ -210,18 +212,20 @@ pub async fn warm_exact_artifacts(
         already_local,
         ..PrefetchSummary::default()
     };
-    merge_summary(
-        &mut summary,
-        drain_prefetch(
-            config,
-            &target,
-            &rustc_version,
-            missing_local,
-            missing_count,
-            budget,
-        )
-        .await?,
-    );
+    if missing_count > 0 {
+        // A prediction can outlive the slice it was computed from. Only
+        // download entries still named by the verified index.
+        let Some(index) = held
+            .cached_slice_index(config, &target, &rustc_version)
+            .await?
+        else {
+            summary.misses = missing_count;
+            return Ok(summary);
+        };
+        let outcome = drain_prefetch(config, &index, missing_local, budget).await;
+        crate::index::drop_arc_off_worker(index);
+        merge_summary(&mut summary, outcome?);
+    }
     if summary.downloaded > 0
         && let Err(error) = evict_entries_after_prefetch(config, &rustc_version).await
     {
@@ -319,8 +323,6 @@ async fn partition_local_requests(
 /// parallelism. The shared budget — not a private timer — is what keeps the
 /// resolver, graph analysis, and prefetch from outlasting the build they
 /// accelerate together.
-/// `missing_count` rides separately: `missing_local` is consumed into the
-/// stream before the loop needs the total for the deadline warning.
 struct PrefetchCommitJob {
     staged: StagedPrefetchBundle,
     guard: InflightGuard,
@@ -369,27 +371,18 @@ async fn run_prefetch_committer(
 
 async fn drain_prefetch(
     config: &StowConfig,
-    target: &str,
-    rustc_version: &str,
+    index: &SliceIndex,
     missing_local: Vec<PrefetchArtifact>,
-    missing_count: usize,
     budget: &CacheBudget,
 ) -> stow_types::error::Result<PrefetchSummary> {
+    let missing_count = missing_local.len();
     let (commit_tx, commit_rx) =
         tokio::sync::mpsc::channel::<PrefetchCommitJob>(PREFETCH_CONCURRENCY * 2);
     let committer = tokio::spawn(run_prefetch_committer(config.clone(), commit_rx));
     let outcome = {
         let config_for_pulls = config.clone();
-        let target_for_pulls = target.to_owned();
-        let rustc_for_pulls = rustc_version.to_owned();
         let pulls = stream::iter(missing_local.into_iter().map(move |request| {
-            process_prefetched_artifact(
-                config_for_pulls.clone(),
-                target_for_pulls.clone(),
-                rustc_for_pulls.clone(),
-                request,
-                commit_tx.clone(),
-            )
+            process_prefetched_artifact(config_for_pulls.clone(), index, request, commit_tx.clone())
         }))
         .buffer_unordered(PREFETCH_CONCURRENCY);
 
@@ -571,14 +564,21 @@ async fn await_coexisting_inflight(
 
 async fn process_prefetched_artifact(
     config: StowConfig,
-    target: String,
-    rustc_version: String,
+    index: &SliceIndex,
     request: PrefetchArtifact,
     commit_tx: tokio::sync::mpsc::Sender<PrefetchCommitJob>,
 ) -> stow_types::error::Result<PrefetchOutcome> {
+    let mut rows = index
+        .exact_rows(&request.c_metadata)
+        .filter(|row| row.bundle_digest == request.bundle_digest);
+    let Some(row) = rows.next() else {
+        return Ok(PrefetchOutcome::Absent);
+    };
+    let target = request.target.as_str();
+    let rustc_version = request.rustc_version.as_str();
     let inflight_key = InflightPrefetchKey::new(
-        &target,
-        &rustc_version,
+        target,
+        rustc_version,
         &request.c_metadata,
         &request.bundle_digest,
     );
@@ -586,12 +586,7 @@ async fn process_prefetched_artifact(
         InflightSlot::Owner(guard) => guard,
         InflightSlot::Wait(rx) => return await_coexisting_inflight(rx, &request).await,
     };
-    let bundle_ref = BundleRef {
-        target: &target,
-        rustc_version: &rustc_version,
-        c_metadata: &request.c_metadata,
-        bundle_digest: &request.bundle_digest,
-    };
+    let bundle_ref = BundleRef::from_index_row(target, rustc_version, row);
     let bytes = match fetch::download_bundle_bytes(&config, &bundle_ref).await {
         Ok(bytes) => bytes,
         Err(FetchError::NotFound) => {
@@ -626,8 +621,8 @@ async fn process_prefetched_artifact(
         &bundle,
         &request.crate_name,
         &request.c_metadata,
-        &target,
-        &rustc_version,
+        target,
+        rustc_version,
     )
     .map_err(|error| {
         stow_types::stow_error!(
@@ -646,6 +641,9 @@ async fn process_prefetched_artifact(
                 request.c_metadata
             )
         })?;
+    for invocation in std::iter::once(row).chain(rows) {
+        invocation.verify_config(&bundle.manifest.config)?;
+    }
     let verify_ms = verify_started.elapsed().as_millis();
     let store_ms = stage_and_commit_prefetched_bundle(
         &config,

@@ -403,6 +403,8 @@ pub enum FetchError {
         actual: String,
     },
     Bundle(stow_types::error::Error),
+    /// Intact bytes that cannot satisfy the selected invocation.
+    Binding(stow_types::error::Error),
     Other(String),
 }
 
@@ -427,6 +429,7 @@ impl FetchError {
             | Self::CompileCostDeadline(_)
             | Self::Digest { .. }
             | Self::Bundle(_)
+            | Self::Binding(_)
             | Self::Other(_) => false,
         }
     }
@@ -460,6 +463,7 @@ impl std::fmt::Display for FetchError {
                 "artifact bundle digest mismatch: index pins {expected}, body hashes to {actual}"
             ),
             Self::Bundle(error) => write!(f, "artifact bundle parse failed: {error}"),
+            Self::Binding(error) => write!(f, "artifact binding failed: {error}"),
             Self::Other(message) => write!(f, "artifact fetch failed: {message}"),
         }
     }

@@ -470,29 +470,12 @@ async fn read_verified_blob(
 fn macro_files(
     artifact: &PlannedArtifact,
 ) -> stow_types::error::Result<Option<stow_types::rustc::macro_files::MacroFiles>> {
-    use stow_types::public_cache::{UnitKind, UnitShape, UnitSide};
-    let expected = |shape: UnitShape| {
-        if shape.kind != UnitKind::Linked {
-            return None;
-        }
-        artifact
-            .node_profile
-            .library_settings(shape.side == UnitSide::Host, shape.invocation)
-            .proc_macro_debug(artifact.target.as_str(), &artifact.crate_types)
-    };
-    let required = expected(artifact.unit_shape);
-    if artifact.shared_invocations
-        && artifact
-            .unit_shape
-            .invocation_shapes(true)
-            .any(|shape| expected(shape) != required)
-    {
-        return Err(stow_types::stow_error!(
-            "shared proc-macro invocations have different debug outputs"
-        ));
-    }
-    stow_types::rustc::macro_files::MacroFiles::required(
-        required,
+    stow_types::rustc::macro_files::MacroFiles::for_unit(
+        &artifact.node_profile,
+        artifact.unit_shape,
+        artifact.shared_invocations,
+        artifact.target.as_str(),
+        &artifact.crate_types,
         artifact.outputs.iter().map(|o| &o.bundle_file),
     )
 }
@@ -765,6 +748,24 @@ mod tests {
                 .library_settings(true, UnitInvocation::Native)
                 .into_owned();
             settings.profile.debuginfo = 1;
+            let mut unsupported = settings.clone();
+            unsupported.split_debuginfo = Some(match format {
+                stow_types::rustc::ProcMacroDebug::AppleObjects => {
+                    stow_types::node_profile::SplitDebuginfo::Packed
+                }
+                stow_types::rustc::ProcMacroDebug::MsvcPdb => {
+                    stow_types::node_profile::SplitDebuginfo::Unpacked
+                }
+            });
+            row.node_profile =
+                NodeProfile::from_units(false, true, UnitInvocation::Native, unsupported, None)
+                    .unwrap();
+            assert!(
+                super::macro_files(&row)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported proc-macro debug outputs")
+            );
             row.node_profile =
                 NodeProfile::from_units(false, true, UnitInvocation::Native, settings, None)
                     .unwrap();

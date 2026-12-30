@@ -1249,7 +1249,9 @@ impl FoldedDelta {
             }
             let key = (proof.node.target.clone(), proof.node.rustc_version.clone());
             named.insert(key.clone());
-            if disposition == RecordDisposition::Fold {
+            // Mark a verified obsolete tag folded, but never let replay
+            // displace a current observation for the same task.
+            if disposition == RecordDisposition::Fold && proof.is_current() {
                 self.new_rows
                     .entry(key)
                     .or_default()
@@ -2670,6 +2672,15 @@ fn semantic_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Publish
 /// Only reports carry local outcomes. Coverage checks and lookup exports
 /// consume positive rows alone.
 fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<PublishedSliceRow>> {
+    project_report_rows(index, true)
+}
+
+// The previous generation can name obsolete evidence. It must still
+// match its owner, but it can only leave the scheduler in a retirement.
+fn project_report_rows(
+    index: &ArtifactIndex,
+    adding: bool,
+) -> stow_types::error::Result<Vec<PublishedSliceRow>> {
     use stow_types::eligibility::LocalEvidence;
     let mut rows = semantic_rows(index)?;
     // Both spellings share a single task-level gate. Retiring one
@@ -2688,7 +2699,7 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
             unit_shape: program.unit_shape,
             dependency_identity: program.dependency_identity()?,
         };
-        row.verify_evidence(&index.header.target, &index.header.rustc_version, true)?;
+        row.verify_evidence(&index.header.target, &index.header.rustc_version, adding)?;
         rows.push(row);
     }
     for proof in index.outputs.local_builds.values() {
@@ -2711,7 +2722,7 @@ fn report_rows(index: &ArtifactIndex) -> stow_types::error::Result<Vec<Published
             )?,
             local_build: Some(Box::new(LocalEvidence::Conflict(proof.clone()))),
         };
-        row.verify_evidence(&index.header.target, &index.header.rustc_version, true)?;
+        row.verify_evidence(&index.header.target, &index.header.rustc_version, adding)?;
         rows.push(row);
     }
     Ok(rows)
@@ -3390,7 +3401,7 @@ fn delta_slice(
     index: &ArtifactIndex,
 ) -> stow_types::error::Result<stow_types::api::PublishedSlice> {
     let rows = report_rows(index)?;
-    let prev_rows = report_rows(prev)?;
+    let prev_rows = project_report_rows(prev, false)?;
     let current: std::collections::BTreeSet<_> = rows.iter().map(row_key).collect();
     let previous: std::collections::BTreeSet<_> = prev_rows.iter().map(row_key).collect();
     let added: Vec<PublishedSliceRow> = rows
@@ -3529,6 +3540,17 @@ async fn recovery_reports(
         }
         walked.push(linked);
     };
+    // A missed generation may have introduced evidence that can no
+    // longer be added. Project the intervening signed slices under the
+    // current verifier. Leave the held base intact for retirements and
+    // require the live slice to pass every check.
+    for manifest in walked.iter_mut().skip(1) {
+        manifest
+            .index
+            .outputs
+            .local_builds
+            .retain(|_, proof| proof.is_current());
+    }
     let mut steps = walked.into_iter().rev().map(|manifest| manifest.index);
     let mut reports = Vec::new();
     let mut prev = if let Some(base) = base {
@@ -4328,6 +4350,171 @@ mod tests {
             explicit_spelling: stow_types::public_cache::ExplicitSpelling::default(),
             dependency_subgraph: stow_types::api::TaskSubgraph::default(),
         }
+    }
+
+    fn path_proof(
+        index: &ArtifactIndex,
+        side: stow_types::public_cache::UnitSide,
+        invocation: UnitInvocation,
+    ) -> stow_types::eligibility::GeneratedConflict {
+        use stow_types::eligibility::{GeneratedConflict, Observation};
+        let mut owner = record_to_index_row(&record("11111111"));
+        owner.unit_shape.side = side;
+        let task = evidence_task(index, &owner);
+        GeneratedConflict::from_observation(
+            &task,
+            "rustc 1.88.0 (04b871bb4 2026-01-01)",
+            invocation,
+            BTreeSet::new(),
+            Some("1".repeat(64)),
+            Observation::Embedded {
+                output_sha256: "2".repeat(64),
+                compile_key: "3".repeat(64),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn embedded_path_revision_follows_the_actual_program_debug_outputs() {
+        use stow_types::public_cache::UnitSide;
+        let mut index = prev_index(Vec::new(), 1);
+        for (target, revised) in [
+            ("aarch64-apple-darwin", true),
+            ("x86_64-pc-windows-msvc", true),
+            ("x86_64-unknown-linux-gnu", false),
+        ] {
+            index.header.target = TargetTriple::parse(target).unwrap();
+            for (side, invocation, expires) in [
+                (UnitSide::Host, UnitInvocation::Target, revised),
+                (UnitSide::Host, UnitInvocation::Native, false),
+                (UnitSide::Target, UnitInvocation::Native, false),
+            ] {
+                let proof = path_proof(&index, side, invocation);
+                let id = proof.task_id().unwrap();
+                assert!(proof.applies(&id, |_| true).unwrap());
+                let old = previous_path_proof(&proof);
+                assert_eq!(
+                    old.applies(&id, |_| true).unwrap(),
+                    !expires,
+                    "{target} {side:?} {invocation:?}"
+                );
+            }
+        }
+    }
+
+    fn previous_path_proof(
+        proof: &stow_types::eligibility::GeneratedConflict,
+    ) -> stow_types::eligibility::GeneratedConflict {
+        let mut wire = serde_json::to_value(proof).unwrap();
+        wire["verifier"] = 1.into();
+        serde_json::from_value(wire).unwrap()
+    }
+
+    #[test]
+    fn recovery_only_retires_expired_observations_the_scheduler_actually_held() {
+        use stow_types::public_cache::UnitSide;
+        let mut base = prev_index(Vec::new(), 1);
+        base.header.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+        let current = path_proof(&base, UnitSide::Host, UnitInvocation::Target);
+        base.header.rustc_full_version = Some(current.rustc_full_version.clone());
+        let mut intervening = base.clone();
+        intervening.header.generation = 2;
+        intervening
+            .outputs
+            .local_builds
+            .insert(current.task_id().unwrap(), previous_path_proof(&current));
+        let mut live = base.clone();
+        live.header.generation = 3;
+        let history = FakeHistory::chain(vec![base, intervening, live]);
+        let replay = |generation| {
+            block_on(recovery_reports(
+                &history,
+                history.live_manifest(),
+                Some(held(generation)),
+            ))
+            .unwrap()
+        };
+        let missing = replay(1);
+        assert_eq!(missing.len(), 2);
+        assert!(
+            missing
+                .iter()
+                .all(|d| d.added.is_empty() && d.retired.is_empty())
+        );
+        let applied = replay(2);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            applied[0].added,
+            [] as [stow_types::api::PublishedSliceRow; 0]
+        );
+        assert_eq!(applied[0].retired.len(), 1);
+    }
+
+    #[test]
+    fn stale_path_evidence_can_only_retire_and_cannot_displace_a_fresh_proof() {
+        use stow_types::public_cache::UnitSide;
+        let mut prev = prev_index(Vec::new(), 1);
+        prev.header.target = TargetTriple::parse("aarch64-apple-darwin").unwrap();
+        let current = path_proof(&prev, UnitSide::Host, UnitInvocation::Target);
+        let id = current.task_id().unwrap();
+        let old = previous_path_proof(&current);
+        prev.header.rustc_full_version = Some(current.rustc_full_version.clone());
+        prev.outputs.local_builds.insert(id.clone(), old.clone());
+        assert!(needs_withdrawal(
+            &prev,
+            &stow_types::records::Withdrawals::default()
+        ));
+        assert!(full_slice(&prev).is_err());
+        let mut next = prev.clone();
+        next.header.generation += 1;
+        next.outputs.local_builds.clear();
+        let report = delta_slice(&prev, &next).unwrap();
+        assert_eq!(report.retired.len(), 1);
+        assert_eq!(report.added, [] as [stow_types::api::PublishedSliceRow; 0]);
+        let row = &report.retired[0];
+        for adding in [true, false] {
+            assert_eq!(
+                row.verify_evidence(&prev.header.target, &prev.header.rustc_version, adding)
+                    .is_ok(),
+                !adding
+            );
+        }
+        assert!(
+            row.verify_evidence(
+                &TargetTriple::parse(TARGET).unwrap(),
+                &prev.header.rustc_version,
+                false
+            )
+            .is_err()
+        );
+
+        let options = ExportOptions {
+            rustc_full_version: &current.rustc_full_version,
+            ..Default::default()
+        };
+        let key = (
+            prev.header.target.clone(),
+            prev.header.rustc_version.clone(),
+        );
+        let mut delta = FoldedDelta::default();
+        for (run, proof) in [(1, current.clone()), (2, old)] {
+            let records = BuildRecords {
+                local_build: Some(proof),
+                rustc_full_version: prev.header.rustc_full_version.clone(),
+                ..Default::default()
+            };
+            delta
+                .fold(
+                    &records_tag(RUSTC, &id, build(run)),
+                    records,
+                    false,
+                    options,
+                )
+                .unwrap();
+        }
+        assert_eq!(delta.new_folded[&key].len(), 2);
+        assert_eq!(delta.new_rows[&key].local_builds[&id], current);
     }
 
     #[test]

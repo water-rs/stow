@@ -390,6 +390,62 @@ const fn is_zero_u64(value: &u64) -> bool {
 }
 
 impl ArtifactIndexRow {
+    /// Match a signed config to this exact index entry. The config identifies
+    /// the produced bytes. The row also carries the Cargo invocation that
+    /// determines which files those bytes must contain. Return the verified
+    /// output instance for the dependency graph.
+    ///
+    /// # Errors
+    /// Reject inconsistent compiler inputs, output bindings or file sets.
+    pub fn verify_config(
+        &self,
+        config: &crate::bundle::ArtifactBlobConfig,
+    ) -> crate::error::Result<String> {
+        let instance = config.output_instance();
+        if self.compile_key != config.compile_key
+            || self.c_metadata != config.c_metadata
+            || (&self.crate_name, &self.version) != (&config.crate_name, &config.crate_version)
+            || self.features_json != config.features_json
+            || self.dependency_c_metadata_json != config.dependency_c_metadata_json
+            || self.dependency_identity()? != config.dependency_identity
+            || self.artifact_kind != config.kind
+            || self.crate_types != config.crate_types
+            || self.profile != config.profile
+            || self.emit != config.emit
+            || self.output_instance.as_ref() != Some(&instance)
+        {
+            return Err(crate::stow_error!(
+                "signed bundle identity differs from its index row for {}",
+                self.crate_name
+            ));
+        }
+        self.verify_outputs(config.target.as_str(), &config.outputs)?;
+        Ok(instance)
+    }
+
+    /// Validate the full output set before using either downloaded files or
+    /// an already installed bundle from an earlier client.
+    ///
+    /// # Errors
+    /// Reject missing, surplus and misnamed files for this invocation.
+    pub fn verify_outputs(
+        &self,
+        target: &str,
+        outputs: &[crate::bundle::ArtifactBundleFile],
+    ) -> crate::error::Result<()> {
+        crate::bundle_schema::validate_library_outputs(&self.crate_types, &self.emit, outputs)
+            .map_err(|error| crate::stow_error!("{error}"))?;
+        crate::rustc::macro_files::MacroFiles::for_unit(
+            &self.node_profile,
+            self.unit_shape,
+            false,
+            target,
+            &self.crate_types,
+            outputs,
+        )?;
+        Ok(())
+    }
+
     /// Tie-breaker for eligible rows after the caller has applied unit
     /// preferences and any required dependency instance. A host build
     /// can also pin its target twin. Prefer the output a target-only
@@ -1067,6 +1123,111 @@ mod tests {
                 kind: crate::public_cache::UnitKind::Linked,
             },
             node_profile: crate::node_profile::NodeProfile::Dev,
+        }
+    }
+
+    #[test]
+    fn signed_macro_bindings_require_the_outputs_of_each_invocation() {
+        use crate::bundle::{ArtifactBlobConfig, ArtifactBundleFile, STOW_PROC_MACRO_MEDIA_TYPE};
+        use crate::node_profile::NodeProfile;
+        use crate::public_cache::{UnitInvocation, UnitSide};
+        use crate::rustc::ProcMacroDebug;
+        for (target, image) in [
+            ("aarch64-apple-darwin", "libderive-0123456789abcdef.dylib"),
+            ("x86_64-pc-windows-msvc", "derive-0123456789abcdef.dll"),
+        ] {
+            let mut candidate = row("0123456789abcdef");
+            candidate.crate_name = CrateName::parse("derive").unwrap();
+            candidate.artifact_kind = ArtifactKind::ProcMacro;
+            candidate.unit_shape.side = UnitSide::Host;
+            candidate.crate_types = vec![RustCrateType::ProcMacro];
+            candidate.emit = vec!["dep-info".into(), "link".into()];
+            let mut settings = NodeProfile::Dev
+                .library_settings(true, UnitInvocation::Native)
+                .into_owned();
+            // Both omitted debug and explicit limited debug store level one.
+            settings.profile.debuginfo = 1;
+            candidate.profile = settings.profile.clone();
+            let mut config = ArtifactBlobConfig {
+                compile_key: candidate.compile_key.clone(),
+                crate_name: candidate.crate_name.clone(),
+                crate_version: candidate.version.clone(),
+                c_metadata: candidate.c_metadata.clone(),
+                extra_filename: format!("-{}", candidate.c_metadata),
+                target: TargetTriple::parse(target).unwrap(),
+                rustc_version: WireRustcVersion::parse("1.100.1").unwrap(),
+                features_json: candidate.features_json.clone(),
+                dependency_c_metadata_json: candidate.dependency_c_metadata_json.clone(),
+                dependency_identity: candidate.dependency_identity().unwrap(),
+                dependency_compile_keys_json: "[]".into(),
+                profile: candidate.profile.clone(),
+                emit: candidate.emit.clone(),
+                artifact_size: 1,
+                compile_millis: 0,
+                kind: ArtifactKind::ProcMacro,
+                crate_types: candidate.crate_types.clone(),
+                outputs: vec![ArtifactBundleFile {
+                    file_name: image.into(),
+                    media_type: STOW_PROC_MACRO_MEDIA_TYPE.into(),
+                    sha256: "a".repeat(64),
+                }],
+                native: None,
+                env_deps: Vec::new(),
+                native_archive: None,
+            };
+            candidate.output_instance = Some(config.output_instance());
+            candidate.verify_config(&config).unwrap();
+            let native = candidate.clone();
+            candidate.node_profile =
+                NodeProfile::from_units(false, true, UnitInvocation::Native, settings, None)
+                    .unwrap();
+            assert!(
+                candidate
+                    .verify_config(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing debug file")
+            );
+            let format = ProcMacroDebug::for_host(target).unwrap();
+            config.outputs.push(ArtifactBundleFile {
+                file_name: crate::rustc::macro_files::companion_name(format, image).unwrap(),
+                media_type: format.media_type().into(),
+                sha256: "b".repeat(64),
+            });
+            assert!(candidate.verify_config(&config).is_err());
+            candidate.output_instance = Some(config.output_instance());
+            candidate.verify_config(&config).unwrap();
+            let mut unexpected = native;
+            unexpected
+                .output_instance
+                .clone_from(&candidate.output_instance);
+            assert!(unexpected.verify_config(&config).is_err());
+
+            candidate.unit_shape.invocation = UnitInvocation::Target;
+            candidate.node_profile = NodeProfile::Dev;
+            candidate.profile.debuginfo = 2;
+            assert!(candidate.verify_config(&config).is_err());
+            config.profile.debuginfo = 2;
+            candidate.verify_config(&config).unwrap();
+            config.outputs.pop();
+            candidate.output_instance = Some(config.output_instance());
+            assert!(
+                candidate
+                    .verify_config(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing debug file")
+            );
+            candidate
+                .dependency_task_ids
+                .push("another-input".to_owned());
+            assert!(
+                candidate
+                    .verify_config(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("identity differs")
+            );
         }
     }
 

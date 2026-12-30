@@ -161,13 +161,8 @@ pub async fn run_rustc_capture_wrapper(
     }
 
     let before = native_inputs(&original_parsed).await?;
-    if effective_target.ends_with("-apple-darwin")
-        && (effective_parsed.is_proc_macro() || effective_parsed.is_build_script())
-    {
-        let root = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .ok_or_else(|| stow_types::stow_error!("missing macOS phase target directory"))?;
-        darwin_host_link(
+    if let Some(root) = program_link_root(&effective_parsed, &effective_target)? {
+        prepare_program_link(
             &mut effective_args,
             &mut effective_parsed,
             &effective_target,
@@ -323,17 +318,27 @@ async fn record_compiled_capture(
     send_capture_record(record).await
 }
 
-// ld strips the phase root from both the script objects and dependency
-// archives. Cargo's script directory below that root still contains a
-// per-invocation hash. Give rustc its own directory under the same root.
-// materialize_original_output_aliases restores Cargo's executable and dep-info.
-async fn darwin_script_output(
+fn program_link_root(
+    parsed: &ParsedRustcArgs,
+    target: &str,
+) -> stow_types::error::Result<Option<PathBuf>> {
+    let darwin_program =
+        target.ends_with("-apple-darwin") && (parsed.is_proc_macro() || parsed.is_build_script());
+    if !darwin_program && parsed.proc_macro_debug(target).is_none() {
+        return Ok(None);
+    }
+    let root = std::env::var_os("CARGO_TARGET_DIR")
+        .ok_or_else(|| stow_types::stow_error!("missing host program phase target directory"))?;
+    Ok(Some(root.into()))
+}
+
+// Keep Cargo's unit path out of debug maps and program databases. The
+// normal alias pass restores the image and dep-info at Cargo's paths.
+fn program_output(
     args: &mut [std::ffi::OsString],
     parsed: &mut ParsedRustcArgs,
-    root: &std::path::Path,
-    compile_key: &str,
+    dir: PathBuf,
 ) -> stow_types::error::Result<()> {
-    let dir = root.join(format!("stow-script-{compile_key}"));
     let mut iter = args.iter_mut();
     while let Some(arg) = iter.next() {
         if arg == "--out-dir" {
@@ -347,26 +352,34 @@ async fn darwin_script_output(
         } else {
             continue;
         }
-        async_fs::create_dir(&dir).await?;
         parsed.out_dir = Some(dir);
         return Ok(());
     }
-    Err(stow_types::stow_error!(
-        "missing macOS build script --out-dir"
-    ))
+    Err(stow_types::stow_error!("missing host program --out-dir"))
 }
 
 // Rust's path remaps do not reach ld's install name or its debug map.
 // Pass the prefix separately to preserve spaces and commas in phase paths.
-async fn darwin_host_link(
+async fn prepare_program_link(
     args: &mut Vec<std::ffi::OsString>,
     parsed: &mut ParsedRustcArgs,
     target: &str,
     root: &std::path::Path,
     compile_key: &str,
 ) -> stow_types::error::Result<()> {
+    if parsed.proc_macro_debug(target).is_some() {
+        // Macro object names already carry the stable crate suffix. The
+        // linker sees no Cargo build-unit directory and the consumer can
+        // restore each object by its bare name beside the image.
+        program_output(args, parsed, root.to_owned())?;
+    }
+    if !target.ends_with("-apple-darwin") {
+        return Ok(());
+    }
     if parsed.is_build_script() {
-        darwin_script_output(args, parsed, root, compile_key).await?;
+        let dir = root.join(format!("stow-script-{compile_key}"));
+        async_fs::create_dir(&dir).await?;
+        program_output(args, parsed, dir)?;
     }
     if let Some(dylib) = parsed
         .output_dynamic_library_path(target)
@@ -2499,11 +2512,21 @@ pub mod tests {
         debug: u8,
     ) -> (stow_types::rustc::macro_files::MacroFiles, Vec<u8>, Vec<u8>) {
         std::fs::create_dir(out).unwrap();
-        let mut unit = parsed_proc_macro("derive", out.to_owned(), "-0123456789abcdef");
+        let cargo_dir = out.join("debug/build/derive/0123456789abcdef/out");
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        let mut unit = parsed_proc_macro("derive", cargo_dir.clone(), "-0123456789abcdef");
         unit.target = None;
         unit.debuginfo = Some(debug.to_string());
         unit.emit.insert("link".to_owned());
-        let mut args = Vec::new();
+        let mut args = vec!["--out-dir".into(), cargo_dir.into_os_string()];
+        smol::block_on(super::prepare_program_link(
+            &mut args,
+            &mut unit,
+            host,
+            out,
+            "0123456789abcdef",
+        ))
+        .unwrap();
         super::prepare_output_args(&mut args, &unit, host).unwrap();
         let status = std::process::Command::new("rustc")
             .args([
@@ -2512,14 +2535,16 @@ pub mod tests {
                 "-Cextra-filename=-0123456789abcdef",
             ])
             .arg(format!("-Cdebuginfo={debug}"))
-            .arg("--out-dir")
-            .arg(out)
             .args(args)
             .arg(source)
             .status()
             .unwrap();
         assert!(status.success());
-        macro_pair(&unit, host)
+        let result = macro_pair(&unit, host);
+        for file in [&result.1, &result.2] {
+            assert!(crate::embedded::directory_digest("derive", file).is_none());
+        }
+        result
     }
 
     #[test]
@@ -2676,8 +2701,11 @@ pub mod tests {
         source: &std::path::Path,
         target: &str,
         mut flags: Vec<std::ffi::OsString>,
+        cargo_dir: PathBuf,
     ) -> [PathBuf; 2] {
-        let mut unit = parsed_proc_macro("plugin", dir.to_path_buf(), "-0123456789abcdef");
+        flags.push("--out-dir".into());
+        flags.push(cargo_dir.as_os_str().to_owned());
+        let mut unit = parsed_proc_macro("plugin", cargo_dir, "-0123456789abcdef");
         unit.emit = BTreeSet::from(["link".into()]);
         unit.extra_codegen = vec![
             "-C split-debuginfo=unpacked".into(),
@@ -2691,13 +2719,15 @@ pub mod tests {
         ]);
 
         let macro_key = stow_types::registry::sha256_digest(b"macro");
-        smol::block_on(super::darwin_host_link(
+        smol::block_on(super::prepare_program_link(
             &mut flags, &mut unit, target, dir, &macro_key,
         ))
         .unwrap();
         super::prepare_output_args(&mut flags, &unit, target).unwrap();
         compile_darwin_fixture(source, "proc-macro", &flags);
         let (pair, dylib, archive) = macro_pair(&unit, target);
+        assert!(crate::embedded::directory_digest("plugin", &dylib).is_none());
+        assert_eq!(unit.out_dir.as_deref(), Some(dir));
         let mut objects: Vec<_> = pair
             .verify(target, &dylib, &archive)
             .unwrap()
@@ -2755,14 +2785,19 @@ pub mod tests {
             let mut dep_args = output(&dir);
             dep_args.push(stow_types::rustc::compiler_output_remap(&dir));
             compile_darwin_fixture(&dep, "rlib", &dep_args);
-            let mut flags = vec![
+            let flags = vec![
                 "-Cextra-filename=-1234".into(),
                 "--extern".into(),
                 format!("dep={}", dir.join("libdep.rlib").display()).into(),
             ];
             let mut script_args = flags.clone();
-            flags.extend(output(&dir));
-            let [dylib, debug] = link_darwin_macro(&dir, &source, target, flags);
+            let macro_dir = if joined {
+                dir.join("debug/build/plugin").join(hash).join("out")
+            } else {
+                dir.join("debug/deps")
+            };
+            std::fs::create_dir_all(&macro_dir).unwrap();
+            let [dylib, debug] = link_darwin_macro(&dir, &source, target, flags, macro_dir);
             let cargo_dir = dir.join("debug/build/unit").join(hash).join("out");
             std::fs::create_dir_all(&cargo_dir).unwrap();
             let mut build = parsed_lib("build_script_build", cargo_dir.clone(), "-1234");
@@ -2782,7 +2817,7 @@ pub mod tests {
                 script_args.extend(output(&cargo_dir));
             }
             let key = stow_types::registry::sha256_digest(b"build script");
-            smol::block_on(super::darwin_host_link(
+            smol::block_on(super::prepare_program_link(
                 &mut script_args,
                 &mut build,
                 target,
@@ -2806,8 +2841,8 @@ pub mod tests {
             })
         };
         assert_eq!(
-            link("first, native", "native-cargo-hash", false),
-            link("second explicit", "target-cargo-hash", true)
+            link("first, native", "abcd0123456789ab", false),
+            link("second explicit", "23456789abcdef01", true)
         );
     }
 

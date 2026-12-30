@@ -5412,30 +5412,28 @@ async fn await_inflight_prefetch_bounded(
 /// verify and store the bundle into `crates-io/` for subsequent builds.
 async fn download_with_compile_cost_deadline(
     env: &WrapperEnvironment<'_>,
-    bundle_ref: &fetch::BundleRef<'_>,
-    compile_millis: u64,
+    row: &stow_types::index::ArtifactIndexRow,
     crate_name: &str,
     guard: prefetch::InflightGuard,
 ) -> Result<(fetch::ArtifactBundle, prefetch::InflightGuard), fetch::FetchError> {
     let config = env.env_base.config.clone();
     let circuit = env.env_cache.circuit.clone();
-    let target = bundle_ref.target.to_owned();
-    let rustc_version = bundle_ref.rustc_version.to_owned();
-    let c_metadata = bundle_ref.c_metadata.to_owned();
-    let bundle_digest = bundle_ref.bundle_digest.to_owned();
+    let target = env.target.clone();
+    let rustc_version = env.rustc_version.clone();
+    let row = row.clone();
     let crate_name = crate_name.to_owned();
-    let deadline = fetch::download_wait_deadline(compile_millis, config.request_timeout);
+    let deadline = fetch::download_wait_deadline(row.compile_millis, config.request_timeout);
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let owned_ref = fetch::BundleRef {
-            target: &target,
-            rustc_version: &rustc_version,
-            c_metadata: &c_metadata,
-            bundle_digest: &bundle_digest,
-        };
+        let owned_ref = fetch::BundleRef::from_index_row(&target, &rustc_version, &row);
         let outcome = tokio::select! {
-            result = fetch::download_bundle(&config, &owned_ref) => result,
+            result = fetch::download_bundle(&config, &owned_ref) => result.and_then(|bundle| {
+                // Check the signed row before either the foreground serve
+                // or a late download can install the bundle.
+                row.verify_config(&bundle.manifest.config).map_err(fetch::FetchError::Binding)?;
+                Ok(bundle)
+            }),
             () = circuit.opened(&config) => Err(fetch::FetchError::CircuitOpen),
         };
         if let Err((Ok(bundle), guard)) = tx.send((outcome, guard)) {
@@ -5631,17 +5629,9 @@ async fn try_remote_exact_serve(
         InflightClaim::Yield(outcome) => return outcome,
     };
 
-    let bundle_ref = fetch::BundleRef::from_index_row(&env.target, &env.rustc_version, row);
     let package_name =
         expected_bundle_crate_name(parsed).unwrap_or_else(|| parsed.crate_name.clone());
-    let outcome = download_with_compile_cost_deadline(
-        env,
-        &bundle_ref,
-        row.compile_millis,
-        &package_name,
-        guard,
-    )
-    .await;
+    let outcome = download_with_compile_cost_deadline(env, row, &package_name, guard).await;
     match outcome {
         Ok((bundle, guard)) => {
             try_serve_downloaded_bundle(env, parsed, request, &bundle, slice, invocation_env, tally)
@@ -5689,6 +5679,10 @@ async fn handle_exact_download_error(
                 bundle_digest = %row.bundle_digest,
                 "stow exact bundle fetch abandoned: circuit opened mid-download"
             );
+            RemoteServe::Miss
+        }
+        fetch::FetchError::Binding(error) => {
+            tally.fail(ServeSource::ExactDownload, ServeStage::Identity, &error);
             RemoteServe::Miss
         }
         fetch::FetchError::NotFound => {
@@ -5825,15 +5819,8 @@ async fn download_and_serve_semantic_row(
         InflightClaim::Yield(outcome) => return outcome,
     };
 
-    let bundle_ref = fetch::BundleRef::from_index_row(&env.target, &env.rustc_version, row);
-    let outcome = download_with_compile_cost_deadline(
-        env,
-        &bundle_ref,
-        row.compile_millis,
-        row.crate_name.as_str(),
-        guard,
-    )
-    .await;
+    let outcome =
+        download_with_compile_cost_deadline(env, row, row.crate_name.as_str(), guard).await;
     match outcome {
         Ok((bundle, guard)) => try_serve_semantic_downloaded_bundle(
             env,
@@ -5878,6 +5865,10 @@ async fn download_and_serve_semantic_row(
                 "stow semantic bundle fetch abandoned: circuit opened mid-download"
             );
             RemoteServe::Bypass
+        }
+        Err(fetch::FetchError::Binding(error)) => {
+            tally.fail(ServeSource::SemanticDownload, ServeStage::Identity, &error);
+            RemoteServe::Miss
         }
         Err(fetch::FetchError::NotFound) => RemoteServe::Miss,
         Err(error) => {
@@ -7570,6 +7561,7 @@ impl<'a> ClosureMemo<'a> {
                             .output_instance
                             .as_ref()
                             .is_some_and(|expected| *expected == entry.instance())
+                        && row.verify_outputs(&entry.target, &entry.outputs).is_ok()
                 })
         };
         if entry.target == request.target {
@@ -8485,13 +8477,14 @@ async fn download_closure_dependency_bundle(
                 dependency.compile_key
             )
         })?;
-    let identity = &bundle.manifest.config;
-    if identity.compile_key != dependency.compile_key || identity.output_instance() != instance {
-        return Err(stow_types::stow_error!(
-            "closure dependency disagrees with signed output for {}",
-            dependency.crate_name
-        ));
-    }
+    fetch::validate_bundle_identity(
+        &bundle,
+        row.crate_name.as_str(),
+        row.c_metadata.as_str(),
+        target,
+        rustc_version,
+    )?;
+    row.verify_config(&bundle.manifest.config)?;
     cache_verified_downloaded_bundle(config, &bundle_ref.fetch_request(), &bundle)
         .await
         .map(Some)
@@ -12715,13 +12708,17 @@ mod tests {
         let (tally, failures) = exact_serve_against(&edge, digest).await;
         assert_eq!(edge.requests().len(), 2, "one cut-off answer, one retry");
         assert_eq!(failures, 0, "a recovered download charged the circuit");
+        // The sample has the pinned digest but does not match the row's
+        // compiler inputs. Neither that mismatch nor the recovered first
+        // attempt is evidence of a network outage.
+        let [failure] = tally.failures.as_slice() else {
+            panic!("unexpected failures: {:?}", tally.failures);
+        };
         assert!(
-            tally
-                .failures
-                .iter()
-                .all(|failure| !failure.to_string().starts_with("exact bundle fetch failed")),
-            "{:?}",
-            tally.failures
+            failure
+                .to_string()
+                .starts_with("exact bundle identity check failed"),
+            "{failure}"
         );
     }
 
@@ -14654,21 +14651,6 @@ mod tests {
         let rustc_version = "1.91.1";
         let c_metadata = "0123456789abcdef";
 
-        let mut bundle = crate::artifact_cache::tests::sample_bundle(
-            c_metadata,
-            "libdemo-0123456789abcdef.rmeta",
-        );
-        bundle.manifest.config.compile_key =
-            format!("{c_metadata}{c_metadata}{c_metadata}{c_metadata}");
-        let slice = single_row_slice(
-            target,
-            rustc_version,
-            "demo",
-            semver::Version::new(1, 0, 0),
-            c_metadata,
-            2_000,
-        );
-
         let env_cache = serve_cache(target, rustc_version).await;
         let mut env = serve_env(&config, &env_cache, target, rustc_version, c_metadata).await;
         env.source = super::UnitSource::CratesIo {
@@ -14676,8 +14658,13 @@ mod tests {
             version: "1.0.0".to_owned(),
         };
         let parsed = demo_registry_parsed(&out_dir, "demo", "1.0.0", c_metadata, &[]);
-        bundle.manifest.config.profile =
-            stow_types::public_cache::normalized_cache_profile(&parsed).expect("profile");
+        let bundle = demo_bundle_for(&parsed, c_metadata);
+        let mut index = index_for_test_bundle(&bundle, stow_types::public_cache::UnitSide::Target);
+        index.rows[0].compile_millis = 2_000;
+        let slice = super::SliceIndex::new(crate::index::IndexSlice {
+            manifest_digest: Some(format!("sha256:{c_metadata}")),
+            index: std::sync::Arc::new(index),
+        });
 
         // Simulate an active background prefetch holding the inflight slot.
         let inflight_key = crate::prefetch::InflightPrefetchKey::new(
@@ -15526,6 +15513,31 @@ mod tests {
         ));
     }
 
+    fn index_for_test_bundle(
+        bundle: &crate::fetch::ArtifactBundle,
+        side: stow_types::public_cache::UnitSide,
+    ) -> stow_types::index::ArtifactIndex {
+        let cfg = &bundle.manifest.config;
+        let mut index = empty_test_index(cfg.target.as_str(), cfg.rustc_version.as_str());
+        let mut row = crate::index::index_test_row(cfg.c_metadata.as_str());
+        row.compile_key.clone_from(&cfg.compile_key);
+        row.crate_name.clone_from(&cfg.crate_name);
+        row.version.clone_from(&cfg.crate_version);
+        row.features_json.clone_from(&cfg.features_json);
+        row.artifact_kind.clone_from(&cfg.kind);
+        row.crate_types.clone_from(&cfg.crate_types);
+        row.profile.clone_from(&cfg.profile);
+        row.emit.clone_from(&cfg.emit);
+        row.unit_shape.kind = stow_types::public_cache::UnitKind::from_emit(&row.emit);
+        row.unit_shape.side = side;
+        row.output_instance = Some(cfg.output_instance());
+        row.bundle_digest.clone_from(&bundle.bundle_digest);
+        row.verify_config(cfg).unwrap();
+        index.header.row_count = 1;
+        index.rows.push(row);
+        index
+    }
+
     fn demo_bundle_for(parsed: &ParsedRustcArgs, c_metadata: &str) -> crate::fetch::ArtifactBundle {
         let mut bundle = crate::artifact_cache::tests::sample_bundle(
             c_metadata,
@@ -15566,33 +15578,17 @@ mod tests {
         let official_full = matching_tc.full_version();
         let distro_full = "rustc 1.91.1 (distro-patched 2025-11-08)";
 
-        let mut row = crate::index::index_test_row(c_metadata);
-        row.crate_name = stow_types::identity::CrateName::parse("demo").expect("crate");
-        row.version = stow_types::identity::CrateVersion::new(semver::Version::new(1, 0, 0));
-        row.compile_key = format!("{c_metadata}{c_metadata}{c_metadata}{c_metadata}");
-        let index = stow_types::index::ArtifactIndex {
-            outputs: stow_types::index::TaskOutputs::default(),
-            header: stow_types::index::ArtifactIndexHeader {
-                format_version: stow_types::index::ARTIFACT_INDEX_FORMAT_VERSION,
-                target: stow_types::identity::TargetTriple::parse(target).expect("target"),
-                rustc_version: stow_types::identity::WireRustcVersion::parse(rustc_version)
-                    .expect("rustc"),
-                generated_at: "2026-09-24T12:00:00Z".to_owned(),
-                generation: 1,
-                row_count: 1,
-                provisional: false,
-                rustc_full_version: Some(official_full.to_owned()),
-            },
-            rows: vec![row],
-            build_scripts: Vec::new(),
-            local_programs: Vec::new(),
-        };
+        let parsed = demo_registry_parsed(&out_dir, "demo", "1.0.0", c_metadata, &[]);
+        let bundle = demo_bundle_for(&parsed, c_metadata);
+        let index = index_for_test_bundle(&bundle, stow_types::public_cache::UnitSide::Target);
+        assert_eq!(
+            index.header.rustc_full_version.as_deref(),
+            Some(official_full)
+        );
         crate::index::write_cached_test_slice(&config, target, rustc_version, &index)
             .await
             .expect("write cached slice");
 
-        let parsed = demo_registry_parsed(&out_dir, "demo", "1.0.0", c_metadata, &[]);
-        let bundle = demo_bundle_for(&parsed, c_metadata);
         let req = crate::fetch::FetchRequest {
             target,
             rustc_version,
@@ -15697,6 +15693,66 @@ mod tests {
             "got {removed:?}"
         );
         assert!(stub.requests().is_empty(), "saw {:?}", stub.requests());
+    }
+
+    #[tokio::test]
+    async fn installed_macro_dependency_must_have_the_invocations_debug_files() {
+        use stow_types::artifact::{ArtifactKind, RustCrateType};
+        use stow_types::public_cache::{UnitInvocation, UnitSide};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = env_base_test_config(&dir);
+        config.artifact_cache_max_bytes = u64::MAX;
+        let request = crate::fetch::FetchRequest {
+            target: "aarch64-apple-darwin",
+            rustc_version: "1.91.1",
+            c_metadata: "0123456789abcdef",
+        };
+        let toolchain = crate::toolchain::BuildToolchain::for_tests_with_facts(
+            request.target,
+            request.rustc_version,
+        )
+        .await;
+        let cache = super::WrapperEnvCache::for_session(
+            Some(config.clone()),
+            toolchain,
+            crate::index::HeldSlices::default(),
+            crate::toolchain::ToolchainFileHashCache::default(),
+        );
+
+        let name = format!("libdemo-{}.dylib", request.c_metadata);
+        let mut bundle = crate::artifact_cache::tests::sample_bundle(request.c_metadata, &name);
+        let cfg = &mut bundle.manifest.config;
+        cfg.kind = ArtifactKind::ProcMacro;
+        cfg.crate_types = vec![RustCrateType::ProcMacro];
+        cfg.emit = vec!["link".into()];
+        cfg.outputs[0].media_type = stow_types::bundle::STOW_PROC_MACRO_MEDIA_TYPE.into();
+        let mut index = index_for_test_bundle(&bundle, UnitSide::Host);
+        let entry =
+            crate::verify::store_downloaded_bundle_with_trust_marker(&config, &request, &bundle)
+                .await
+                .unwrap();
+        let dep = super::ClosureBundle::Installed(entry);
+        for (invocation, valid) in [
+            (UnitInvocation::Target, false),
+            (UnitInvocation::Native, true),
+        ] {
+            index.rows[0].unit_shape.invocation = invocation;
+            let slice = crate::index::SliceIndex::new(crate::index::IndexSlice {
+                manifest_digest: None,
+                index: std::sync::Arc::new(index.clone()),
+            });
+            let memo = super::ClosureMemo {
+                env_cache: Some(&cache),
+                slice: Some(&slice),
+                ..Default::default()
+            };
+            assert_eq!(
+                memo.still_published(&config, &request, &dep, &mut super::LazySlice::Unresolved)
+                    .await
+                    .unwrap(),
+                valid
+            );
+        }
     }
 
     #[tokio::test]

@@ -28,20 +28,38 @@ struct Selection {
     selected: String,
 }
 
+struct Invocations<'a> {
+    first: &'a ArtifactIndexRow,
+    others: Vec<&'a ArtifactIndexRow>,
+}
+
 fn inventory<'a>(
     rows: impl IntoIterator<Item = &'a ArtifactIndexRow>,
-) -> Result<BTreeMap<&'a str, &'a ArtifactIndexRow>> {
+) -> Result<BTreeMap<&'a str, Invocations<'a>>> {
+    use std::collections::btree_map::Entry;
     let mut unique = BTreeMap::new();
     for row in rows {
         let digest = row.bundle_digest.as_str();
-        if let Some(prior) = unique.insert(digest, row)
-            && (prior.compile_key != row.compile_key
-                || prior.output_instance != row.output_instance
-                || prior.bundle_size != row.bundle_size
-                || prior.c_metadata != row.c_metadata
-                || prior.crate_name != row.crate_name)
-        {
-            return Err(stow_types::stow_error!("conflicting rows for {digest}"));
+        match unique.entry(digest) {
+            Entry::Vacant(slot) => {
+                slot.insert(Invocations {
+                    first: row,
+                    others: Vec::new(),
+                });
+            }
+            Entry::Occupied(mut slot) => {
+                let group = slot.get_mut();
+                let prior = group.first;
+                if prior.compile_key != row.compile_key
+                    || prior.output_instance != row.output_instance
+                    || prior.bundle_size != row.bundle_size
+                    || prior.c_metadata != row.c_metadata
+                    || prior.crate_name != row.crate_name
+                {
+                    return Err(stow_types::stow_error!("conflicting rows for {digest}"));
+                }
+                group.others.push(row);
+            }
         }
     }
     Ok(unique)
@@ -84,12 +102,13 @@ async fn download(
     fetch::parse_downloaded_bundle(bytes, digest).await
 }
 
-async fn verify_row(
+async fn verify_rows(
     session: &RegistrySession,
     trust: &super::Trust,
     plan: &Selection,
-    row: &ArtifactIndexRow,
+    rows: Invocations<'_>,
 ) -> Result<(String, ([String; 2], ArtifactBlobConfig))> {
+    let row = rows.first;
     let digest = &row.bundle_digest;
     let bundle = download(session, row).await?;
     fetch::validate_bundle_identity(
@@ -106,11 +125,13 @@ async fn verify_row(
     })
     .await?;
     let config = manifest.config;
-    let instance = config.output_instance();
-    if config.compile_key != row.compile_key
-        || row.output_instance.as_ref() != Some(&instance)
-        || config.native_archive.is_some()
-    {
+    // One digest can be shared by several invocations. Check every
+    // spelling against the same verified files before counting it once.
+    let instance = row.verify_config(&config)?;
+    for candidate in rows.others {
+        candidate.verify_config(&config)?;
+    }
+    if config.native_archive.is_some() {
         return Err(stow_types::stow_error!(
             "unexpected signed output for {digest}"
         ));
@@ -159,7 +180,7 @@ async fn verify(plan: &Selection) -> Result<BTreeMap<String, ([String; 2], Artif
     let selected = select(rows, &STANDARD.decode(&plan.bitmap)?, &plan.selected)?;
     let count = selected.len();
     let receipts = stream::iter(selected)
-        .map(|row| verify_row(&session, &trust, plan, row))
+        .map(|rows| verify_rows(&session, &trust, plan, rows))
         .buffer_unordered(std::thread::available_parallelism()?.get())
         .try_collect::<BTreeMap<_, _>>()
         .await?;
@@ -235,7 +256,12 @@ async fn bytes_must_match_both_digest_and_pack() {
 fn duplicate_digests_must_agree() {
     let row = crate::index::index_test_row("1234567890abcdef");
     let mut other = row.clone();
-    assert_eq!(inventory([&row, &other]).unwrap().len(), 1);
+    other.unit_shape.invocation = stow_types::public_cache::UnitInvocation::Target;
+    let groups = inventory([&row, &other]).unwrap();
+    assert_eq!(groups.len(), 1);
+    let group = &groups[row.bundle_digest.as_str()];
+    assert_eq!(group.first, &row);
+    assert_eq!(group.others, [&other]);
     other.output_instance = None;
     assert!(inventory([&row, &other]).is_err());
 }

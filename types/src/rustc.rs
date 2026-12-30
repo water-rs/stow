@@ -14,7 +14,6 @@ use crate::platform::{PanicStrategy, Profile, StripLevel};
 pub mod apple;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod debug_files;
-#[cfg(all(feature = "proc-macro-debug", not(target_arch = "wasm32")))]
 pub mod macro_files;
 
 /// The keyed linker option used by Stow's Linux GNU builds and clients.
