@@ -5209,21 +5209,23 @@ fn validate_analysis_entry(entry: &resolve::AnalysisEntry) -> stow_types::error:
 
 async fn prefetch_graph_artifacts(
     config: &StowConfig,
+    held: &index::HeldSlices,
     artifacts: &[PrefetchArtifact],
-    budget: &CacheBudget,
-) -> stow_types::error::Result<()> {
-    if artifacts.is_empty() {
-        return Ok(());
-    }
-    let summary = prefetch::warm_exact_artifacts(config, artifacts, budget).await?;
-    if summary.failed > 0 {
-        tracing::warn!(
+    env: &SessionEnv,
+) {
+    let budget = CacheBudget::for_covered_units(artifacts.len(), env);
+    match prefetch::warm_exact_artifacts(config, held, artifacts, &budget).await {
+        Ok(summary) if summary.failed > 0 => tracing::warn!(
             failed = summary.failed,
             total = summary.total(),
             "some exact graph artifact prefetches failed; cargo will continue and runtime fetch may still be needed"
-        );
+        ),
+        Ok(_) => (),
+        Err(error) => tracing::warn!(
+            %error,
+            "background artifact prefetch failed; the plan path fetches on demand"
+        ),
     }
-    Ok(())
 }
 
 /// The allow entries a deferred-analysis build starts cargo with: none
@@ -6856,9 +6858,8 @@ pub struct BuildEnrichment {
     /// the registry unreachable, releasing the plan path and in-flight
     /// downloads to local compile at once (stow#977).
     pub(crate) circuit: crate::circuit::BuildCircuit,
-    /// The build's slice memo: the driver's analyses fetched through the
-    /// same value, so the enrichment never re-reads a verified slice.
-    pub(crate) slices: index::SliceFetches,
+    /// Share verified slice rows and lookup tables with the compiler wrappers.
+    pub(crate) slices: index::HeldSlices,
 }
 
 /// The policy gate's first commit — every crate the fetched slices
@@ -6971,17 +6972,12 @@ pub fn spawn_seeded_prefetch(
     span: tracing::Span,
     config: StowConfig,
     env: SessionEnv,
+    slices: index::HeldSlices,
     artifacts: Vec<PrefetchArtifact>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn(
         async move {
-            let budget = CacheBudget::for_covered_units(artifacts.len(), &env);
-            if let Err(error) = prefetch_graph_artifacts(&config, &artifacts, &budget).await {
-                tracing::warn!(
-                    %error,
-                    "seeded background artifact prefetch failed; the plan path fetches on demand"
-                );
-            }
+            prefetch_graph_artifacts(&config, &slices, &artifacts, &env).await;
         }
         .instrument(span),
     )
@@ -6993,8 +6989,9 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
     // allow commit and the serve map's final write both follow it
     // (stow#788). The build's slice memo holds this pair, so the analysis
     // below reuses it.
+    let slices = index::SliceFetches::backed_by(work.slices.clone());
     let (slice, host_slice) =
-        match ensure_consumer_slices(&work.config, &work.project, &work.slices).await {
+        match ensure_consumer_slices(&work.config, &work.project, &slices).await {
             Ok(slices) => slices,
             Err(error) if error.is_transport() => {
                 // The registry answered nothing — one diagnostic, not a
@@ -7064,7 +7061,7 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
         AnalysisScope {
             project: &work.project,
             env: &work.env,
-            slices: &work.slices,
+            slices: &slices,
         },
         work.project.current_dir(),
         &work.project.manifest_path,
@@ -7106,15 +7103,13 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
     // The prefetch is the last step and best-effort: the artifacts it
     // warms are what the plan path serves, and a unit reached before its
     // artifact lands still fetches on demand.
-    let budget = CacheBudget::for_covered_units(analysis.prefetch_artifacts.len(), &work.env);
-    if let Err(error) =
-        prefetch_graph_artifacts(&work.config, &analysis.prefetch_artifacts, &budget).await
-    {
-        tracing::warn!(
-            %error,
-            "exact graph artifact prefetch failed during the build; the plan path fetches on demand"
-        );
-    }
+    prefetch_graph_artifacts(
+        &work.config,
+        &work.slices,
+        &analysis.prefetch_artifacts,
+        &work.env,
+    )
+    .await;
     Ok(())
 }
 

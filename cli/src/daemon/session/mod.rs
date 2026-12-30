@@ -371,7 +371,7 @@ impl<O: Origin> Session<O> {
             policy_ready: channels.policy_waiters,
             analysis_ready: channels.analysis_waiters,
             resolution_done: resolution_done.clone(),
-            slices: handles.slice_fetches(),
+            slices: handles.held_slices(),
         });
         let session = Arc::new(Self {
             id,
@@ -1186,7 +1186,7 @@ struct SessionBackground<'a> {
     policy_ready: Option<crate::facade::ServeMapWaiters>,
     analysis_ready: Option<crate::facade::ServeMapWaiters>,
     resolution_done: ResolutionDone,
-    slices: crate::index::SliceFetches,
+    slices: crate::index::HeldSlices,
 }
 
 fn spawn_session_background(bg: SessionBackground<'_>) -> Option<tokio::task::JoinHandle<()>> {
@@ -1224,6 +1224,7 @@ fn spawn_session_background(bg: SessionBackground<'_>) -> Option<tokio::task::Jo
         bg.span.clone(),
         config,
         bg.env,
+        bg.slices,
         artifacts.clone(),
     ))
 }

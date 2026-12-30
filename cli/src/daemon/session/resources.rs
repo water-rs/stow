@@ -21,7 +21,7 @@ use crate::build_script_cache::{BuildScriptDaemonCache, BuildScriptRuntime};
 use crate::config::{NonAdditiveCache, StowConfig, TierStaging, default_tier_staging};
 #[cfg(target_os = "linux")]
 use crate::fuse_cow::FuseMount;
-use crate::index::{HeldSlices, SliceFetches};
+use crate::index::HeldSlices;
 use crate::state_db::StateDb;
 use crate::stats::StatsDelta;
 
@@ -122,13 +122,6 @@ impl CacheDirHandles {
     #[cfg(not(target_os = "linux"))]
     #[allow(clippy::unused_async, clippy::unused_self)]
     pub async fn ensure_fuse_mounted(&self, _cache_dir: &Path, _enabled: bool) {}
-
-    /// A slice memo for one build, backed by the slices this directory's
-    /// earlier builds fetched.
-    #[must_use]
-    pub fn slice_fetches(&self) -> SliceFetches {
-        SliceFetches::backed_by(self.slices.clone())
-    }
 
     /// The daemon-shared verified index slices and built lookup tables for
     /// this cache directory, reused across sessions as long as `current.json`

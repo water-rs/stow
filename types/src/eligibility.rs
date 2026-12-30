@@ -93,8 +93,33 @@ pub struct GeneratedConflict {
 }
 
 impl GeneratedConflict {
-    // Advance only when the evidence required to establish divergence changes.
-    const VERIFIER: u32 = 1;
+    const BASE_VERIFIER: u32 = 1;
+
+    // A proof records a path digest, not the file kind. Before revision 2,
+    // the linker could write macro debug files into Cargo's hashed output
+    // directory, indistinguishable from a reference to a script's OUT_DIR.
+    // Re-observe just the units whose link can produce those debug files.
+    fn verifier_for(
+        node: &TaskNodeIdentity,
+        invocation: UnitInvocation,
+        observation: &Observation,
+    ) -> u32 {
+        if matches!(observation, Observation::Embedded { .. })
+            && node.host_side
+            && node
+                .profile
+                .library_settings(true, invocation)
+                .proc_macro_debug(
+                    node.target.as_str(),
+                    &[crate::artifact::RustCrateType::ProcMacro],
+                )
+                .is_some()
+        {
+            2
+        } else {
+            Self::BASE_VERIFIER
+        }
+    }
 
     /// Record a comparison after the publisher has checked the files and
     /// resolved the task against its own index.
@@ -136,10 +161,11 @@ impl GeneratedConflict {
         observation: Observation,
     ) -> Result<Self> {
         let graph = task.verified_dependency_graph()?;
+        let node = task.task_node_identity();
         let evidence = Self {
-            verifier: Self::VERIFIER,
+            verifier: Self::verifier_for(&node, invocation, &observation),
             rustc_full_version: rustc_full_version.to_owned(),
-            node: task.task_node_identity(),
+            node,
             dependency_task_ids: graph
                 .dependency_task_ids(0)
                 .ok_or_else(|| stow_error!("missing root"))?,
@@ -278,7 +304,7 @@ impl GeneratedConflict {
     /// A changed verifier requires another independent observation.
     #[must_use]
     pub fn is_current(&self) -> bool {
-        self.verifier == Self::VERIFIER
+        self.verifier == Self::verifier_for(&self.node, self.invocation, &self.observation)
             && match &self.observation {
                 Observation::LinkedOutputs { crate_types } => {
                     !crate::unit_graph::restorable_library_outputs(
@@ -332,7 +358,7 @@ mod tests {
             output_instance: "b".repeat(64),
         };
         let mut record = GeneratedConflict {
-            verifier: GeneratedConflict::VERIFIER,
+            verifier: GeneratedConflict::BASE_VERIFIER,
             rustc_full_version: "rustc 1.91.1 (04b871bb4 2026-01-01)".into(),
             node,
             dependency_task_ids: vec![dependency],
