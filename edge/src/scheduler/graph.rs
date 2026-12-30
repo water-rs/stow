@@ -2866,12 +2866,22 @@ impl Graph {
             return 0;
         };
         let local_build = mask & LOCAL_BUILD_MASK != 0;
+        let mask = servable(mask);
+        let covered = mask != 0 && self.node(ix).status.has_state() && {
+            let own = self.own_mask(ix);
+            mask & own == own
+        };
         if self.node(ix).coverage.local() != local_build {
             self.node_mut(ix).coverage.set_local(local_build);
+            // The successful run may have published only local evidence.
+            // When it expires, re-evaluate the same request unless this
+            // report already supplies every required shape.
+            if !local_build && !covered && self.node(ix).status == Status::Completed {
+                self.reset_completion(ix, FIRST_ATTEMPT);
+            }
             self.refresh_closure(ix);
             self.refresh_ready(ix);
         }
-        let mask = servable(mask);
         let mut flips = 0;
         let was_failed = self.node(ix).status == Status::Failed;
         let owners = self.dependents_of(ix);
@@ -2885,11 +2895,8 @@ impl Graph {
         }
         // A live node whose own published shapes are now covered
         // leaves the queue.
-        if mask != 0 && self.node(ix).status.has_state() {
-            let own = self.own_mask(ix);
-            if mask & own == own {
-                self.publish(ix);
-            }
+        if covered {
+            self.publish(ix);
         }
         // Edges flipped or the dep left `failed`: recompute blocked
         // from the dependencies still failed.
@@ -8527,6 +8534,58 @@ pub(super) mod tests {
             graph.apply_slice_report(TARGET, RUSTC, Some(1), 2, &[], std::slice::from_ref(&row));
             assert_eq!(ready_count(&graph), 1);
             assert!(!graph.node(ix).coverage.local());
+        }
+    }
+
+    #[test]
+    fn expired_evidence_reopens_only_uncovered_completions() {
+        let mut tree = solo();
+        let leaf = &mut tree.nodes[0];
+        leaf.dependency_identity = DependencyIdentity::leaf().unwrap();
+        leaf.task_id = minted_id(leaf);
+        let id = leaf.task_id.clone();
+        let proof = generated_leaf_conflict(leaf);
+        let mut linked = proof.clone();
+        linked.local_build = None;
+        let mut unlinked = linked.clone();
+        unlinked.unit_shape.kind = UnitKind::Unlinked;
+        let outputs = [linked, unlinked];
+        let mut graph = Graph::default();
+        graph.merge(&tree, 1).unwrap();
+        let claim = graph
+            .claim(&claim_settings(45, 16), 1_000, u32::MAX)
+            .unwrap();
+        assert!(graph.bind(&id, claim[0].generation, 41, 1_001));
+        graph.run_finished(&id, completion(41, true, false, None), 1_002);
+        let evidence = std::slice::from_ref(&proof);
+        graph.apply_slice_report(TARGET, RUSTC, None, 1, evidence, &[]);
+        let ix = graph.node_ix(&id).unwrap();
+        assert_eq!(graph.node(ix).status, Status::Completed);
+        for base in [None, Some(1)] {
+            for count in 0..=outputs.len() {
+                let mut graph = round_trip(&graph);
+                let retired = if base.is_some() { evidence } else { &[] };
+                graph.apply_slice_report(TARGET, RUSTC, base, 2, &outputs[..count], retired);
+                if count == outputs.len() {
+                    assert!(graph.is_published(&id));
+                    assert_eq!(ready_count(&graph), 0);
+                    continue;
+                }
+                let ix = graph.node_ix(&id).unwrap();
+                assert_eq!(graph.node(ix).status, Status::Pending);
+                assert_eq!(graph.run_id_of(ix), 0);
+                assert_eq!(graph.attempt_of(ix), FIRST_ATTEMPT);
+                let next = graph
+                    .claim(&claim_settings(45, 16), 100_000, u32::MAX)
+                    .unwrap();
+                assert_eq!(next.len(), 1);
+                assert!(next[0].generation > claim[0].generation);
+                assert!(graph.bind(&id, next[0].generation, 42, 100_001));
+                graph.run_finished(&id, completion(42, true, false, None), 100_002);
+                graph.apply_slice_report(TARGET, RUSTC, None, 3, &outputs[..count], &[]);
+                assert_eq!(graph.node(ix).status, Status::Completed);
+                assert_eq!(graph.run_id_of(ix), 42);
+            }
         }
     }
 
