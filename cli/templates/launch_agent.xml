@@ -8,7 +8,10 @@
 	<array>
 		<string>{{ program }}</string>
 		<string>daemon</string>
-	</array>
+	</array>{% block environment %}{% endblock %}
+	{# Cargo waits on a Unix socket. Adaptive agents only get promoted for XPC work. -#}
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
