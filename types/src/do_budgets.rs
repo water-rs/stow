@@ -389,7 +389,14 @@ impl ResidentCounts {
     #[must_use]
     pub const fn resident_bytes_for_pointer(&self, pointer_bytes: usize) -> u64 {
         const fn arena(records: u64, record: u64) -> u64 {
-            records.div_ceil(1024) * 1024 * record
+            // SplitVec::with_growth allocates its first fragment at construction.
+            // Price that fragment even when compaction has since freed it.
+            let chunks = if records == 0 {
+                1
+            } else {
+                records.div_ceil(1024)
+            };
+            chunks * 1024 * record
         }
         const fn table(entries: u64) -> u64 {
             let cap = (entries * 8).div_ceil(7);
@@ -407,7 +414,8 @@ impl ResidentCounts {
             + 2 * table(self.nodes)
             // Forward dependencies and reverse owners are three-byte node indices.
             + 2 * arena(self.edges, 3)
-            + arena(self.edges, 1)
+            // Each group of eight edges shares four shape bytes and one fulfillment byte.
+            + arena(self.edges.div_ceil(8), 5)
             + arena(self.nodes + 1, 4)
             + self.nodes.div_ceil(8)
             + btree_bytes_for_pointer(self.ready, GRAPH_READY_ENTRY_BYTES as u64, ptr)

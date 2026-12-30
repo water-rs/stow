@@ -14,8 +14,51 @@ use orx_split_vec::{Collection, PinnedVec};
 use super::{arena::Arena, index::PackedId};
 use crate::errors::QueueError;
 
-/// Bit of an edge's byte that records the edge is met.
+/// The snapshot carries one byte per edge. Four shape bits correspond
+/// to two Cargo invocations and two emit kinds. Bit seven means met.
 const MET: u8 = 1 << 7;
+const SHAPES: u8 = 0x0f;
+
+/// Eight edges share one fulfillment byte. Keep their shape masks in
+/// the same fragment so a lookup only addresses one arena record.
+#[derive(Debug, Clone, Copy, Default)]
+struct EdgeFlags {
+    shapes: [u8; 4],
+    met: u8,
+}
+
+impl EdgeFlags {
+    const WIDTH: usize = u8::BITS as usize;
+
+    const fn groups(edges: usize) -> usize {
+        edges.div_ceil(Self::WIDTH)
+    }
+
+    const fn required(self, slot: usize) -> u8 {
+        (self.shapes[slot / 2] >> ((slot % 2) * 4)) & SHAPES
+    }
+
+    const fn met(self, slot: usize) -> bool {
+        self.met & (1 << slot) != 0
+    }
+
+    const fn set_requirement(&mut self, slot: usize, mask: u8) {
+        assert!(mask & !SHAPES == 0);
+        let shift = (slot % 2) * 4;
+        let packed = &mut self.shapes[slot / 2];
+        *packed = (*packed & !(SHAPES << shift)) | (mask << shift);
+    }
+
+    const fn set_met(&mut self, slot: usize, met: bool) {
+        let bit = 1 << slot;
+        self.met = (self.met & !bit) | if met { bit } else { 0 };
+    }
+
+    const fn write(&mut self, slot: usize, flags: u8) {
+        self.set_requirement(slot, flags & SHAPES);
+        self.set_met(slot, flags & MET != 0);
+    }
+}
 
 /// Overlay entries below which the CSR is never rebuilt.
 const REBUILD_FLOOR: usize = 8_192;
@@ -25,9 +68,7 @@ const REBUILD_FLOOR: usize = 8_192;
 pub(super) struct Edges {
     /// Dep node of each edge.
     dep: Arena<PackedId>,
-    /// The 4-bit mask of unit shapes the edge requires, with
-    /// [`MET`] set once the dep's published shapes cover it.
-    flags: Arena<u8>,
+    flags: Arena<EdgeFlags>,
     /// `offsets[d]..offsets[d + 1]` is dep `d`'s span of `owners`;
     /// nodes past the end have no CSR entries.
     offsets: Arena<u32>,
@@ -64,7 +105,8 @@ impl Edges {
     /// the forward arrays and the reverse index's owners and offsets.
     pub(super) fn reserve(&mut self, edges: usize, nodes: usize) {
         self.dep.reserve_maximum_concurrent_capacity(edges);
-        self.flags.reserve_maximum_concurrent_capacity(edges);
+        self.flags
+            .reserve_maximum_concurrent_capacity(EdgeFlags::groups(edges));
         self.owners.reserve_maximum_concurrent_capacity(edges);
         self.offsets.reserve_maximum_concurrent_capacity(nodes + 1);
     }
@@ -72,8 +114,17 @@ impl Edges {
     /// Append an edge from a snapshot row; the reverse index is
     /// rebuilt after the load.
     pub(super) fn load(&mut self, dep: u32, flags: u8) -> Result<(), QueueError> {
+        if flags & !(SHAPES | MET) != 0 {
+            return Err(QueueError::Invariant(format!(
+                "invalid dependency edge flags {flags}"
+            )));
+        }
+        let edge = self.len();
         self.dep.push(PackedId::new(dep)?);
-        self.flags.push(flags);
+        if edge.is_multiple_of(EdgeFlags::WIDTH) {
+            self.flags.push(EdgeFlags::default());
+        }
+        self.write_flags(edge, flags);
         Ok(())
     }
 
@@ -81,29 +132,29 @@ impl Edges {
         self.dep[edge].get()
     }
 
+    fn write_flags(&mut self, edge: usize, flags: u8) {
+        self.flags[edge / EdgeFlags::WIDTH].write(edge % EdgeFlags::WIDTH, flags);
+    }
+
     pub(super) fn required(&self, edge: usize) -> u8 {
-        self.flags[edge] & !MET
+        self.flags[edge / EdgeFlags::WIDTH].required(edge % EdgeFlags::WIDTH)
     }
 
     pub(super) fn met(&self, edge: usize) -> bool {
-        self.flags[edge] & MET != 0
+        self.flags[edge / EdgeFlags::WIDTH].met(edge % EdgeFlags::WIDTH)
     }
 
     pub(super) fn set_requirement(&mut self, edge: usize, mask: u8) {
-        self.flags[edge] = mask | (self.flags[edge] & MET);
+        self.flags[edge / EdgeFlags::WIDTH].set_requirement(edge % EdgeFlags::WIDTH, mask);
     }
 
     pub(super) fn set_met(&mut self, edge: usize, met: bool) {
-        if met {
-            self.flags[edge] |= MET;
-        } else {
-            self.flags[edge] &= !MET;
-        }
+        self.flags[edge / EdgeFlags::WIDTH].set_met(edge % EdgeFlags::WIDTH, met);
     }
 
     /// The raw flag byte of an edge, for the snapshot.
     pub(super) fn raw_flags(&self, edge: usize) -> u8 {
-        self.flags[edge]
+        self.required(edge) | if self.met(edge) { MET } else { 0 }
     }
 
     /// The nodes holding an edge onto `dep`, once per edge. A node
@@ -178,14 +229,21 @@ impl Edges {
         let mut end = 0;
         for (from, len) in spans {
             assert!(from >= end, "edge spans are ascending and disjoint");
-            for at in 0..len {
-                self.dep[end + at] = self.dep[from + at];
-                self.flags[end + at] = self.flags[from + at];
+            if from != end {
+                for at in 0..len {
+                    self.dep[end + at] = self.dep[from + at];
+                    self.write_flags(end + at, self.raw_flags(from + at));
+                }
             }
             end += len;
         }
         self.dep.truncate(end);
-        self.flags.truncate(end);
+        self.flags.truncate(EdgeFlags::groups(end));
+        // The last group can still include retired edges. Clear their
+        // bits before counting fulfilled edges or reusing the tail.
+        for edge in end..end.next_multiple_of(EdgeFlags::WIDTH) {
+            self.write_flags(edge, 0);
+        }
         for dep in &mut self.dep {
             *dep = PackedId::new(remap[dep.get() as usize])
                 .expect("compaction retains live dependencies");
@@ -196,7 +254,7 @@ impl Edges {
     /// Allocated element storage, excluding fragment descriptors and the overlay.
     pub(super) fn array_bytes(&self) -> usize {
         self.dep.capacity() * size_of::<PackedId>()
-            + self.flags.capacity()
+            + self.flags.capacity() * size_of::<EdgeFlags>()
             + self.offsets.capacity() * size_of::<u32>()
             + self.owners.capacity() * size_of::<PackedId>()
     }
@@ -214,7 +272,10 @@ impl Edges {
 
     /// Edges whose dep's published shapes already cover them.
     pub(super) fn met_count(&self) -> usize {
-        self.flags.iter().filter(|&&flags| flags & MET != 0).count()
+        self.flags
+            .iter()
+            .map(|group| group.met.count_ones() as usize)
+            .sum()
     }
 
     /// How the reverse index's edges spread over their deps.
@@ -276,7 +337,59 @@ mod tests {
         let before = edges.len();
         assert!(edges.load(1 << 24, 0).is_err());
         assert_eq!(edges.len(), before);
-        assert_eq!(edges.flags.len(), before);
+        assert_eq!(edges.flags.len(), super::EdgeFlags::groups(before));
+    }
+
+    #[test]
+    fn every_flag_byte_round_trips_or_is_rejected_before_append() {
+        let mut edges = Edges::default();
+        let mut expected = Vec::new();
+        for flags in 0..=u8::MAX {
+            let before = edges.len();
+            let loaded = edges.load(0, flags);
+            if flags & !(super::MET | super::SHAPES) == 0 {
+                loaded.unwrap();
+                expected.push(flags);
+            } else {
+                assert!(loaded.is_err());
+                assert_eq!(edges.len(), before);
+            }
+        }
+        for (edge, flags) in expected.iter_mut().enumerate() {
+            assert_eq!(edges.raw_flags(edge), *flags);
+            *flags ^= super::MET | super::SHAPES;
+            edges.set_met(edge, *flags & super::MET != 0);
+            edges.set_requirement(edge, *flags & super::SHAPES);
+        }
+        assert!(
+            expected
+                .iter()
+                .enumerate()
+                .all(|(i, &flags)| edges.raw_flags(i) == flags)
+        );
+    }
+
+    #[test]
+    fn overlapping_compaction_clears_the_retired_tail_at_every_alignment() {
+        for offset in 1..=super::EdgeFlags::WIDTH {
+            for len in 0..=super::EdgeFlags::WIDTH * 2 {
+                let mut edges = Edges::default();
+                let mut expected = Vec::new();
+                for i in 0..=(offset + len) {
+                    let flags = u8::try_from(i % 16).unwrap() | super::MET;
+                    edges.load(0, flags).unwrap();
+                    expected.push(flags);
+                }
+                edges.compact(std::iter::once((offset, len)), &[0]);
+                assert_eq!(edges.met_count(), len);
+                for (i, &flags) in expected[offset..offset + len].iter().enumerate() {
+                    assert_eq!(edges.raw_flags(i), flags);
+                }
+                edges.load(0, 1).unwrap();
+                assert_eq!(edges.raw_flags(len), 1);
+                assert_eq!(edges.met_count(), len);
+            }
+        }
     }
 
     #[test]

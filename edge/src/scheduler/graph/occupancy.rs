@@ -645,6 +645,36 @@ mod tests {
     }
 
     #[test]
+    fn admission_prices_edge_fragments_at_every_boundary() {
+        use super::super::edges::Edges;
+
+        let base = ResidentCounts {
+            nodes: 2,
+            ..ResidentCounts::default()
+        };
+        let mut graph = Edges::default();
+        let empty = graph.array_bytes();
+        for edges in [0, 1, 7, 8, 9, 1023, 1024, 1025, 8191, 8192, 8193] {
+            for i in graph.len()..edges {
+                graph.load(1, u8::try_from(i % 16).unwrap()).unwrap();
+            }
+            graph.rebuild_reverse(base.nodes, std::iter::once((0, 0, edges)));
+            let counts = ResidentCounts { edges, ..base };
+            assert_eq!(
+                resident_bytes(&counts) - resident_bytes(&base) + empty,
+                graph.array_bytes(),
+                "edge count {edges}"
+            );
+        }
+        graph.compact(std::iter::empty(), &[0, 1]);
+        graph.rebuild_reverse(base.nodes, std::iter::empty());
+        assert!(graph.array_bytes() <= empty);
+        graph.load(1, 1).unwrap();
+        graph.rebuild_reverse(base.nodes, std::iter::once((0, 0, 1)));
+        assert_eq!(graph.array_bytes(), empty);
+    }
+
+    #[test]
     fn btree_estimate_grows_with_entries_and_vanishes_when_empty() {
         assert_eq!(btree_bytes(0, 16), 0);
         assert!(btree_bytes(7, 16) > 7 * 16, "nodes carry spare slots");
@@ -671,12 +701,11 @@ mod tests {
         assert_eq!(MEMORY_ALERT_LINE, 68_000_000);
         assert_eq!(ISOLATE_MEMORY_BYTES, 128_000_000);
 
-        // Marginal cost per 1024-node arena chunk (1 node + 1 state + 2 id tables
-        // + edge-offset slot + 2 bitset bits) and per 1024-edge chunk (3 + 1 + 3 B).
+        // Marginal cost per full 1024-group flag chunk.
         let base = resident_bytes(&ResidentCounts {
             nodes: 1024,
             states: 1024,
-            edges: 0,
+            edges: 8 * 1024,
             strings: 1024,
             text: 16_384,
             ready: 0,
@@ -685,7 +714,7 @@ mod tests {
         let plus_chunk_edges = resident_bytes(&ResidentCounts {
             nodes: 1024,
             states: 1024,
-            edges: 1024,
+            edges: 16 * 1024,
             strings: 1024,
             text: 16_384,
             ready: 0,
@@ -693,8 +722,8 @@ mod tests {
         });
         assert_eq!(
             plus_chunk_edges - base,
-            1024 * 7,
-            "each edge has two three-byte node IDs and a flag byte"
+            1024 * (8 * 6 + 5),
+            "eight edges have sixteen three-byte indices and five flag bytes"
         );
 
         // Realistic 544k-node production wave (~4.15 edges/node, ~21.4% leaves).
