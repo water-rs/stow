@@ -234,7 +234,7 @@ fn required_feature(condition: TokenStream) -> Option<String> {
 }
 
 impl Attributes {
-    fn read(&mut self, group: &proc_macro2::Group, blocked: &mut Names) -> Option<()> {
+    fn read(&mut self, group: &proc_macro2::Group, inner: bool, blocked: &mut Names) -> Option<()> {
         let mut tokens = group.stream().into_iter();
         let head = name(&tokens.next()?);
         let head = head.as_deref();
@@ -263,6 +263,10 @@ impl Attributes {
                 }) {
                     blocked.extend(gates.features);
                 }
+            } else if inner {
+                // An inner cfg controls its owner, even when the next item
+                // is private or there is no next item.
+                blocked.extend(gates.features);
             } else {
                 if self.required.is_none() {
                     self.required = required_feature(condition.stream());
@@ -278,7 +282,10 @@ impl Attributes {
         evidence.imports.macro_use |= self.macro_use && ident(tail.first(), "extern");
         let public = ident(tail.first(), "pub")
             && !matches!(tail.get(1),Some(TokenTree::Group(g)) if g.delimiter()==Delimiter::Parenthesis);
-        if scope.is_body || symbol(tail.first(), "compile_error") || ident(tail.first(), "impl") {
+        if (scope.is_body && !(scope.implementation && public))
+            || symbol(tail.first(), "compile_error")
+            || implementation(tail)
+        {
             evidence.blocked.extend(self.gated.features.iter().cloned());
         } else if public || self.exported {
             evidence.blocked.extend(self.gated.negative.iter().cloned());
@@ -329,6 +336,32 @@ impl Attributes {
 #[derive(Clone, Copy, Default)]
 struct Scope {
     is_body: bool,
+    implementation: bool,
+}
+
+fn implementation(mut tokens: &[TokenTree]) -> bool {
+    for modifier in ["default", "unsafe"] {
+        if ident(tokens.first(), modifier) {
+            tokens = &tokens[1..];
+        }
+    }
+    ident(tokens.first(), "impl")
+}
+
+impl Scope {
+    fn nested(self, head: &[TokenTree], delimiter: Delimiter) -> Self {
+        // Only an inline module introduces another list of independent
+        // items. A brace in a const argument must not consume the scope of
+        // the following body. Trait members have implicit visibility.
+        let item = !self.is_body && delimiter == Delimiter::Brace;
+        let module = item
+            && matches!(head, [.., keyword, TokenTree::Ident(_)] if ident(Some(keyword), "mod"));
+        Self {
+            is_body: !module,
+            // Only inherent impls permit explicit public members.
+            implementation: item && implementation(head),
+        }
+    }
 }
 
 pub(super) struct Evidence<'a> {
@@ -496,13 +529,14 @@ impl<'a> Evidence<'a> {
         let mut stack = vec![(source, Scope::default())];
         while let Some((tree, scope)) = stack.pop() {
             let tokens: Vec<_> = tree.into_iter().collect();
-            let mut pending_body = false;
+            let mut head = 0;
             let mut i = 0;
             while i < tokens.len() {
                 let mut conditions = Attributes::default();
                 let start = i;
                 while punct(tokens.get(i), '#') {
-                    let next = i + 1 + usize::from(punct(tokens.get(i + 1), '!'));
+                    let inner = punct(tokens.get(i + 1), '!');
+                    let next = i + 1 + usize::from(inner);
                     let Some(TokenTree::Group(attr)) = tokens.get(next) else {
                         break;
                     };
@@ -512,10 +546,13 @@ impl<'a> Evidence<'a> {
                     if !self.script_cfgs.is_empty() {
                         self.observe_cfgs(attr.stream());
                     }
-                    conditions.read(attr, &mut self.blocked)?;
+                    conditions.read(attr, inner, &mut self.blocked)?;
                     i = next + 1;
                 }
                 if i != start {
+                    if head == start {
+                        head = i;
+                    }
                     conditions.apply(&tokens[i..], scope, self);
                     if i == tokens.len() {
                         break;
@@ -524,15 +561,12 @@ impl<'a> Evidence<'a> {
                 match &tokens[i] {
                     TokenTree::Ident(id) => {
                         self.imports.declaration(&tokens[i..])?;
-                        if id == "fn" || id == "struct" || id == "enum" || id == "union" {
-                            pending_body = true;
-                        }
                         self.repeated
                             .entry(spelling(id))
                             .and_modify(|seen| *seen = true)
                             .or_insert(false);
                     }
-                    TokenTree::Punct(p) if p.as_char() == ';' => pending_body = false,
+                    TokenTree::Punct(p) if p.as_char() == ';' => head = i + 1,
                     TokenTree::Group(group) => {
                         if i >= 2
                             && punct(tokens.get(i - 1), '!')
@@ -540,15 +574,12 @@ impl<'a> Evidence<'a> {
                         {
                             self.invocation(&tokens[..i - 1], group)?;
                         }
-                        let body = group.delimiter() == Delimiter::Brace;
                         stack.push((
                             group.stream(),
-                            Scope {
-                                is_body: scope.is_body || pending_body,
-                            },
+                            scope.nested(&tokens[head..i], group.delimiter()),
                         ));
-                        if body {
-                            pending_body = false;
+                        if group.delimiter() == Delimiter::Brace {
+                            head = i + 1;
                         }
                     }
                     _ => {}

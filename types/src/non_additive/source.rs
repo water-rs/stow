@@ -360,6 +360,57 @@ mod tests {
     }
 
     #[test]
+    fn member_gates_can_change_the_contract_or_the_implementation() {
+        use crate::feature_sets::contains_additively;
+        let manifest = "[features]\nmode=[]\nfull=['mode']\nextra=[]";
+        for source in [
+            r#"pub trait Api { #[cfg(not(feature="mode"))] fn existing(&self); }"#,
+            r#"pub unsafe trait Api { #[cfg(feature="mode")] type Output; }"#,
+            r#"trait Api { #[cfg(feature="mode")] const REQUIRED: usize; }"#,
+            r#"pub trait Api { #[cfg(feature="mode")] fn added(&self); }"#,
+            r#"impl Api for T { #[cfg(feature="mode")] fn value(&self) -> u8 { 1 } }"#,
+            r#"#[cfg(feature="mode")] unsafe impl Api for T {}"#,
+            r#"#[cfg(feature="mode")] default unsafe impl Api for T {}"#,
+            r#"impl T { #[cfg(not(feature="mode"))] pub fn existing(&self) {} }"#,
+            r#"pub trait Api: Bound<{1}> { #[cfg(feature="mode")] type Item; }"#,
+            r#"pub struct S<const N:usize={2}> { #[cfg(feature="mode")] pub field:u8 }"#,
+            r#"pub fn f() -> [u8; {1}] { #[cfg(feature="mode")] return [1]; [0] }"#,
+            r#"pub const VALUE:u8 = { #[cfg(feature="mode")] let x=1; 0 };"#,
+            r#"#![cfg(not(feature="mode"))] fn private() {} pub fn api() {}"#,
+            r#"mod inner { #![cfg(feature="mode")] }"#,
+        ] {
+            let proof = super::non_additive_features_in_sources(manifest, &[], &[source]);
+            for key in ["mode", "full"] {
+                let selected = [key.to_owned()];
+                assert!(!contains_additively(&selected, &[], &proof), "{source}");
+                assert!(
+                    contains_additively(&selected, &selected, &proof),
+                    "{source}"
+                );
+            }
+            assert!(
+                contains_additively(&["extra".into()], &[], &proof),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn independent_exports_still_allow_additive_features() {
+        for source in [
+            r#"pub mod outer { mod inner { #[cfg(feature="mode")] pub fn added(){} } }"#,
+            r#"pub struct S; #[allow(dead_code)] impl S { #[cfg(feature="mode")] pub fn added(&self){} }"#,
+            r#"pub trait Api { fn f(&self); } #[cfg(feature="mode")] pub trait Extra {}"#,
+            r#"#![cfg_attr(not(feature="mode"), no_std)] pub fn f(){}"#,
+        ] {
+            assert!(
+                non_additive_features_in_sources("[features]\nmode=[]", &[], &[source]).is_empty(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn macro_switches_follow_the_invocation_and_dependency_alias() {
         let manifest = r#"
 [features]
