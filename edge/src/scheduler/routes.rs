@@ -2230,6 +2230,84 @@ mod eviction_tests {
 
     #[tokio::test]
     async fn retry_missing_replays_once_and_preserves_rank_and_dependency_gates() {
+        check_completion_reopened(false).await;
+    }
+
+    #[tokio::test]
+    async fn retired_local_evidence_replays_once_and_preserves_rank_and_dependency_gates() {
+        check_completion_reopened(true).await;
+    }
+
+    async fn retire_completed_evidence(
+        cell: LoadedGraph<'_>,
+        db: &DurableDb,
+        tree: &SubmissionTree,
+        task_id: &str,
+        now: i64,
+    ) -> GraphCell {
+        let leaf = tree
+            .nodes
+            .iter()
+            .find(|node| node.task_id == task_id)
+            .unwrap();
+        let evidence = crate::scheduler::graph::tests::generated_leaf_conflict(leaf);
+        let report = |base_generation, added, retired| stow_types::api::PublishedSlice {
+            target: leaf.target.clone(),
+            rustc_version: leaf.rustc_version.clone(),
+            base_generation,
+            generation: base_generation.unwrap_or(0) + 1,
+            part: 0,
+            parts: 1,
+            added,
+            retired,
+        };
+        let full = report(None, vec![evidence.clone()], Vec::new());
+        slice_reports(cell, db, vec![full], None, now)
+            .await
+            .unwrap();
+        snapshot(cell, db, now).await.unwrap();
+        let restored = wake(db).await;
+        let cold = restored.loaded().unwrap();
+        let delta = report(Some(1), Vec::new(), vec![evidence]);
+        slice_reports(cold, db, vec![delta.clone()], None, now + 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            slice_reports(cold, db, vec![delta], None, now + 1).await,
+            Err(QueueError::SliceReportConflict(_))
+        ));
+        restored
+    }
+
+    async fn retry_completed_missing(
+        cell: LoadedGraph<'_>,
+        db: &DurableDb,
+        exact: &QueueSelector,
+        now: i64,
+    ) {
+        let retry = async |selector: &QueueSelector| {
+            mutate(cell, db, MutationKind::Retry, selector, Some("ops"), now).await
+        };
+        assert_eq!(retry(exact).await.unwrap(), 0);
+        let mut selector = exact.clone();
+        selector.completed_run = std::num::NonZeroU64::new(41);
+        assert_eq!(retry(&selector).await.unwrap(), 0);
+        selector.completed_run = std::num::NonZeroU64::new(42);
+        let mut broad = selector.clone();
+        broad.task_ids.push(exact.task_ids[0].clone());
+        assert!(retry(&broad).await.is_err());
+        broad.task_ids.clear();
+        assert!(retry(&broad).await.is_err());
+        assert!(
+            mutate(cell, db, MutationKind::Cancel, &selector, None, now)
+                .await
+                .is_err()
+        );
+        assert_eq!(retry(&selector).await.unwrap(), 1);
+        assert_eq!(retry(&selector).await.unwrap(), 0);
+    }
+
+    async fn check_completion_reopened(retire_evidence: bool) {
         use stow_types::api::QueueTaskStatus;
         let db = test_db::memory_db().await.unwrap();
         let owner = wake(&db).await;
@@ -2238,7 +2316,7 @@ mod eviction_tests {
         let tree =
             SubmissionTree::from_enqueue_requests(fixture.source, &[request.replacement.unwrap()])
                 .unwrap();
-        commit_trees(cell, &db, &[tree], None, HOST_NOW_MS)
+        commit_trees(cell, &db, std::slice::from_ref(&tree), None, HOST_NOW_MS)
             .await
             .unwrap();
         let now = HOST_NOW_MS + 10_000;
@@ -2275,34 +2353,14 @@ mod eviction_tests {
             .unwrap()
             .remove(0);
         assert_eq!(before.status, QueueTaskStatus::Completed);
-        let retry = async |selector: &QueueSelector| {
-            mutate(
-                cell,
-                &db,
-                MutationKind::Retry,
-                selector,
-                Some("ops"),
-                now + 4,
-            )
-            .await
+        let restored;
+        let cell = if retire_evidence {
+            restored = retire_completed_evidence(cell, &db, &tree, &task_id, now + 3).await;
+            restored.loaded().unwrap()
+        } else {
+            retry_completed_missing(cell, &db, &exact, now + 4).await;
+            cell
         };
-        assert_eq!(retry(&exact).await.unwrap(), 0);
-        let mut selector = exact.clone();
-        selector.completed_run = std::num::NonZeroU64::new(41);
-        assert_eq!(retry(&selector).await.unwrap(), 0);
-        selector.completed_run = std::num::NonZeroU64::new(42);
-        let mut broad = selector.clone();
-        broad.task_ids.push(task_id.clone());
-        assert!(retry(&broad).await.is_err());
-        broad.task_ids.clear();
-        assert!(retry(&broad).await.is_err());
-        assert!(
-            mutate(cell, &db, MutationKind::Cancel, &selector, None, now + 4)
-                .await
-                .is_err()
-        );
-        assert_eq!(retry(&selector).await.unwrap(), 1);
-        assert_eq!(retry(&selector).await.unwrap(), 0);
         let replay = wake(&db).await;
         for graph in [cell, replay.loaded().unwrap()] {
             let after = list_tasks(graph, &db, &exact, now + 5)
