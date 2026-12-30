@@ -26,9 +26,10 @@ pub fn check_socket_dir(grant: &std::path::Path) {
 
     let dir = std::env::temp_dir();
     assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
-    let run = dir.join("workspace/run");
+    let run = dir.join("integration/workspace/stow-home/run");
     std::fs::create_dir_all(&run).unwrap();
-    let _listener = UnixListener::bind(run.join("ready.sock")).unwrap();
+    let _ready = UnixListener::bind(run.join("ready.sock")).unwrap();
+    let _daemon = UnixListener::bind(run.join("daemon.sock")).unwrap();
     let helper = run.join("helper");
     std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
     let status = std::process::Command::new(helper)
