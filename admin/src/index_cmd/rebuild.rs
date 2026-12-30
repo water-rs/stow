@@ -229,9 +229,7 @@ impl Inputs {
             .entry(id)
             .and_modify(|existing| {
                 existing.rebuild |= node.rebuild;
-                if node.explicit == ExplicitSpelling::KeysApart {
-                    existing.explicit = node.explicit;
-                }
+                existing.explicit = existing.explicit.max(node.explicit);
             })
             .or_insert(node);
     }
@@ -317,6 +315,17 @@ impl Inputs {
             }
         }
         Ok(())
+    }
+
+    // Cargo derives library spellings from --extern edges. An explicit
+    // build script can still be missing for a library with one shared key.
+    // Reattach that requirement only if the full task identity survived.
+    fn restore_resolved_spellings(&self, tree: &mut SubmissionTree) {
+        for node in &mut tree.nodes {
+            if let Some(signed) = self.0.get(&node.task_id) {
+                node.explicit_spelling = node.explicit_spelling.max(signed.explicit);
+            }
+        }
     }
 
     fn missing(&self) -> BTreeSet<String> {
@@ -737,7 +746,9 @@ fn rebuild_trees(
         }
     }
     if !tasks.is_empty() {
-        trees.push(resolve_changed(&tasks, priority)?);
+        let mut resolved = resolve_changed(&tasks, priority)?;
+        inputs.restore_resolved_spellings(&mut resolved);
+        trees.push(resolved);
     }
     for tree in &mut trees {
         if let std::borrow::Cow::Owned(updated) = tree.with_required_spellings()? {
@@ -1254,6 +1265,92 @@ mod tests {
             assert_eq!(selected.task_id, owner);
             assert_eq!(tree.nodes[selected.deps[0] as usize].task_id, leaf_id);
         }
+    }
+
+    #[test]
+    fn resolved_parent_keeps_the_missing_script_of_an_unselected_dependency() {
+        let mut library = record_to_index_row(&record("aaaa1111"));
+        library.output_instance = None;
+        let mut index = prev_index(vec![library], 9);
+        let leaf = index.row_task_id(&index.rows[0]).unwrap();
+        let mut parent = record_to_index_row(&record("bbbb2222"));
+        parent.crate_name = "parent".parse().unwrap();
+        parent.dependency_task_ids.push(leaf.clone());
+        parent.output_instance = None;
+        let root = index.row_task_id(&parent).unwrap();
+        index.rows.push(parent);
+        let mut fresh = Inputs::default();
+        fresh.add(index.clone()).unwrap();
+        let script = record("cccc3333");
+        let keys = BTreeMap::from([(
+            script.compile_key,
+            stow_types::index::TaskOutput {
+                bundle_digest: script.bundle_digest,
+                invocation: UnitInvocation::Target,
+            },
+        )]);
+        index.outputs.scripts.insert(leaf.clone(), keys.clone());
+        index.outputs.missing.insert(leaf.clone(), keys);
+        let mut signed = Inputs::default();
+        signed.add(index).unwrap();
+        for inputs in [&mut fresh, &mut signed] {
+            inputs.0.get_mut(&leaf).unwrap().rebuild = false;
+        }
+        let mut tree = fresh.tree(1).unwrap();
+        assert_eq!(tree.roots.len(), 1);
+        assert_eq!(tree.nodes[tree.roots[0] as usize].task_id, root);
+        assert!(
+            tree.nodes
+                .iter()
+                .all(|n| n.explicit_spelling == ExplicitSpelling::KeysAsNative)
+        );
+        signed.restore_resolved_spellings(&mut tree);
+        assert_eq!(tree, signed.tree(1).unwrap());
+        assert!(
+            tree.with_required_spellings()
+                .unwrap()
+                .nodes
+                .iter()
+                .all(|n| n.explicit_spelling == ExplicitSpelling::KeysApart)
+        );
+    }
+
+    #[test]
+    fn resolved_requirements_merge_by_task_id_and_never_weaken() {
+        let mut row = record_to_index_row(&record("aaaa1111"));
+        row.output_instance = None;
+        let mut index = prev_index(vec![row.clone()], 9);
+        let original = index.row_task_id(&row).unwrap();
+        let mut signed = Inputs::default();
+        signed.add(index.clone()).unwrap();
+        let mut tree = signed.tree(1).unwrap();
+        tree.nodes[0].explicit_spelling = ExplicitSpelling::KeysApart;
+        signed.restore_resolved_spellings(&mut tree);
+        assert_eq!(tree.nodes[0].explicit_spelling, ExplicitSpelling::KeysApart);
+        signed
+            .restore_spellings(BTreeSet::from([original.clone()]))
+            .unwrap();
+        let mut retained = Inputs::default();
+        retained.add(index.clone()).unwrap();
+        let mut tree = retained.tree(1).unwrap();
+        signed.restore_resolved_spellings(&mut tree);
+        assert_eq!(tree.nodes[0].explicit_spelling, ExplicitSpelling::KeysApart);
+
+        let mut dep = record_to_index_row(&record("bbbb2222"));
+        dep.crate_name = "child".parse().unwrap();
+        row.dependency_task_ids = vec![index.row_task_id(&dep).unwrap()];
+        assert_ne!(index.row_task_id(&row).unwrap(), original);
+        index.rows = vec![row, dep];
+        let mut changed = Inputs::default();
+        changed.add(index).unwrap();
+        let mut tree = changed.tree(1).unwrap();
+        assert_eq!(tree.nodes.len(), 2);
+        signed.restore_resolved_spellings(&mut tree);
+        assert!(
+            tree.nodes
+                .iter()
+                .all(|n| n.explicit_spelling == ExplicitSpelling::KeysAsNative)
+        );
     }
 
     #[test]
