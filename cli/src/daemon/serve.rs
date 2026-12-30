@@ -119,10 +119,11 @@ impl<P: Processes> Daemon<P> {
             }
             replaced
         };
-        Ok(successor.and_then(|successor| {
+        if let Some(successor) = successor {
             self.retirement.begin(successor);
-            self.retirement.reply()
-        }))
+        }
+        // Retirement can begin while we check the installed executable.
+        Ok(self.retirement.reply())
     }
 }
 
@@ -227,9 +228,23 @@ async fn serve_unix(
     lock: FileLock,
     log: &LogWriter,
 ) -> Result<()> {
-    let table = daemon.table.clone();
-    let retired = accept_loop(&listener, endpoint.watch, daemon).await?;
-    table.checkpoint_and_close().await;
+    let retired = {
+        let serving = accept_loop(&listener, &daemon);
+        tokio::pin!(serving);
+        tokio::select! {
+            retired = &mut serving => retired?,
+            gone = endpoint.watch.gone() => {
+                match gone {
+                    Ok(()) => {
+                        tracing::info!("daemon endpoint or runtime directory was removed; draining to exit");
+                        daemon.retirement.stop();
+                    }
+                    Err(error) => tracing::warn!(%error, "watching the daemon endpoint failed; stopping endpoint watch"),
+                }
+                serving.await?
+            }
+        }
+    };
     finish_unix_retirement(
         retired,
         run_dir,
@@ -325,9 +340,9 @@ async fn serve(
     }
     #[cfg(windows)]
     {
-        let table = daemon.table.clone();
-        let retired = accept_loop(listener, daemon).await?;
-        table.checkpoint_and_close().await;
+        let mut listener = listener;
+        let retired = accept_loop(&mut listener, &daemon).await?;
+        drop(listener);
         drop(lock);
         match &retired.target {
             super::retire::RetirementTarget::Successor(successor) => {
@@ -823,151 +838,135 @@ fn is_transient_accept_error(error: &std::io::Error) -> bool {
     )
 }
 
-/// Serve until a retirement has drained, and return it. On Unix the
-/// listener is the caller's, which keeps it open: connections that arrive
-/// from here on wait in its backlog for the successor. On Windows the
-/// listener ends with this call, after any client already on its spare
-/// instance has been accepted.
-///
-/// A connection holds the daemon busy from the moment it is accepted, so a
-/// drain that ends never leaves one accepted and unanswered.
-#[cfg(unix)]
-async fn accept_loop(
-    listener: &Listener,
-    endpoint_watch: super::endpoint_watch::EndpointWatch,
-    daemon: Daemon<OsProcesses>,
+/// Serve builds through the drain. Once the table starts closing its
+/// databases, the only service left is the handoff reply. In particular a
+/// wrapper must not queue a join or a cargo lookup behind that checkpoint.
+async fn accept_loop<P: Processes>(
+    #[cfg(unix)] listener: &Listener,
+    #[cfg(windows)] listener: &mut Listener,
+    daemon: &Daemon<P>,
 ) -> Result<Pending> {
     let mut connections = JoinSet::new();
     let drained = daemon
         .retirement
         .drained(&daemon.busy, daemon.settings.answer);
     tokio::pin!(drained);
-    let endpoint_gone = endpoint_watch.gone();
-    tokio::pin!(endpoint_gone);
-    let mut watch_active = true;
+    let pending = loop {
+        tokio::select! {
+            pending = &mut drained => break pending,
+            accepted = accept(listener) => {
+                let stream = accepted?;
+                let request = daemon.busy.request();
+                let peer = peer_of(owner::peer_pid(&stream));
+                connections.spawn(serve_connection(stream, peer, daemon.clone(), request));
+                reap(&mut connections);
+            }
+        }
+    };
+    // No conversation that outlasted its cut may start another request.
+    connections.shutdown().await;
+    let checkpoint = daemon.table.checkpoint_and_close();
+    tokio::pin!(checkpoint);
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let request = daemon.busy.request();
-                        let peer = peer_of(owner::peer_pid(&stream));
-                        connections.spawn(serve_connection(stream, peer, daemon.clone(), request));
-                        reap(&mut connections);
-                    }
-                    Err(error) if is_transient_accept_error(&error) => {
-                        tracing::warn!(%error, "transient error accepting daemon connection; backing off");
-                        reap(&mut connections);
-                        tokio::select! {
-                            () = tokio::time::sleep(ACCEPT_TRANSIENT_BACKOFF) => {}
-                            pending = &mut drained => return Ok(pending),
-                        }
-                    }
-                    Err(error) => {
-                        return Err(error).wrap_err("accept a daemon connection");
-                    }
+            () = &mut checkpoint => break,
+            accepted = accept(listener) => {
+                connections.spawn(answer_handoff(accepted?, pending.clone()));
+                reap(&mut connections);
+            }
+        }
+    }
+    // Stop admitting connections within the same budget as their replies.
+    // Even a continuous stream of clients racing the spare cannot extend it.
+    let finish = async {
+        // A client may have connected to the spare instance just as the
+        // checkpoint finished. Claim it before waiting for the last replies.
+        #[cfg(windows)]
+        let _claimed = loop {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            // ERROR_PIPE_BUSY means the spare already has a client.
+            const PIPE_BUSY: i32 = 231;
+            match ClientOptions::new().open(&listener.name) {
+                Ok(claimed) => break claimed,
+                Err(error) if error.raw_os_error() == Some(PIPE_BUSY) => {
+                    connections.spawn(answer_handoff(accept(listener).await?, pending.clone()));
+                    reap(&mut connections);
+                }
+                Err(error) => {
+                    return Err(error).wrap_err_with(|| {
+                        format!("claim the daemon pipe {}", listener.name.display())
+                    });
                 }
             }
-            gone = &mut endpoint_gone, if watch_active => {
-                watch_active = false;
-                match gone {
-                    Ok(()) => {
-                        tracing::info!(
-                            "daemon endpoint or runtime directory was removed; draining to exit"
-                        );
-                        daemon.retirement.stop();
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "watching the daemon endpoint failed; stopping endpoint watch"
-                        );
-                    }
-                }
+        };
+        // On Unix later clients wait in the inherited listener's backlog.
+        // Those already accepted must get their answer before we drop the set.
+        while let Some(result) = connections.join_next().await {
+            report_connection(result);
+        }
+        Ok::<(), stow_types::error::Error>(())
+    };
+    if let Ok(result) = tokio::time::timeout(daemon.settings.answer, finish).await {
+        result?;
+    } else {
+        tracing::warn!("a client outlasted the handoff answer bound");
+    }
+    Ok(pending)
+}
+
+#[cfg(unix)]
+async fn accept(listener: &Listener) -> Result<tokio::net::UnixStream> {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return Ok(stream),
+            Err(error) if is_transient_accept_error(&error) => {
+                tracing::warn!(%error, "transient error accepting daemon connection; backing off");
+                tokio::time::sleep(ACCEPT_TRANSIENT_BACKOFF).await;
             }
-            pending = &mut drained => return Ok(pending),
+            Err(error) => return Err(error).wrap_err("accept a daemon connection"),
         }
     }
 }
 
-/// Serve until a retirement has drained, and return it. The listener and
-/// the connections end with this call, which frees the pipe for the
-/// successor.
 #[cfg(windows)]
-async fn accept_loop(mut listener: Listener, daemon: Daemon<OsProcesses>) -> Result<Pending> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    /// `ERROR_PIPE_BUSY`: the instance already has a client on it.
-    const PIPE_BUSY: i32 = 231;
-    let mut connections = JoinSet::new();
-    let drained = daemon
-        .retirement
-        .drained(&daemon.busy, daemon.settings.answer);
-    tokio::pin!(drained);
-    loop {
-        tokio::select! {
-            connected = listener.server.connect() => {
-                connected.wrap_err("accept a daemon connection")?;
-                admit(&mut listener, &daemon, &mut connections)?;
-            }
-            pending = &mut drained => {
-                // A client can already have connected to the spare
-                // instance, which dropping it would hang up unanswered.
-                // Opening it as a client claims it: success means no
-                // client holds it, and busy means one does, which is
-                // served like any other. Returning drops the connections
-                // still being served, so the ones admitted here are
-                // answered first, with the claim held so no other arrives.
-                loop {
-                    match ClientOptions::new().open(&listener.name) {
-                        Ok(_claimed) => {
-                            if tokio::time::timeout(daemon.settings.answer, daemon.busy.settled())
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!(
-                                    "a request admitted as the drain ended outlasted its answer bound"
-                                );
-                            }
-                            return Ok(pending);
-                        }
-                        Err(error) if error.raw_os_error() == Some(PIPE_BUSY) => {
-                            listener
-                                .server
-                                .connect()
-                                .await
-                                .wrap_err("accept a daemon connection")?;
-                            admit(&mut listener, &daemon, &mut connections)?;
-                        }
-                        Err(error) => {
-                            return Err(error).wrap_err_with(|| {
-                                format!("claim the daemon pipe {}", listener.name.display())
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Serve the client connected to the listener's instance: hold the daemon
-/// busy for it, replace the instance, and spawn its connection.
-#[cfg(windows)]
-fn admit(
+async fn accept(
     listener: &mut Listener,
-    daemon: &Daemon<OsProcesses>,
-    connections: &mut JoinSet<Result<()>>,
-) -> Result<()> {
-    let request = daemon.busy.request();
-    // The next instance exists before the connected one is served, so the
-    // name never has a moment with none to connect to.
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    listener
+        .server
+        .connect()
+        .await
+        .wrap_err("accept a daemon connection")?;
+    // Keep a pipe instance available while serving the connected one.
     let next = super::windows::create_server(&listener.name, false)
         .wrap_err("create the next daemon pipe instance")?;
-    let connected = std::mem::replace(&mut listener.server, next);
-    let peer = peer_of(owner::peer_pid(&connected));
-    connections.spawn(serve_connection(connected, peer, daemon.clone(), request));
-    reap(connections);
-    Ok(())
+    Ok(std::mem::replace(&mut listener.server, next))
+}
+
+/// A connection accepted after the drain has no access to the session
+/// table. Consume the pipelined request so even a large write can finish.
+async fn answer_handoff<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    mut stream: S,
+    pending: Pending,
+) -> Result<()> {
+    let Some(first) = read_frame_async(&mut stream).await? else {
+        return Ok(());
+    };
+    match greet(&first) {
+        Greeting::Refused { stamp, reason } => {
+            write_core_async(&mut stream, stamp, &Response::Rejected { reason }).await
+        }
+        Greeting::Newer(_) => write_core_async(&mut stream, PROTOCOL, &pending.reply()).await,
+        Greeting::Admitted(_, at) => {
+            let Some(frame) = read_frame_async(&mut stream).await? else {
+                return Ok(());
+            };
+            if !at.admits(frame.protocol) {
+                return reject(&mut stream, at, foreign_stamp(at, frame.protocol)).await;
+            }
+            write_frame_async(&mut stream, at, &pending.reply()).await
+        }
+    }
 }
 
 /// The process on the other end of a connection, when the platform says.
@@ -981,11 +980,15 @@ fn peer_of(peer: std::io::Result<u32>) -> Option<u32> {
 /// Log the connections that have finished.
 fn reap(connections: &mut JoinSet<Result<()>>) {
     while let Some(joined) = connections.try_join_next() {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "daemon connection failed"),
-            Err(error) => tracing::error!(%error, "daemon connection task panicked"),
-        }
+        report_connection(joined);
+    }
+}
+
+fn report_connection(joined: std::result::Result<Result<()>, tokio::task::JoinError>) {
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "daemon connection failed"),
+        Err(error) => tracing::error!(%error, "daemon connection task panicked"),
     }
 }
 
@@ -1137,6 +1140,9 @@ where
 {
     let mut request = Some(request);
     while let Some(frame) = read_frame_async(&mut stream).await? {
+        // The accept path holds the first frame. Later ones on this
+        // connection must also finish before a handoff.
+        let request = request.take().unwrap_or_else(|| daemon.busy.request());
         if !at.admits(frame.protocol) {
             return reject(&mut stream, at, foreign_stamp(at, frame.protocol)).await;
         }
@@ -1154,20 +1160,14 @@ where
                     Err(reason) => return reject(&mut stream, at, reason).await,
                 };
                 write_frame_async(&mut stream, at, &answer).await?;
-                request = None;
             }
             Ok(ControlRequest::Retire { executable }) => {
                 let successor = match successor_of(&executable) {
                     Ok(successor) => successor,
                     Err(reason) => return reject(&mut stream, at, reason).await,
                 };
-                daemon.retirement.begin(successor);
-                let retiring = daemon
-                    .retirement
-                    .reply()
-                    .expect("a daemon that began retiring is retiring");
+                let retiring = daemon.retirement.begin(successor).reply();
                 write_frame_async(&mut stream, at, &retiring).await?;
-                request = None;
             }
             Ok(ControlRequest::OpenSession(facts)) => {
                 match daemon.give_way(client).await {
@@ -1178,7 +1178,7 @@ where
                     Err(reason) => return reject(&mut stream, at, reason).await,
                 }
                 let driver = daemon.busy.driver();
-                drop(request.take());
+                drop(request);
                 return serve_session(stream, daemon, at, *facts, driver).await;
             }
             Ok(ControlRequest::EndSession) => {
@@ -1190,9 +1190,12 @@ where
                 .await;
             }
             Ok(ControlRequest::Stop) => {
-                daemon.retirement.stop();
-                write_frame_async(&mut stream, at, &Response::Stopped).await?;
-                request = None;
+                let pending = daemon.retirement.stop();
+                let answer = match pending.target {
+                    super::retire::RetirementTarget::Successor(_) => pending.reply(),
+                    super::retire::RetirementTarget::Exit => Response::Stopped,
+                };
+                write_frame_async(&mut stream, at, &answer).await?;
             }
             Err(error) => return reject(&mut stream, at, error.to_string()).await,
         }
@@ -2206,14 +2209,17 @@ mod tests {
         Hello::new(role, std::path::Path::new("/stow"))
     }
 
-    async fn send<T: serde::Serialize + Sync>(stream: &mut DuplexStream, message: &T) {
+    async fn send<T: serde::Serialize + Sync>(
+        stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+        message: &T,
+    ) {
         stream
             .write_all(&encode(message).expect("encode"))
             .await
             .expect("write");
     }
 
-    async fn receive(stream: &mut DuplexStream) -> Response {
+    async fn receive(stream: &mut (impl tokio::io::AsyncRead + Unpin + Send)) -> Response {
         read_frame_async(stream)
             .await
             .expect("read")
@@ -2556,6 +2562,117 @@ mod tests {
         )
         .await;
         receive(&mut client).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_answers_until_the_last_catalog_closes() {
+        use tokio::net::{UnixListener, UnixStream};
+
+        let root = tempfile::tempdir().expect("private cache");
+        let path = root.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).expect("listen");
+        let mut daemon = daemon(root.path());
+        daemon.settings.answer = Duration::from_secs(2);
+        let env = SessionEnv::for_tests([
+            ("HOME", root.path().as_os_str()),
+            ("STOW_CACHE_DIR", root.path().as_os_str()),
+        ]);
+        let mut config =
+            crate::config::StowConfig::load_in(&env, crate::state_db::StateDb::default())
+                .expect("config");
+        daemon
+            .table
+            .handles_for(config.cache_dir.clone())
+            .await
+            .install(&mut config);
+        let reader = config.state_db_read_pool().await.expect("reader");
+        let writer = config.state_db_pool().await.expect("writer");
+        let held = reader.acquire().await.expect("hold the checkpoint");
+        let serving = tokio::spawn(async move { super::accept_loop(&listener, &daemon).await });
+        let toolchain = BuildToolchain::for_tests().await;
+        let probe = WrapperRequest::Plan(Plan::new(
+            toolchain.rustc().as_os_str(),
+            &[OsString::from("-vV")],
+            InvocationEnv::for_tests(),
+        ));
+        let connect = || UnixStream::connect(&path);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut first = connect().await.expect("initial connection");
+            send(&mut first, &hello(Role::Control)).await;
+            send(&mut first, &ControlRequest::Status).await;
+            assert!(matches!(receive(&mut first).await, Response::Status { .. }));
+            send(
+                &mut first,
+                &ControlRequest::Retire {
+                    executable: executable(),
+                },
+            )
+            .await;
+            assert!(matches!(
+                receive(&mut first).await,
+                Response::Retiring { .. }
+            ));
+            reader.close_event().await;
+            assert!(!writer.is_closed());
+
+            // Leave a request half written across the end of the checkpoint.
+            let mut last = connect().await.expect("last control");
+            send(&mut last, &hello(Role::Control)).await;
+            let mut status = connect().await.expect("status");
+            send(&mut status, &hello(Role::Control)).await;
+            send(&mut status, &ControlRequest::Status).await;
+            assert!(matches!(
+                receive(&mut status).await,
+                Response::Retiring { .. }
+            ));
+            for session in [
+                SessionRef::Id(SessionId::mint()),
+                SessionRef::Cargo {
+                    cargo: None,
+                    rust_log: None,
+                },
+            ] {
+                let mut wrapper = connect().await.expect("wrapper");
+                send(&mut wrapper, &hello(Role::Wrapper { session })).await;
+                send(&mut wrapper, &probe).await;
+                assert!(matches!(
+                    receive(&mut wrapper).await,
+                    Response::Retiring { .. }
+                ));
+            }
+            assert!(!serving.is_finished());
+            drop(held);
+            writer.close_event().await;
+            send(&mut last, &ControlRequest::Status).await;
+            assert!(matches!(
+                receive(&mut last).await,
+                Response::Retiring { .. }
+            ));
+            let pending = serving.await.expect("listener task").expect("handoff");
+            assert_eq!(
+                pending.target,
+                crate::daemon::retire::RetirementTarget::Successor(
+                    std::env::current_exe().unwrap()
+                )
+            );
+        })
+        .await
+        .expect("the checkpoint must not stall the listener");
+    }
+
+    #[tokio::test]
+    async fn stop_must_not_acknowledge_an_upgrade_as_an_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = daemon(root.path());
+        retire(&daemon).await;
+        let (mut client, _task) = connect(&daemon);
+        send(&mut client, &hello(Role::Control)).await;
+        send(&mut client, &ControlRequest::Stop).await;
+        assert!(matches!(
+            receive(&mut client).await,
+            Response::Retiring { .. }
+        ));
     }
 
     #[tokio::test]

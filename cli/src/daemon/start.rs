@@ -155,10 +155,8 @@ enum Reply {
 /// stow.
 #[derive(Debug)]
 pub struct Succession {
-    /// What the successor is given after the drain ends: to start, and to
-    /// answer.
-    after_drain: Duration,
-    exe: PathBuf,
+    pub(super) settings: Settings,
+    pub(super) exe: PathBuf,
     first: Option<(Instant, Instant)>,
     until: Option<Duration>,
     pause: Duration,
@@ -169,7 +167,7 @@ impl Succession {
     #[must_use]
     pub fn new(settings: Settings, exe: &Path) -> Self {
         Self {
-            after_drain: settings.start + settings.answer,
+            settings,
             exe: exe.to_owned(),
             first: None,
             until: None,
@@ -190,9 +188,12 @@ impl Succession {
         stow_version: &str,
         until: Duration,
     ) -> Result<Duration> {
-        let (began, deadline) = *self
-            .first
-            .get_or_insert_with(|| (now, now + until + self.after_drain));
+        let (_, deadline) = *self.first.get_or_insert_with(|| {
+            (
+                now,
+                now + until + self.settings.start + self.settings.answer,
+            )
+        });
         // A drain that begins later than another's ends is a daemon
         // that took over and gave way again.
         let renewed = self.until.is_some_and(|before| until > before);
@@ -209,15 +210,46 @@ impl Succession {
                 }
             ));
         }
-        if now >= deadline {
-            return Err(stow_types::stow_error!(
-                "the stow daemon (stow {stow_version}) did not hand over to its successor within {} s of its first answer that it is retiring",
-                (now - began).as_secs()
-            ));
-        }
+        self.limits(now)?;
         let pause = self.pause;
         self.pause = (pause * 2).min(LONGEST_RECONNECT_PAUSE);
         Ok(pause.min(deadline - now))
+    }
+
+    /// The first retirement reply also bounds later status exchanges, even
+    /// if starting a replacement is necessary between requests.
+    pub fn limits(&self, now: Instant) -> Result<Settings> {
+        let Some((began, deadline)) = self.first else {
+            return Ok(self.settings);
+        };
+        if now >= deadline {
+            return Err(stow_types::stow_error!(
+                "the stow daemon did not hand over to its successor within {} s of its first answer that it is retiring",
+                (deadline - began).as_secs()
+            ));
+        }
+        let left = deadline - now;
+        Ok(Settings {
+            start: self.settings.start.min(left),
+            answer: self.settings.answer.min(left),
+            ..self.settings
+        })
+    }
+
+    pub(super) const fn replaying(&self) -> bool {
+        self.first.is_some()
+    }
+
+    /// A later request can meet a different replacement. Only the first
+    /// response to the replay is still waiting for this handoff.
+    pub(super) const fn served(&mut self) {
+        self.first = None;
+        self.until = None;
+        self.pause = FIRST_RECONNECT_PAUSE;
+    }
+
+    pub fn status(&mut self) -> Result<StatusReply> {
+        status_of_with(self, Started::begin)
     }
 }
 
@@ -288,7 +320,7 @@ pub fn describe_daemon(log: &Path) -> String {
 /// The daemon cannot be started or does not answer, refuses this stow, or
 /// does not hand over within the bound ([`Succession`]).
 pub fn status_of(exe: &Path, settings: Settings) -> Result<StatusReply> {
-    status_of_with(exe, settings, Started::begin)
+    Succession::new(settings, exe).status()
 }
 
 /// Reach the daemon on Windows by spawning it directly via [`Detached`]
@@ -301,18 +333,19 @@ pub fn status_of(exe: &Path, settings: Settings) -> Result<StatusReply> {
 /// does not hand over within the bound ([`Succession`]).
 #[cfg(windows)]
 pub fn status_of_direct(exe: &Path, settings: Settings) -> Result<StatusReply> {
-    status_of_with(exe, settings, Started::begin_detached)
+    status_of_with(&mut Succession::new(settings, exe), Started::begin_detached)
 }
 
 fn status_of_with(
-    exe: &Path,
-    settings: Settings,
+    succession: &mut Succession,
     begin: fn(&Path, &RunDir, &ReadyListener) -> Result<Started>,
 ) -> Result<StatusReply> {
-    let mut succession = Succession::new(settings, exe);
     let mut ended = None;
     loop {
-        match connect_or_start_with(exe, settings, begin)?.status_once()? {
+        let settings = succession.limits(Instant::now())?;
+        let reply = connect_or_start_with(succession, begin)?.status_once()?;
+        succession.limits(Instant::now())?;
+        match reply {
             Reply::Status(status) => return Ok(status),
             Reply::TooOld {
                 protocol,
@@ -343,17 +376,16 @@ pub fn stop_if_running(exe: &Path, settings: Settings) -> Result<bool> {
     };
     let endpoint = run_dir.endpoint();
     let lock_path = run_dir.daemon_lock();
-    let mut waited_for_retire = false;
-    // The daemon's own retirement drain can wait up to `drain + answer` before
-    // `accept_loop` returns, and then checkpoints SQLite and unmounts FUSE
-    // before dropping `daemon.lock`; carry one extra `answer` of teardown
-    // headroom so a cut build never causes a false lock-release timeout.
+    let mut succession = Succession::new(settings, exe);
+    // The drain can wait up to `drain + answer`. Allow a further answer
+    // for checkpointing and releasing the lock after the last build.
     let release_bound = settings.drain + settings.answer * 2;
     loop {
+        let settings = succession.limits(Instant::now())?;
         match try_connect(&endpoint, settings.answer)? {
             Attempt::Down => {
                 return wait_for_daemon_lock_release(&lock_path, release_bound)
-                    .map(|()| waited_for_retire);
+                    .map(|()| succession.first.is_some());
             }
             Attempt::Connected(stream) => {
                 #[cfg(unix)]
@@ -371,13 +403,12 @@ pub fn stop_if_running(exe: &Path, settings: Settings) -> Result<bool> {
                         wait_for_daemon_lock_release(&lock_path, release_bound)?;
                         return Ok(true);
                     }
-                    StopOutcome::Retiring { until } => {
-                        waited_for_retire = true;
-                        std::thread::sleep(
-                            until
-                                .min(LONGEST_RECONNECT_PAUSE)
-                                .max(FIRST_RECONNECT_PAUSE),
-                        );
+                    StopOutcome::Retiring {
+                        stow_version,
+                        until,
+                    } => {
+                        let pause = succession.retiring(Instant::now(), &stow_version, until)?;
+                        std::thread::sleep(pause);
                     }
                     StopOutcome::Unsupported { pid } => {
                         let pid = pid
@@ -399,8 +430,13 @@ pub fn stop_if_running(exe: &Path, settings: Settings) -> Result<bool> {
 
 enum StopOutcome {
     Draining,
-    Retiring { until: Duration },
-    Unsupported { pid: Option<u32> },
+    Retiring {
+        stow_version: String,
+        until: Duration,
+    },
+    Unsupported {
+        pid: Option<u32>,
+    },
 }
 
 fn send_stop<S: Read + Write>(mut stream: S, exe: &Path) -> Result<StopOutcome> {
@@ -413,7 +449,11 @@ fn send_stop<S: Read + Write>(mut stream: S, exe: &Path) -> Result<StopOutcome> 
     let frame = protocol::read_frame(&mut stream)?;
     match protocol::read_response(&frame)? {
         Response::Stopped => Ok(StopOutcome::Draining),
-        Response::Retiring { until_millis, .. } => Ok(StopOutcome::Retiring {
+        Response::Retiring {
+            stow_version,
+            until_millis,
+        } => Ok(StopOutcome::Retiring {
+            stow_version,
             until: Duration::from_millis(until_millis),
         }),
         Response::Rejected { .. } if frame.protocol < 5 => {
@@ -429,31 +469,29 @@ fn send_stop<S: Read + Write>(mut stream: S, exe: &Path) -> Result<StopOutcome> 
 }
 
 fn wait_for_daemon_lock_release(lock_path: &Path, bound: Duration) -> Result<()> {
-    if !lock_path.exists() {
+    if !lock_path
+        .try_exists()
+        .wrap_err_with(|| format!("stat {}", lock_path.display()))?
+    {
         return Ok(());
     }
+    lock_within(lock_path, bound).map(drop)
+}
+
+fn lock_within(lock_path: &Path, bound: Duration) -> Result<FileLock> {
     let deadline = Instant::now() + bound;
     let mut pause = FIRST_RECONNECT_PAUSE;
     loop {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .wrap_err_with(|| format!("open {}", lock_path.display()))?;
-        if let Some(lock) = FileLock::try_exclusive(file)
+        if let Some(lock) = FileLock::try_exclusive(open_lock(lock_path)?)
             .wrap_err_with(|| format!("lock {}", lock_path.display()))?
         {
-            drop(lock);
-            return Ok(());
+            return Ok(lock);
         }
         let now = Instant::now();
         if now >= deadline {
             return Err(stow_types::stow_error!(
-                "the stow daemon did not release {} within {} s",
+                "could not acquire {} within {bound:?}",
                 lock_path.display(),
-                bound.as_secs()
             ));
         }
         std::thread::sleep(pause.min(deadline - now));
@@ -565,12 +603,20 @@ pub fn with_deadline<T: Send + 'static>(
         .wrap_err("spawn the daemon exchange thread")?;
     receiver
         .recv_timeout(bound)
-        .map_err(|_| stow_types::stow_error!("no answer within {} s", bound.as_secs()))?
+        .map_err(|_| stow_types::stow_error!("no answer within {} s", bound.as_secs_f64()))?
 }
 
 enum Attempt {
     Connected(Stream),
     Down,
+}
+
+#[cfg(unix)]
+pub(super) fn bound_stream(stream: &SyncStream, answer: Duration) -> Result<()> {
+    stream
+        .set_read_timeout(Some(answer))
+        .and_then(|()| stream.set_write_timeout(Some(answer)))
+        .wrap_err("bound the daemon connection")
 }
 
 /// Connect once. A missing endpoint or a refused connection means the
@@ -580,10 +626,7 @@ fn try_connect(endpoint: &Path, answer: Duration) -> Result<Attempt> {
     use std::io::ErrorKind;
     match Stream::connect(endpoint) {
         Ok(stream) => {
-            stream
-                .set_read_timeout(Some(answer))
-                .and_then(|()| stream.set_write_timeout(Some(answer)))
-                .wrap_err("bound the daemon connection")?;
+            bound_stream(&stream, answer)?;
             Ok(Attempt::Connected(stream))
         }
         Err(error)
@@ -631,14 +674,15 @@ fn try_connect(endpoint: &Path, answer: Duration) -> Result<Attempt> {
 /// # Errors
 ///
 /// The daemon cannot be started, does not answer, or refuses this stow.
-pub fn connect_sync(exe: &Path, settings: Settings) -> Result<SyncStream> {
+pub fn connect_sync(succession: &mut Succession) -> Result<SyncStream> {
     let run_dir = RunDir::prepare(RunDir::locate()?)?;
     let endpoint = run_dir.endpoint();
+    let settings = succession.limits(Instant::now())?;
     if let Attempt::Connected(stream) = try_connect(&endpoint, settings.answer)? {
         return Ok(stream);
     }
-    status_of(exe, settings)?;
-    match try_connect(&endpoint, settings.answer)? {
+    succession.status()?;
+    match try_connect(&endpoint, succession.limits(Instant::now())?.answer)? {
         Attempt::Connected(stream) => Ok(stream),
         Attempt::Down => Err(stow_types::stow_error!(
             "the stow daemon answered a status request but nothing listens at {}",
@@ -657,34 +701,45 @@ pub fn connect_sync(exe: &Path, settings: Settings) -> Result<SyncStream> {
 /// The daemon cannot be started, does not report ready within
 /// [`Settings::start`], or does not accept the connection.
 fn connect_or_start_with(
-    exe: &Path,
-    settings: Settings,
+    succession: &Succession,
     begin: fn(&Path, &RunDir, &ReadyListener) -> Result<Started>,
 ) -> Result<Connection> {
     let run_dir = RunDir::prepare(RunDir::locate()?)?;
     let endpoint = run_dir.endpoint();
-    let connected = |stream| Connection {
+    let connected = |stream, answer| Connection {
         stream,
-        answer: settings.answer,
+        answer,
         log: run_dir.log(),
-        exe: exe.to_owned(),
+        exe: succession.exe.clone(),
     };
-    if let Attempt::Connected(stream) = try_connect(&endpoint, settings.answer)? {
-        return Ok(connected(stream));
+    let connect = || -> Result<Option<Connection>> {
+        let answer = succession.limits(Instant::now())?.answer;
+        match try_connect(&endpoint, answer)? {
+            Attempt::Connected(stream) => Ok(Some(connected(stream, answer))),
+            Attempt::Down => Ok(None),
+        }
+    };
+    if let Some(connection) = connect()? {
+        return Ok(connection);
     }
     // One client starts the daemon at a time; the rest wait here and find
-    // it running when they get the lock.
-    let start_lock =
-        FileLock::exclusive(open_lock(&run_dir.start_lock())?).wrap_err("lock the daemon start")?;
-    if let Attempt::Connected(stream) = try_connect(&endpoint, settings.answer)? {
-        return Ok(connected(stream));
-    }
+    // it running when they get the lock. Contention counts against startup.
     let started = Instant::now();
+    let settings = succession.limits(started)?;
+    let start_lock = lock_within(&run_dir.start_lock(), settings.start)?;
+    if let Some(connection) = connect()? {
+        return Ok(connection);
+    }
+    if started.elapsed() >= settings.start {
+        return Err(stow_types::stow_error!(
+            "the start bound elapsed waiting for another stow to start the daemon"
+        ));
+    }
     let listener = ReadyListener::bind(&run_dir)?;
-    let mut child = begin(exe, &run_dir, &listener)?;
+    let mut child = begin(&succession.exe, &run_dir, &listener)?;
     let log = run_dir.log();
     let notification = listener.wait(
-        settings.start,
+        settings.start.saturating_sub(started.elapsed()),
         || child.check(&log),
         || Started::serving(&endpoint, settings.answer),
     );
@@ -701,41 +756,43 @@ fn connect_or_start_with(
             )));
         }
     };
-    let stream = match notification {
-        Notification::Ready => match try_connect(&endpoint, settings.answer)? {
-            Attempt::Connected(stream) => stream,
-            Attempt::Down => {
-                return Err(stow_types::stow_error!(
-                    "the stow daemon reported ready but nothing listens at {}",
-                    endpoint.display()
-                ));
-            }
-        },
+    let connection = match notification {
+        Notification::Ready => connect()?.ok_or_else(|| {
+            stow_types::stow_error!(
+                "the stow daemon reported ready but nothing listens at {}",
+                endpoint.display()
+            )
+        })?,
         Notification::LockHeld => {
             // The daemon this path spawned found another one holding the
             // lock and exits; reap it, and wait for the holder to listen.
             child.reap();
-            reconnect(&endpoint, settings, started)?
+            reconnect(connect, &endpoint, settings.start, started)?
         }
     };
     drop(start_lock);
-    Ok(connected(stream))
+    Ok(connection)
 }
 
 /// Connect to a daemon that holds the lock but is not listening yet,
 /// backing off until the start bound, counted from `started`, runs out.
-fn reconnect(endpoint: &Path, settings: Settings, started: Instant) -> Result<Stream> {
-    let deadline = started + settings.start;
+fn reconnect(
+    connect: impl Fn() -> Result<Option<Connection>>,
+    endpoint: &Path,
+    bound: Duration,
+    started: Instant,
+) -> Result<Connection> {
+    let deadline = started + bound;
     let mut pause = FIRST_RECONNECT_PAUSE;
     loop {
-        if let Attempt::Connected(stream) = try_connect(endpoint, settings.answer)? {
-            return Ok(stream);
+        if let Some(connection) = connect()? {
+            return Ok(connection);
         }
         if Instant::now() + pause > deadline {
             return Err(stow_types::stow_error!(
                 "another stow daemon holds the lock but does not listen at {} within {} s",
                 endpoint.display(),
-                settings.start.as_secs()
+                bound.as_secs()
             ));
         }
         std::thread::sleep(pause);
@@ -1016,6 +1073,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_starter_cannot_hold_the_next_client_indefinitely() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start.lock");
+        let held = super::lock_within(&path, Duration::ZERO).unwrap();
+        let error = super::lock_within(&path, super::FIRST_RECONNECT_PAUSE).unwrap_err();
+        assert!(error.to_string().contains("start.lock"), "{error}");
+        drop(held);
+        super::lock_within(&path, Duration::ZERO).expect("the starter released its lock");
+    }
+
+    #[test]
     fn replays_back_off_from_the_first_pause_to_the_longest() {
         let (mut succession, now) = (succession(), Instant::now());
         let pauses: Vec<Duration> = (0..8)
@@ -1054,6 +1122,20 @@ mod tests {
             )
             .expect_err("the bound ran out");
         assert!(error.to_string().contains("did not hand over"), "{error}");
+    }
+
+    #[test]
+    fn a_retire_reply_bounds_reconnection_before_the_first_status() {
+        let (mut succession, now) = (succession(), Instant::now());
+        assert_eq!(succession.limits(now).unwrap(), settings());
+        succession
+            .retiring(now, "0.1.0", Duration::from_secs(1))
+            .unwrap();
+        let last = now + Duration::from_secs(10);
+        let limits = succession.limits(last).expect("one second left");
+        assert_eq!(limits.start, Duration::from_secs(1));
+        assert_eq!(limits.answer, Duration::from_secs(1));
+        assert!(succession.limits(last + Duration::from_secs(1)).is_err());
     }
 
     #[test]

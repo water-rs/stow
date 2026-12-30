@@ -20,7 +20,7 @@ use super::protocol::{
 };
 use super::relay::{RELAY_METHOD, RelayBody, RelayCall, mint_connection_id};
 use super::session::{SessionEnd, SessionFacts, SessionId};
-use super::start::{Succession, SyncStream, connect_sync, describe_daemon, end_too_old, status_of};
+use super::start::{Succession, SyncStream, connect_sync, describe_daemon, end_too_old};
 use super::{RunDir, Settings};
 use crate::daemon::session::handler::CONNECTION_DRAIN_BUDGET;
 use crate::daemon::session::os_bytes;
@@ -104,9 +104,16 @@ impl SessionLink {
 /// Connect once. A missing endpoint or a refused connection means the
 /// daemon is down: `None`.
 #[cfg(unix)]
-async fn try_open(endpoint: &Path, _answer: Duration) -> Result<Option<Stream>> {
+async fn try_open(endpoint: &Path, answer: Duration) -> Result<Option<Stream>> {
     use std::io::ErrorKind;
-    match Stream::connect(endpoint).await {
+    match tokio::time::timeout(answer, Stream::connect(endpoint))
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "connect to the stow daemon at {} within {answer:?}",
+                endpoint.display()
+            )
+        })? {
         Ok(stream) => Ok(Some(stream)),
         Err(error)
             if matches!(
@@ -154,6 +161,27 @@ async fn run_dir() -> Result<RunDir> {
     smol::unblock(|| RunDir::prepare(RunDir::locate()?)).await
 }
 
+/// A connected daemon can stop reading before the whole request fits in
+/// the socket. The answer bound covers both directions of the exchange.
+async fn control_reply<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: &mut S,
+    bytes: &[u8],
+    answer: Duration,
+) -> Result<Frame> {
+    tokio::time::timeout(answer, async {
+        stream
+            .write_all(bytes)
+            .await
+            .wrap_err("send the control request")?;
+        stream.flush().await.wrap_err("flush the control request")?;
+        read_frame_async(stream).await?.ok_or_else(|| {
+            stow_types::stow_error!("the daemon closed the connection without answering")
+        })
+    })
+    .await
+    .map_err(|_| stow_types::stow_error!("no answer within {answer:?}"))?
+}
+
 /// Reach the daemon and connect, starting it when it is down: a live
 /// daemon is one connect, and only a down one pays the start path.
 ///
@@ -166,7 +194,8 @@ pub async fn connect(exe: PathBuf, settings: Settings) -> Result<Stream> {
     if let Some(stream) = try_open(&run_dir.endpoint(), settings.answer).await? {
         return Ok(stream);
     }
-    connect_starting(exe, settings).await
+    let (stream, _) = connect_starting(Succession::new(settings, &exe)).await?;
+    Ok(stream)
 }
 
 /// Reach the daemon through the start path — which verifies it answers and
@@ -175,17 +204,19 @@ pub async fn connect(exe: PathBuf, settings: Settings) -> Result<Stream> {
 /// # Errors
 ///
 /// The daemon cannot be started, does not answer, or refuses this stow.
-pub async fn connect_starting(exe: PathBuf, settings: Settings) -> Result<Stream> {
+async fn connect_starting(mut succession: Succession) -> Result<(Stream, Succession)> {
     let run_dir = run_dir().await?;
-    smol::unblock(move || status_of(&exe, settings)).await?;
-    try_open(&run_dir.endpoint(), settings.answer)
+    let succession = smol::unblock(move || succession.status().map(|_| succession)).await?;
+    let settings = succession.limits(std::time::Instant::now())?;
+    let stream = try_open(&run_dir.endpoint(), settings.answer)
         .await?
         .ok_or_else(|| {
             stow_types::stow_error!(
                 "the stow daemon answered a status request but nothing listens at {}",
                 run_dir.endpoint().display()
             )
-        })
+        })?;
+    Ok((stream, succession))
 }
 
 /// A daemon that gave way to the stow installed at its successor's path.
@@ -225,19 +256,14 @@ pub async fn retire_onto(exe: &Path) -> Result<Option<Restarted>> {
             exe.display()
         )
     };
-    stream.write_all(&bytes).await.wrap_err_with(describe)?;
-    stream.flush().await.wrap_err_with(describe)?;
-    let frame = tokio::time::timeout(settings.answer, read_frame_async(&mut stream))
+    let frame = control_reply(&mut stream, &bytes, settings.answer)
         .await
-        .map_err(|_| stow_types::stow_error!("no answer within {} s", settings.answer.as_secs()))
-        .and_then(|read| read)
-        .wrap_err_with(describe)?
-        .ok_or_else(|| {
-            stow_types::stow_error!("the daemon closed the connection without answering")
-        })
         .wrap_err_with(describe)?;
-    let left = match read_response(&frame)? {
-        Response::Retiring { stow_version, .. } => stow_version,
+    let (left, until) = match read_response(&frame)? {
+        Response::Retiring {
+            stow_version,
+            until_millis,
+        } => (stow_version, Duration::from_millis(until_millis)),
         Response::Rejected { reason } => {
             return Err(stow_types::stow_error!(
                 "the stow daemon ({}) refused to retire onto {}: {reason}",
@@ -252,10 +278,12 @@ pub async fn retire_onto(exe: &Path) -> Result<Option<Restarted>> {
             ));
         }
     };
-    // The status client replays through the daemon's drain and its
-    // successor's start.
-    let exe = exe.to_owned();
-    let status = smol::unblock(move || status_of(&exe, settings)).await?;
+    drop(stream);
+    // The Retire reply starts the same clock as any subsequent Status.
+    let mut succession = Succession::new(settings, exe);
+    let pause = succession.retiring(std::time::Instant::now(), &left, until)?;
+    tokio::time::sleep(pause).await;
+    let status = smol::unblock(move || succession.status()).await?;
     Ok(Some(Restarted {
         left,
         now: status.stow_version,
@@ -617,32 +645,40 @@ pub enum WriteOutcome {
     PeerRespondedOrClosed(String),
 }
 
+/// The first reply to a replay is bounded by the handoff as well as
+/// the per-frame idle timeout. Progress starts a normal idle interval.
+#[derive(Clone, Copy)]
+pub struct ReplyWait<'a> {
+    answer: Duration,
+    handoff: Option<&'a Succession>,
+}
+
+impl ReplyWait<'_> {
+    fn remaining(&self) -> std::result::Result<Duration, String> {
+        self.handoff.map_or(Ok(self.answer), |succession| {
+            succession
+                .limits(std::time::Instant::now())
+                .map(|settings| settings.answer)
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+}
+
 /// Blocking transport used by [`SyncWrapperStream`] on the wrapper fast path
 /// (stow#610): a Unix domain socket on Unix, a named pipe on Windows, or a
 /// loopback TCP stream in tests.
 pub trait BlockingFrameStream: Sized {
-    /// Write all bytes and flush, yielding [`WriteOutcome::PeerRespondedOrClosed`]
-    /// if the peer already sent an early reply or closed while writing.
+    /// Send a request, if any, and read one frame. A daemon may reply
+    /// without draining the entire request.
     ///
     /// # Errors
     ///
-    /// Any fatal write or flush failure.
-    fn write_all_and_flush(
+    /// A transport failure, a malformed frame or an expired deadline.
+    fn next_frame(
         &mut self,
-        bytes: &[u8],
-        answer: Duration,
-    ) -> std::result::Result<WriteOutcome, String>;
-
-    /// Read the next protocol frame, enforcing `answer` as the read timeout.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SyncReadError::TimedOut`] when `answer` elapses, or
-    /// [`SyncReadError::Failed`] on framing/transport errors.
-    fn read_next_frame(
-        &mut self,
-        answer: Duration,
-    ) -> std::result::Result<Option<Frame>, SyncReadError>;
+        request: Option<Vec<u8>>,
+        wait: ReplyWait<'_>,
+    ) -> std::result::Result<Frame, String>;
 
     /// Close the underlying stream cleanly.
     ///
@@ -752,21 +788,61 @@ fn write_all_or_closed<W: std::io::Write>(
     }
 }
 
+fn read_reply(
+    stream: &mut impl std::io::Read,
+    answer: Duration,
+    write: WriteOutcome,
+) -> std::result::Result<Frame, String> {
+    match (read_frame_sync(stream), write) {
+        (Ok(Some(frame)), _) => Ok(frame),
+        (_, WriteOutcome::PeerRespondedOrClosed(error))
+        | (Err(SyncReadError::Failed(error)), WriteOutcome::Sent) => Err(error),
+        (Ok(None), _) => Err("the stow daemon closed the connection without answering".to_owned()),
+        (Err(SyncReadError::TimedOut), _) => Err(format!(
+            "the stow daemon did not answer or report progress within {} s",
+            answer.as_secs_f64()
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn socket_frame<S: std::os::fd::AsRawFd + std::io::Read + std::io::Write>(
+    stream: &mut S,
+    request: Option<Vec<u8>>,
+    wait: ReplyWait<'_>,
+    nonblocking: impl Fn(&S, bool) -> std::io::Result<()>,
+    bound: impl Fn(&S, Duration) -> Result<()>,
+) -> std::result::Result<Frame, String> {
+    let write = match request {
+        Some(bytes) => {
+            write_all_or_early_reply_unix(stream, nonblocking, &bytes, wait.remaining()?)?
+        }
+        None => WriteOutcome::Sent,
+    };
+    let remaining = wait.remaining()?;
+    if remaining == wait.answer {
+        return read_reply(stream, remaining, write);
+    }
+    bound(stream, remaining).map_err(|error| format!("{error:#}"))?;
+    let frame = read_reply(stream, remaining, write)?;
+    bound(stream, wait.answer).map_err(|error| format!("{error:#}"))?;
+    Ok(frame)
+}
+
 #[cfg(unix)]
 impl BlockingFrameStream for std::os::unix::net::UnixStream {
-    fn write_all_and_flush(
+    fn next_frame(
         &mut self,
-        bytes: &[u8],
-        answer: Duration,
-    ) -> std::result::Result<WriteOutcome, String> {
-        write_all_or_early_reply_unix(self, Self::set_nonblocking, bytes, answer)
-    }
-
-    fn read_next_frame(
-        &mut self,
-        _answer: Duration,
-    ) -> std::result::Result<Option<Frame>, SyncReadError> {
-        read_frame_sync(self)
+        request: Option<Vec<u8>>,
+        wait: ReplyWait<'_>,
+    ) -> std::result::Result<Frame, String> {
+        socket_frame(
+            self,
+            request,
+            wait,
+            Self::set_nonblocking,
+            super::start::bound_stream,
+        )
     }
 
     fn close_stream(self) -> std::result::Result<(), String> {
@@ -778,30 +854,35 @@ impl BlockingFrameStream for std::os::unix::net::UnixStream {
     }
 }
 
+/// Named pipes have no socket timeout. Move the buffer into the same
+/// bounded exchange as the read so a peer that stops reading cannot
+/// hold a wrapper in a synchronous write or flush.
+#[cfg(windows)]
+fn pipe_frame(
+    stream: std::io::Result<impl std::io::Read + std::io::Write + Send + 'static>,
+    request: Option<Vec<u8>>,
+    wait: ReplyWait<'_>,
+) -> std::result::Result<Frame, String> {
+    let mut stream = stream.map_err(|error| format!("clone daemon connection: {error}"))?;
+    let answer = wait.remaining()?;
+    super::start::with_deadline(answer, move || {
+        let write = match request {
+            Some(bytes) => write_all_or_closed(&mut stream, &bytes),
+            None => Ok(WriteOutcome::Sent),
+        };
+        Ok(write.and_then(|outcome| read_reply(&mut stream, answer, outcome)))
+    })
+    .map_err(|error| format!("{error:#}"))?
+}
+
 #[cfg(windows)]
 impl BlockingFrameStream for std::fs::File {
-    fn write_all_and_flush(
+    fn next_frame(
         &mut self,
-        bytes: &[u8],
-        _answer: Duration,
-    ) -> std::result::Result<WriteOutcome, String> {
-        write_all_or_closed(self, bytes)
-    }
-
-    fn read_next_frame(
-        &mut self,
-        answer: Duration,
-    ) -> std::result::Result<Option<Frame>, SyncReadError> {
-        let mut cloned = self
-            .try_clone()
-            .map_err(|error| SyncReadError::Failed(format!("clone daemon pipe: {error}")))?;
-        match super::start::with_deadline(answer, move || match read_frame_sync(&mut cloned) {
-            Ok(frame) => Ok(Ok(frame)),
-            Err(error) => Ok(Err(error)),
-        }) {
-            Ok(result) => result,
-            Err(_) => Err(SyncReadError::TimedOut),
-        }
+        request: Option<Vec<u8>>,
+        wait: ReplyWait<'_>,
+    ) -> std::result::Result<Frame, String> {
+        pipe_frame(self.try_clone(), request, wait)
     }
 
     fn close_stream(self) -> std::result::Result<(), String> {
@@ -811,27 +892,29 @@ impl BlockingFrameStream for std::fs::File {
 }
 
 impl BlockingFrameStream for std::net::TcpStream {
-    fn write_all_and_flush(
+    fn next_frame(
         &mut self,
-        bytes: &[u8],
-        answer: Duration,
-    ) -> std::result::Result<WriteOutcome, String> {
+        request: Option<Vec<u8>>,
+        wait: ReplyWait<'_>,
+    ) -> std::result::Result<Frame, String> {
         #[cfg(unix)]
         {
-            write_all_or_early_reply_unix(self, Self::set_nonblocking, bytes, answer)
+            socket_frame(
+                self,
+                request,
+                wait,
+                Self::set_nonblocking,
+                |stream, answer| {
+                    stream
+                        .set_read_timeout(Some(answer))
+                        .wrap_err("bound the daemon reply")
+                },
+            )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = answer;
-            write_all_or_closed(self, bytes)
+            pipe_frame(self.try_clone(), request, wait)
         }
-    }
-
-    fn read_next_frame(
-        &mut self,
-        _answer: Duration,
-    ) -> std::result::Result<Option<Frame>, SyncReadError> {
-        read_frame_sync(self)
     }
 
     fn close_stream(self) -> std::result::Result<(), String> {
@@ -899,7 +982,16 @@ impl<S: BlockingFrameStream> SyncWrapperStream<S> {
         &mut self,
         request: &WrapperRequest,
     ) -> std::result::Result<Exchanged, String> {
-        self.converse(request)
+        self.exchange_with(request, None)
+    }
+
+    fn exchange_with(
+        &mut self,
+        request: &WrapperRequest,
+        handoff: Option<&Succession>,
+    ) -> std::result::Result<Exchanged, String> {
+        self.next_frame(Some(request), handoff)
+            .and_then(|frame| self.responses(frame))
             .map_err(|failure| self.explain(&failure))
     }
 
@@ -909,52 +1001,39 @@ impl<S: BlockingFrameStream> SyncWrapperStream<S> {
             .map_or_else(|| failure.to_owned(), |reach| reach.explain(failure))
     }
 
-    fn send(&mut self, request: &WrapperRequest) -> std::result::Result<WriteOutcome, String> {
-        let mut bytes = match self.greeting.take() {
-            Some(hello) => encode(&hello).map_err(|error| error.to_string())?,
-            None => Vec::new(),
+    fn next_frame(
+        &mut self,
+        request: Option<&WrapperRequest>,
+        handoff: Option<&Succession>,
+    ) -> std::result::Result<Frame, String> {
+        let bytes = if let Some(request) = request {
+            let mut bytes = match self.greeting.take() {
+                Some(hello) => encode(&hello).map_err(|error| error.to_string())?,
+                None => Vec::new(),
+            };
+            bytes.extend(encode(request).map_err(|error| error.to_string())?);
+            Some(bytes)
+        } else {
+            None
         };
-        bytes.extend(encode(request).map_err(|error| error.to_string())?);
-        self.stream.write_all_and_flush(&bytes, self.answer)
+        self.stream.next_frame(
+            bytes,
+            ReplyWait {
+                answer: self.answer,
+                handoff,
+            },
+        )
     }
 
-    fn converse(&mut self, request: &WrapperRequest) -> std::result::Result<Exchanged, String> {
-        let mut pending_write_error = match self.send(request)? {
-            WriteOutcome::Sent => None,
-            WriteOutcome::PeerRespondedOrClosed(error) => Some(error),
-        };
+    fn responses(&mut self, mut frame: Frame) -> std::result::Result<Exchanged, String> {
         loop {
-            let frame = match self.stream.read_next_frame(self.answer) {
-                Ok(Some(frame)) => {
-                    pending_write_error = None;
-                    frame
-                }
-                Ok(None) => {
-                    return Err(pending_write_error.unwrap_or_else(|| {
-                        "the stow daemon closed the connection without answering".to_owned()
-                    }));
-                }
-                Err(SyncReadError::TimedOut) => {
-                    return Err(pending_write_error.unwrap_or_else(|| {
-                        format!(
-                            "the stow daemon did not answer or report progress within {} s",
-                            self.answer.as_secs()
-                        )
-                    }));
-                }
-                Err(SyncReadError::Failed(error)) => {
-                    return Err(pending_write_error.unwrap_or(error));
-                }
-            };
             match read_response(&frame).map_err(|error| error.to_string())? {
                 Response::Event(Event::Log(record)) => record_wrapper_log(&record),
                 Response::Working | Response::Event(_) => {}
                 Response::Answer(Answer::Describe) => {
                     let environment = BuildEnvironment::current()?;
-                    pending_write_error = match self.send(&WrapperRequest::Describe(environment))? {
-                        WriteOutcome::Sent => None,
-                        WriteOutcome::PeerRespondedOrClosed(error) => Some(error),
-                    };
+                    frame = self.next_frame(Some(&WrapperRequest::Describe(environment)), None)?;
+                    continue;
                 }
                 Response::Answer(answer) => return Ok(Exchanged::Answer(answer)),
                 Response::Retiring {
@@ -979,6 +1058,7 @@ impl<S: BlockingFrameStream> SyncWrapperStream<S> {
                     return Err(format!("the stow daemon answered a request with {other:?}"));
                 }
             }
+            frame = self.next_frame(None, None)?;
         }
     }
 
@@ -998,31 +1078,36 @@ impl<S: BlockingFrameStream> SyncWrapperStream<S> {
 pub struct DirectConnection {
     stream: SyncWrapperStream<SyncStream>,
     session: SessionRef,
-    exe: PathBuf,
-    settings: Settings,
+    succession: Succession,
     reach: Reach,
 }
 
 impl DirectConnection {
     fn exchange(&mut self, request: &WrapperRequest) -> std::result::Result<Answer, String> {
-        let mut succession = Succession::new(self.settings, &self.exe);
         let mut ended = None;
         loop {
-            let (stow_version, until) = match self.stream.exchange_replayable(request)? {
-                Exchanged::Answer(answer) => return Ok(answer),
+            let replay = self.succession.replaying().then_some(&self.succession);
+            let (stow_version, until) = match self.stream.exchange_with(request, replay)? {
+                Exchanged::Answer(answer) => {
+                    if replay.is_some() {
+                        self.succession.served();
+                    }
+                    return Ok(answer);
+                }
                 Exchanged::Retiring {
                     stow_version,
                     until,
                 } => (stow_version, until),
                 Exchanged::TooOld { protocol, reason } => {
                     let pid = server_pid(&self.stream.stream).ok();
-                    ended = end_too_old(ended, protocol, &reason, pid, self.settings)
+                    ended = end_too_old(ended, protocol, &reason, pid, self.succession.settings)
                         .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
                     self.reconnect()?;
                     continue;
                 }
             };
-            let pause = succession
+            let pause = self
+                .succession
                 .retiring(std::time::Instant::now(), &stow_version, until)
                 .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
             std::thread::sleep(pause);
@@ -1034,13 +1119,13 @@ impl DirectConnection {
     /// hello again: the request that follows is the one made before,
     /// byte for byte.
     fn reconnect(&mut self) -> std::result::Result<(), String> {
-        let stream = connect_sync(&self.exe, self.settings)
+        let stream = connect_sync(&mut self.succession)
             .map_err(|error| self.reach.explain(&format!("{error:#}")))?;
         self.stream = SyncWrapperStream::new(
             stream,
             self.session.clone(),
-            self.settings.answer,
-            &self.exe,
+            self.succession.settings.answer,
+            &self.succession.exe,
         )
         .reaching(self.reach.clone());
         Ok(())
@@ -1102,14 +1187,14 @@ impl WrapperConnection {
         // With no run directory there is no endpoint, log or pid to name.
         let reach = Reach::locate_sync()
             .map_err(|error| format!("{error:#} ({NO_BUILD_WITHOUT_DAEMON})"))?;
+        let mut succession = Succession::new(settings, &exe);
         let stream =
-            connect_sync(&exe, settings).map_err(|error| reach.explain(&format!("{error:#}")))?;
+            connect_sync(&mut succession).map_err(|error| reach.explain(&format!("{error:#}")))?;
         Ok(Self::Direct(Box::new(DirectConnection {
             stream: SyncWrapperStream::new(stream, session.clone(), settings.answer, &exe)
                 .reaching(reach.clone()),
             session,
-            exe,
-            settings,
+            succession,
             reach,
         })))
     }
@@ -1494,32 +1579,17 @@ impl DaemonSession {
         bytes.extend(encode(&ControlRequest::OpenSession(Box::new(facts)))?);
         let mut succession = Succession::new(settings, &exe);
         let (stream, id) = loop {
-            let mut stream = connect_starting(exe.clone(), settings).await?;
-            let opened = async {
-                stream
-                    .write_all(&bytes)
-                    .await
-                    .wrap_err("send the session's facts to the daemon")?;
-                stream.flush().await.wrap_err("send the session's facts")?;
-                tokio::time::timeout(settings.answer, read_frame_async(&mut stream))
-                    .await
-                    .map_err(|_| {
-                        stow_types::stow_error!("no answer within {} s", settings.answer.as_secs())
-                    })?
-            }
-            .await
-            .wrap_err_with(|| {
-                format!(
-                    "open a session on the stow daemon ({})",
-                    describe_daemon(&log)
-                )
-            })?
-            .ok_or_else(|| {
-                stow_types::stow_error!(
-                    "the stow daemon ({}) closed the connection while opening the session",
-                    describe_daemon(&log)
-                )
-            })?;
+            let mut stream;
+            (stream, succession) = connect_starting(succession).await?;
+            let settings = succession.limits(std::time::Instant::now())?;
+            let opened = control_reply(&mut stream, &bytes, settings.answer)
+                .await
+                .wrap_err_with(|| {
+                    format!(
+                        "open a session on the stow daemon ({})",
+                        describe_daemon(&log)
+                    )
+                })?;
             match read_response(&opened)? {
                 Response::SessionOpened { session } => break (stream, session),
                 // The daemon is giving way to another stow and acted on
@@ -1737,6 +1807,24 @@ mod tests {
     use super::{STOW_SESSION_ENV, SessionLink};
     use crate::daemon::session::SessionId;
 
+    #[tokio::test]
+    async fn a_stalled_control_write_obeys_the_answer_bound() {
+        use std::time::Duration;
+        let (mut client, _stalled) = tokio::io::duplex(1);
+        let bytes = super::encode(&super::ControlRequest::Status).unwrap();
+        assert!(bytes.len() > 1);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::control_reply(&mut client, &bytes, Duration::from_millis(5)),
+        )
+        .await
+        .expect("a stalled write must time out");
+        let Err(error) = result else {
+            panic!("the peer never read the request")
+        };
+        assert!(error.to_string().contains("no answer within"), "{error}");
+    }
+
     #[test]
     fn a_session_link_round_trips_through_its_spelling() {
         let id = SessionId::mint();
@@ -1862,6 +1950,125 @@ mod tests {
         };
         let (answer, ()) = tokio::join!(stream.exchange(&super::WrapperRequest::CcPolicy), daemon);
         assert_eq!(answer, Ok(super::Answer::CcMiss));
+    }
+
+    #[test]
+    fn only_a_complete_early_reply_supersedes_the_request_write_error() {
+        let frame = super::encode(&super::Response::Working).unwrap();
+        let read = |mut input: &[u8]| {
+            super::read_reply(
+                &mut input,
+                std::time::Duration::from_secs(1),
+                super::WriteOutcome::PeerRespondedOrClosed("request failed".to_owned()),
+            )
+        };
+        let full = read(&frame).unwrap();
+        assert!(matches!(
+            super::read_response(&full).unwrap(),
+            super::Response::Working
+        ));
+        for end in 0..frame.len() {
+            assert_eq!(read(&frame[..end]).err().as_deref(), Some("request failed"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_pipe_that_never_reads_cannot_block_a_wrapper_write() {
+        use super::BlockingFrameStream as _;
+        use std::time::Duration;
+
+        let path = std::path::PathBuf::from(format!(
+            r"\\.\pipe\stow-stalled-wrapper-{}-{}",
+            std::process::id(),
+            super::mint_connection_id()
+        ));
+        let server = super::super::windows::create_server(&path, true).unwrap();
+        let mut client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server.connect())
+            .await
+            .unwrap()
+            .unwrap();
+        let exchange = tokio::task::spawn_blocking(move || {
+            let wait = super::ReplyWait {
+                answer: Duration::from_millis(250),
+                handoff: None,
+            };
+            // Larger than the server's buffer. The peer never consumes it.
+            client
+                .next_frame(Some(vec![0; 1 << 20]), wait)
+                .err()
+                .expect("stalled pipe")
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), exchange)
+            .await
+            .expect("blocked in write")
+            .unwrap();
+        assert!(error.contains("no answer within"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successor_restores_the_wrapper_timeout_on_its_first_reply() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        let settings = super::Settings {
+            start: Duration::from_secs(1),
+            answer: Duration::from_secs(10),
+            drain: Duration::from_secs(2),
+            log_bytes: 1 << 20,
+        };
+        let exe = Path::new("/stow");
+        let mut succession = super::Succession::new(settings, exe);
+        let now = Instant::now();
+        let began = now.checked_sub(settings.answer).unwrap();
+        let first_pause = succession
+            .retiring(began, env!("CARGO_PKG_VERSION"), Duration::ZERO)
+            .unwrap();
+        let remaining = succession.limits(now).unwrap().answer;
+        assert_eq!(remaining, settings.start);
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        super::super::start::bound_stream(&stream, remaining).unwrap();
+        let session = super::SessionRef::Cargo {
+            cargo: None,
+            rust_log: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let reach = reach(dir.path());
+        let mut direct = super::DirectConnection {
+            stream: super::SyncWrapperStream::new(stream, session.clone(), settings.answer, exe),
+            session,
+            succession,
+            reach,
+        };
+        for reply in [
+            super::Response::Working,
+            super::Response::Answer(super::Answer::CcMiss),
+        ] {
+            daemon.write_all(&super::encode(&reply).unwrap()).unwrap();
+        }
+        assert_eq!(
+            direct.exchange(&super::WrapperRequest::CcPolicy),
+            Ok(super::Answer::CcMiss)
+        );
+        let sock = &direct.stream.stream;
+        assert_eq!(sock.read_timeout().unwrap(), Some(settings.answer));
+        assert_eq!(sock.write_timeout().unwrap(), Some(settings.answer));
+        let later = now + settings.answer;
+        assert_eq!(
+            direct
+                .succession
+                .retiring(later, env!("CARGO_PKG_VERSION"), Duration::ZERO)
+                .unwrap(),
+            first_pause
+        );
     }
 
     /// A daemon that gives way acted on nothing: the wrapper that can

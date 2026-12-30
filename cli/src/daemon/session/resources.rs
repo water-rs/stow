@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::OnceCell;
 
@@ -189,29 +190,51 @@ impl Resources {
     /// statistics, unmount any active FUSE copy-on-write layers, then
     /// checkpoint, truncate WALs, and close every opened state/tier database.
     pub async fn checkpoint_and_close_all(&mut self) {
-        let handles: Vec<(PathBuf, CacheDirHandles)> = self.by_cache_dir.drain().collect();
-        futures_util::future::join_all(handles.iter().map(|(_, handle)| async move {
-            tokio::join!(handle.bucket_handles.drain(), handle.collection.drain());
-        }))
-        .await;
-        futures_util::future::join_all(handles.iter().map(|(cache_dir, handle)| async move {
-            if let Err(error) = handle.flush_stats(cache_dir).await {
-                tracing::warn!(
-                    cache_dir = %cache_dir.display(),
-                    error = %error,
-                    "failed to flush buffered local usage statistics on shutdown"
+        use futures_util::StreamExt as _;
+
+        // Each directory owns its pools. A slow sweep in one need not
+        // delay the checkpoint of another. Bound concurrent closes by the host.
+        let parallelism =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        futures_util::stream::iter(self.by_cache_dir.drain())
+            .for_each_concurrent(parallelism, |(cache_dir, handle)| async move {
+                let started = Instant::now();
+                let (uploads, collection) = tokio::join!(
+                    async {
+                        handle.bucket_handles.drain().await;
+                        started.elapsed()
+                    },
+                    async {
+                        handle.collection.drain().await;
+                        started.elapsed()
+                    }
                 );
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let mount = handle.fuse_mount.lock().await.take();
-                if let Some(mount) = mount {
-                    mount.unmount().await;
+                let flushing = Instant::now();
+                if let Err(error) = handle.flush_stats(&cache_dir).await {
+                    tracing::warn!(
+                        cache_dir = %cache_dir.display(),
+                        error = %error,
+                        "failed to flush buffered local usage statistics on shutdown"
+                    );
                 }
-            }
-            handle.state_db.checkpoint_and_close().await;
-        }))
-        .await;
+                #[cfg(target_os = "linux")]
+                {
+                    let mount = handle.fuse_mount.lock().await.take();
+                    if let Some(mount) = mount {
+                        mount.unmount().await;
+                    }
+                }
+                let closing = Instant::now();
+                handle.state_db.checkpoint_and_close().await;
+                tracing::info!(
+                    cache_dir = %cache_dir.display(),
+                    ?uploads, ?collection,
+                    flush_and_unmount = ?(closing - flushing),
+                    catalogs = ?closing.elapsed(),
+                    "cache directory closed"
+                );
+            })
+            .await;
     }
 }
 
