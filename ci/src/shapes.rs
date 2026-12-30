@@ -75,17 +75,14 @@ impl OwnNodeShapes {
         task: &BuildTaskPayload,
         graphs: &[task::PhaseUnitGraph],
     ) -> stow_types::error::Result<Self> {
-        let host_triple = task::runner_host_triple(task)?;
         let mut scripts = BTreeMap::new();
         for graph in graphs
             .iter()
             .filter(|graph| graph.phase() != CargoSubcommand::Test)
         {
-            let units = graph.task_units(host_triple).map_err(|error| {
-                stow_types::stow_error!("{} unit graph does not convert: {error}", graph.label())
-            })?;
-            let own = crate::dep_scan::own_lib_unit(task, &graph.label(), &units)?;
-            if own_build_scripts(own, &units).next().is_some() {
+            let units = graph.task_units();
+            let own = crate::dep_scan::own_lib_unit(task, &graph.label(), units)?;
+            if own_build_scripts(own, units).next().is_some() {
                 let invocation = if graph.target().is_some() {
                     UnitInvocation::Target
                 } else {

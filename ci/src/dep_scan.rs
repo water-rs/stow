@@ -263,7 +263,7 @@ pub async fn scan_artifacts(
         built.local_programs(),
     )?;
     reject_unflagged_proc_macro_extern(task, &selected, &consumed_captures, &output_owners)?;
-    let phase_units = phase_feature_sets(task, built)?;
+    let phase_units = phase_feature_sets(built)?;
     let mut resolved = BTreeMap::<usize, ResolvedArtifact>::new();
     let mut visiting = BTreeSet::<usize>::new();
     let mut cx = ResolveCx {
@@ -1129,7 +1129,7 @@ fn bundled_outputs(record: &CapturedRustcArtifact) -> (Vec<&CapturedRustcOutput>
 /// names on the task's side (stow#723).
 #[derive(Debug)]
 pub struct PhaseOwnUnit {
-    pub units: Vec<stow_types::unit_graph::TaskUnit>,
+    pub units: std::sync::Arc<[stow_types::unit_graph::TaskUnit]>,
     pub own_deps: BTreeSet<stow_types::unit_graph::TaskUnitKey>,
 }
 
@@ -1151,19 +1151,21 @@ pub fn phase_own_units(
     run_dir: &Path,
 ) -> stow_types::error::Result<BTreeMap<PathBuf, PhaseOwnUnit>> {
     use stow_types::unit_graph::TaskUnitKind;
-    let host_triple = crate::task::runner_host_triple(task)?;
     let mut phases = BTreeMap::new();
     for graph in graphs {
-        let units = graph.task_units(host_triple).map_err(|error| {
-            stow_types::stow_error!("{} unit graph does not convert: {error}", graph.label())
-        })?;
-        let own_deps = own_lib_unit(task, &graph.label(), &units)?
+        let own_deps = own_lib_unit(task, &graph.label(), graph.task_units())?
             .deps
             .iter()
             .filter(|dep| dep.key.kind == TaskUnitKind::Lib)
             .map(|dep| dep.key.clone())
             .collect();
-        phases.insert(graph.target_dir(run_dir), PhaseOwnUnit { units, own_deps });
+        phases.insert(
+            graph.target_dir(run_dir),
+            PhaseOwnUnit {
+                units: std::sync::Arc::clone(graph.task_units()),
+                own_deps,
+            },
+        );
     }
     Ok(phases)
 }
@@ -1720,17 +1722,12 @@ struct PhaseFeatureSets {
 /// `CARGO_TARGET_DIR` — the value a capture records as `target_dir`,
 /// which is the only fact that says which graph a record compiled under.
 fn phase_feature_sets(
-    task: &BuildTaskPayload,
     built: &BuiltWorkspace,
 ) -> stow_types::error::Result<BTreeMap<PathBuf, PhaseFeatureSets>> {
-    let host_triple = crate::task::runner_host_triple(task)?;
     let mut phases = BTreeMap::new();
     for graph in built.unit_graphs() {
-        let units = graph.task_units(host_triple).map_err(|error| {
-            stow_types::stow_error!("{} unit graph does not convert: {error}", graph.label())
-        })?;
         let mut lib_features = BTreeMap::new();
-        for unit in &units {
+        for unit in graph.task_units().iter() {
             if unit.key.kind != TaskUnitKind::Lib || !unit.is_crates_io {
                 continue;
             }
@@ -4022,7 +4019,7 @@ mod tests {
         let own_units = BTreeMap::from([(
             PathBuf::from("/tmp/workspace/target"),
             super::PhaseOwnUnit {
-                units: units.to_vec(),
+                units: units.into(),
                 own_deps: own_deps.iter().map(|unit| unit.key.clone()).collect(),
             },
         )]);

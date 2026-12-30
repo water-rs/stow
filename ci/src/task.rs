@@ -479,7 +479,7 @@ async fn stage_consumption_store(
     task: &BuildTaskPayload,
     unit_graphs: &[PhaseUnitGraph],
 ) -> stow_types::error::Result<consume::Consumption> {
-    let scripts = consumption_scripts(task, unit_graphs)?;
+    let scripts = consumption_scripts(unit_graphs)?;
     if task.dependency_subgraph.nodes.is_empty() && scripts.is_empty() {
         return Ok(consume::Consumption::default());
     }
@@ -490,9 +490,8 @@ async fn stage_consumption_store(
         .map_err(|error| error.wrap_err("stage cache consumption"))
 }
 
-/// One cargo `--unit-graph` answer for one phase×invocation spelling,
-/// kept whole: the consumable set reads `entries` and the
-/// dependency-context check reads `raw_unit_graph` (stow#588).
+/// One projection of Cargo's phase graph shared by capture, dependency
+/// verification and publication. Keep ownership with the units it describes.
 #[derive(Clone)]
 pub struct PhaseUnitGraph {
     metadata_replay: bool,
@@ -500,7 +499,8 @@ pub struct PhaseUnitGraph {
     invocation: CargoInvocation,
     /// The spelled `--target`, `None` for the native spelling.
     target: Option<String>,
-    graph: std::sync::Arc<stow_cli::ExpandedDependencyGraph>,
+    units: std::sync::Arc<[stow_types::unit_graph::TaskUnit]>,
+    shared_host_library: bool,
 }
 
 impl PhaseUnitGraph {
@@ -543,41 +543,51 @@ impl PhaseUnitGraph {
         self.target.as_deref()
     }
 
-    /// This graph's units in the shared task-unit model — the resolved
-    /// feature set the scan labels each captured unit's row with
-    /// (stow#611).
-    pub(crate) fn task_units(
-        &self,
-        host_triple: &str,
-    ) -> stow_types::error::Result<Vec<stow_types::unit_graph::TaskUnit>> {
-        self.graph.task_units(self.target.as_deref(), host_triple)
+    pub(crate) const fn task_units(&self) -> &std::sync::Arc<[stow_types::unit_graph::TaskUnit]> {
+        &self.units
     }
 
-    fn verified_units(
-        &self,
-        host_triple: &str,
-    ) -> stow_types::error::Result<Vec<stow_types::unit_graph::TaskUnit>> {
-        // Explicit targets never share host units. A check-mode target
-        // and build-mode host cannot share either. The sharing predicate
-        // describes build-mode pairs under native spelling only (stow#723).
-        if self.target.is_some() || self.phase == CargoSubcommand::Check {
-            return self.task_units(host_triple);
-        }
-        let with_origins = self.task_units_with_origins(host_triple)?;
-        assert_native_sharing_verdicts(&with_origins)?;
-        Ok(with_origins.into_iter().map(|(unit, _)| unit).collect())
+    fn project(
+        task: &BuildTaskPayload,
+        phase: CargoSubcommand,
+        invocation: CargoInvocation,
+        target: Option<String>,
+        graph: &stow_cli::ExpandedDependencyGraph,
+    ) -> stow_types::error::Result<Self> {
+        let projected = graph
+            .task_units_with_origins(target.as_deref(), runner_host_triple(task)?)
+            .map_err(|error| {
+                stow_types::stow_error!(
+                    "task {} {} ({}): {} {} unit graph does not convert: {error}",
+                    task.crate_name.as_str(),
+                    task.version,
+                    task.target,
+                    phase.as_str(),
+                    invocation.spelling(),
+                )
+            })?;
+        let (units, origins): (Vec<_>, Vec<_>) = projected.into_iter().unzip();
+        // A check-mode target and a linked host are separate. During a
+        // native build the linked library may be Cargo's only copy.
+        let shared_host_library = target.is_none()
+            && phase != CargoSubcommand::Check
+            && verify_native_sharing(task, &units, &origins)?;
+        Ok(Self {
+            metadata_replay: false,
+            phase,
+            invocation,
+            target,
+            units: units.into(),
+            shared_host_library,
+        })
     }
 
-    /// [`task_units`] annotated with the cargo unit each task unit was
-    /// projected from — twins re-split out of one both-reachable cargo
-    /// unit share the origin, which is cargo's native host/target
-    /// sharing verdict made visible (stow#723).
-    pub(crate) fn task_units_with_origins(
+    pub(crate) fn host_library_env(
         &self,
-        host_triple: &str,
-    ) -> stow_types::error::Result<Vec<(stow_types::unit_graph::TaskUnit, u32)>> {
-        self.graph
-            .task_units_with_origins(self.target.as_deref(), host_triple)
+        task: &BuildTaskPayload,
+    ) -> stow_types::error::Result<Option<(&'static str, String)>> {
+        self.invocation
+            .host_library_env(task, self.phase, self.shared_host_library)
     }
 }
 
@@ -736,13 +746,13 @@ pub async fn phase_unit_graphs_in(
                 &env,
             )
             .await?;
-            let planned = PhaseUnitGraph {
-                metadata_replay: false,
+            let planned = PhaseUnitGraph::project(
+                task,
                 phase,
                 invocation,
-                target: passes_target.then(|| task.target.as_str().to_owned()),
-                graph: graph.into(),
-            };
+                passes_target.then(|| task.target.as_str().to_owned()),
+                &graph,
+            )?;
             // Library-key equivalence does not imply build-script-key
             // equivalence. Cargo's compile-time-only mode produces the
             // explicit script without recompiling the equivalent library.
@@ -750,14 +760,11 @@ pub async fn phase_unit_graphs_in(
                 && matches!(invocation, CargoInvocation::Task)
                 && !passes_target
                 && !task.host_side
-                && planned
-                    .task_units(runner_host_triple(task)?)?
-                    .iter()
-                    .any(|unit| {
-                        unit.key.kind == stow_types::unit_graph::TaskUnitKind::BuildScript
-                            && unit.name == task.crate_name.as_str()
-                            && unit.version == task.version.to_string()
-                    })
+                && planned.task_units().iter().any(|unit| {
+                    unit.key.kind == stow_types::unit_graph::TaskUnitKind::BuildScript
+                        && unit.name == task.crate_name.as_str()
+                        && unit.version == task.version.to_string()
+                })
             {
                 invocations.push_back(CargoInvocation::ExplicitCompileTime);
             }
@@ -769,19 +776,18 @@ pub async fn phase_unit_graphs_in(
 
 /// The crates.io build scripts across every phase×invocation unit graph.
 fn consumption_scripts(
-    task: &BuildTaskPayload,
     unit_graphs: &[PhaseUnitGraph],
 ) -> stow_types::error::Result<Vec<dep_scan::ConsumablePackage>> {
     let mut scripts = BTreeSet::new();
     for unit_graph in unit_graphs {
-        for unit in unit_graph.task_units(runner_host_triple(task)?)? {
+        for unit in unit_graph.task_units().iter() {
             if unit.is_crates_io
                 && unit.key.kind == stow_types::unit_graph::TaskUnitKind::BuildScript
             {
                 scripts.insert(dep_scan::ConsumablePackage {
-                    crate_name: unit.name,
+                    crate_name: unit.name.clone(),
                     version: semver::Version::parse(&unit.version)?,
-                    features: unit.features.into_iter().collect(),
+                    features: unit.features.iter().cloned().collect(),
                 });
             }
         }
@@ -826,19 +832,9 @@ pub fn verify_dependency_context(
     let mut replays = Vec::new();
     let mut excluded = None;
     let expected = task.verified_dependency_graph()?;
-    let host_triple = runner_host_triple(task)?;
     for (phase_index, unit_graph) in unit_graphs.iter().enumerate() {
-        let units = unit_graph.verified_units(host_triple).map_err(|error| {
-            stow_types::stow_error!(
-                "task {} {} ({}): {} {} unit graph does not convert: {error}",
-                task.crate_name.as_str(),
-                task.version,
-                task.target,
-                unit_graph.phase.as_str(),
-                unit_graph.invocation.spelling(),
-            )
-        })?;
-        let actual = stow_types::unit_graph::resolved_task_graph(&units, &task.rustc_version)
+        let units = unit_graph.task_units();
+        let actual = stow_types::unit_graph::resolved_task_graph(units, &task.rustc_version)
             .map_err(|error| {
                 stow_types::stow_error!(
                     "task {} {} ({}): {} {} unit graph does not resolve: {error}",
@@ -857,7 +853,7 @@ pub fn verify_dependency_context(
             .filter(|(_, node)| node.identity == identity)
             .collect::<Vec<_>>();
         if found.is_empty()
-            && let Some(kinds) = stow_types::unit_graph::excluded_root_outputs(&units, task)?
+            && let Some(kinds) = stow_types::unit_graph::excluded_root_outputs(units, task)?
         {
             if phase_index != 0 && excluded.as_ref() != Some(&kinds) {
                 return Err(stow_types::stow_error!(
@@ -945,24 +941,27 @@ fn require_linked_phases(
 /// re-split out of one cargo unit shared, a pair emitted from two did
 /// not — must equal the `self_twin_edges` predicate the resolver's ids
 /// were minted on. A divergence fails the build naming the crate.
-fn assert_native_sharing_verdicts(
-    units: &[(stow_types::unit_graph::TaskUnit, u32)],
-) -> stow_types::error::Result<()> {
+fn verify_native_sharing(
+    task: &BuildTaskPayload,
+    units: &[stow_types::unit_graph::TaskUnit],
+    origins: &[u32],
+) -> stow_types::error::Result<bool> {
     use stow_types::unit_graph::{TaskUnitKey, TaskUnitKind, TaskUnitSide};
-    let task_units: Vec<stow_types::unit_graph::TaskUnit> =
-        units.iter().map(|(unit, _)| unit.clone()).collect();
+    let mut shared_host_library = false;
+    let version = task.version.to_string();
     let by_key: std::collections::BTreeMap<&TaskUnitKey, (&stow_types::unit_graph::TaskUnit, u32)> =
         units
             .iter()
+            .zip(origins)
             .map(|(unit, origin)| (&unit.key, (unit, *origin)))
             .collect();
     let kept_apart: std::collections::BTreeSet<TaskUnitKey> =
-        stow_types::unit_graph::self_twin_edges(&task_units)
+        stow_types::unit_graph::self_twin_edges(units)
             .map_err(|error| stow_types::stow_error!("evaluate the sharing predicate: {error}"))?
             .into_iter()
             .map(|(host, _)| host.key.clone())
             .collect();
-    for (unit, origin) in units {
+    for (unit, origin) in units.iter().zip(origins) {
         if unit.key.kind != TaskUnitKind::Lib
             || unit.key.side != TaskUnitSide::Host
             || !unit.is_crates_io
@@ -988,6 +987,13 @@ fn assert_native_sharing_verdicts(
             continue;
         }
         let cargo_shared = origin == twin_origin;
+        if cargo_shared
+            && task.host_side
+            && unit.name == task.crate_name.as_str()
+            && unit.version == version
+        {
+            shared_host_library = true;
+        }
         let predicate_shared =
             unit.profile.host_can_share_target(&twin.profile) && !kept_apart.contains(&unit.key);
         if cargo_shared != predicate_shared {
@@ -1004,7 +1010,7 @@ fn assert_native_sharing_verdicts(
             ));
         }
     }
-    Ok(())
+    Ok(shared_host_library)
 }
 
 /// The first node where the dispatched and compiled graphs disagree:
@@ -1224,8 +1230,8 @@ async fn capture_phases(
         if let Some(failure) = run_phase(
             run,
             task,
-            graph.phase,
-            graph.invocation,
+            (graph.phase, graph.invocation),
+            graph.host_library_env(task)?,
             &target_dir,
             &mut collector,
             mode,
@@ -1652,8 +1658,8 @@ pub async fn run_sandboxed_phase(
     run_phase(
         run,
         task,
-        phase,
-        invocation,
+        (phase, invocation),
+        None,
         target_dir,
         collector,
         &CachedCompilation,
@@ -1693,8 +1699,8 @@ fn compilation_inputs(
 async fn run_phase(
     run: &PhaseRun<'_>,
     task: &BuildTaskPayload,
-    phase: CargoSubcommand,
-    invocation: CargoInvocation,
+    (phase, invocation): (CargoSubcommand, CargoInvocation),
+    host_library: Option<(&str, String)>,
     target_dir: &Path,
     collector: &mut CaptureCollector,
     mode: &impl CompilationMode,
@@ -1716,7 +1722,7 @@ async fn run_phase(
         .command("cargo")
         .args(args)
         .envs(invocation.environment())
-        .envs(invocation.host_library_env(task)?)
+        .envs(host_library)
         .envs(task.profile.deployment().iter())
         .env("LANG", phase.probe_locale())
         .env("RUSTUP_TOOLCHAIN", run_toolchain(task))
@@ -1843,8 +1849,14 @@ impl CargoInvocation {
     fn host_library_env(
         self,
         task: &BuildTaskPayload,
+        phase: CargoSubcommand,
+        shared: bool,
     ) -> stow_types::error::Result<Option<(&'static str, String)>> {
-        if !task.host_side || !matches!(self, Self::Explicit) {
+        // A native check only links the host. A native build with distinct
+        // units must still consume the pinned target library.
+        let owned = matches!(self, Self::Explicit)
+            || matches!(self, Self::Native) && (phase == CargoSubcommand::Check || shared);
+        if !task.host_side || !owned {
             return Ok(None);
         }
         Ok(Some((
@@ -3939,15 +3951,28 @@ mod tests {
         );
         assert!(matches!(invocations[0], CargoInvocation::Native));
         assert!(matches!(invocations[1], CargoInvocation::Explicit));
-        assert!(invocations[0].host_library_env(&task).unwrap().is_none());
-        let (key, owner) = invocations[1].host_library_env(&task).unwrap().unwrap();
+        assert!(
+            invocations[0]
+                .host_library_env(&task, CargoSubcommand::Build, false)
+                .unwrap()
+                .is_none()
+        );
+        let (key, owner) = invocations[1]
+            .host_library_env(&task, CargoSubcommand::Build, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(key, crate::capture::STOW_BUILD_OWN_HOST_LIBRARY_ENV);
         assert_eq!(
             serde_json::from_str::<(CrateName, CrateVersion)>(&owner).unwrap(),
             (task.crate_name.clone(), task.version.clone())
         );
         task.host_side = false;
-        assert!(invocations[1].host_library_env(&task).unwrap().is_none());
+        assert!(
+            invocations[1]
+                .host_library_env(&task, CargoSubcommand::Build, false)
+                .unwrap()
+                .is_none()
+        );
 
         let task = task_with_features(&["std"]);
         assert_eq!(
