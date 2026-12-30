@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/water-rs/stow/compare/v0.34.0...v0.35.0) - 2026-12-30
+
+### Fixed
+
+- *(edge)* preserve profile and spelling requirements in script migrations
+- *(edge)* retain the later exhausted run across a script handoff
+- *(build)* run MSBuild command files with the confined drive grant
+- *(build)* expand temporary paths before starting sandboxed MSBuild
+- *(cli)* [**breaking**] resolve the Visual Studio instance before entering the sandbox
+- *(cli)* [**breaking**] grant read access to the Visual Studio Setup instance records
+- *(index)* reject consumers of locally compiled proc macros
+- *(admin)* verify shared script pins against their dependency subgraphs
+- *(stow-admin)* recover missing rebuild graphs from signed records
+
+### Other
+
+- Merge pull request #2495 from water-rs/fix/script-requirements-2494
+- Merge pull request #2475 from water-rs/fix/msvc-instance-2472
+- *(build)* preserve compiler identification diagnostics from the CMake sandbox
+- *(build)* isolate MSBuild command file access in the phase sandbox
+- *(build)* compare host and sandbox CMake instance selection on Windows
+- Merge pull request #2485 from water-rs/fix/rebuild-sharing-2484
+
 ## [0.34.0](https://github.com/water-rs/stow/compare/v0.33.8...v0.34.0) - 2026-12-29
 
 ### Added

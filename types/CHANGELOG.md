@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.1](https://github.com/water-rs/stow/compare/types/v0.37.0...types/v0.37.1) - 2026-12-30
+
+### Fixed
+
+- *(types)* follow library module paths before substituting features
+- *(index)* reject consumers of locally compiled proc macros
+
+### Other
+
+- Merge pull request #2497 from water-rs/fix/local-consumer-2496
+
 ## [0.37.0](https://github.com/water-rs/stow/compare/types/v0.36.2...types/v0.37.0) - 2026-12-29
 
 ### Added

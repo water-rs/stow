@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.1](https://github.com/water-rs/stow/compare/stow-cli/v0.30.0...stow-cli/v0.30.1) - 2026-12-30
+
+### Fixed
+
+- *(cli)* bind C and C++ cache writes to the planned compiler and miss
+- *(cli)* scope feature analysis and predictions to the CLI release
+- *(index)* reject consumers of locally compiled proc macros
+
+### Other
+
+- Merge pull request #2508 from water-rs/fix/cc-report-2506
+- Merge pull request #2497 from water-rs/fix/local-consumer-2496
+
 ## [0.30.0](https://github.com/water-rs/stow/compare/stow-cli/v0.29.7...stow-cli/v0.30.0) - 2026-12-29
 
 ### Added
