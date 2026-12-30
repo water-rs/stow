@@ -53,7 +53,7 @@ use stow_types::error::Context;
 use crate::isolation::{Confinement, Isolation};
 
 #[cfg(target_os = "macos")]
-mod trust;
+pub mod trust;
 
 /// What a sandboxed build needs besides its grant list.
 pub struct SandboxRequest<'a> {
@@ -252,7 +252,7 @@ impl BuildSandbox {
         #[cfg(not(unix))]
         let builder = SandboxConfigBuilder::default();
         #[cfg(target_os = "macos")]
-        let mut tls_roots = None;
+        let tls_roots;
         let network = if request.confinement.network_allowed() {
             let log = NetworkAuditLog::rolling_daily(&audit.dir, audit.files)
                 .map_err(|error| stow_types::stow_error!("open the network audit log: {error}"))?;
@@ -260,21 +260,19 @@ impl BuildSandbox {
             #[cfg(target_os = "macos")]
             let builder = {
                 let (builder, roots) =
-                    futures_util::future::try_join(builder, trust::export(&request)).await?;
-                if let Some(path) = roots {
-                    let resolved = heel::ResolvedPath::new(path).map_err(|error| {
-                        stow_types::stow_error!("resolve TLS trust bundle: {error}")
-                    })?;
-                    tls_roots = Some(utf8(resolved.as_path().as_os_str(), "TLS trust bundle")?);
-                    builder.readable(resolved)
-                } else {
-                    builder
-                }
+                    futures_util::future::try_join(builder, trust::export(Some(&request))).await?;
+                let (builder, file) = trust::grant(builder, roots)?;
+                tls_roots = file;
+                builder
             };
             #[cfg(not(target_os = "macos"))]
             let builder = builder.await?;
             Network::Allowed(create_sandbox(build_config(builder, ipc), level).await?)
         } else {
+            #[cfg(target_os = "macos")]
+            {
+                tls_roots = None;
+            }
             let builder = confined_builder(builder, &request).await?;
             Network::Denied(create_sandbox(build_config(builder, ipc), level).await?)
         };
