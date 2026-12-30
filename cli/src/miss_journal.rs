@@ -980,13 +980,29 @@ impl PrepareContext<'_> {
             .map_or(self.drain.build_host, |family| family.host_triple())
     }
 
-    fn graph_key(&self, key: &str) -> String {
+    fn exact_graph_key(&self, key: &str) -> String {
         let host = self.graph_host();
         if host == self.drain.build_host {
-            key.to_owned()
+            format!("{key}-exact")
         } else {
             format!("{key}-runner-{host}")
         }
+    }
+
+    // On the same host a consumer graph also answers an exact query.
+    // A drain skips the feature scan, so its own graph cannot replace
+    // the consumer's graph or supply a timestamp for predictions.
+    async fn load_graph(
+        &self,
+        config: &StowConfig,
+        key: &str,
+    ) -> stow_types::error::Result<Option<crate::ExpandedDependencyGraph>> {
+        if self.graph_host() == self.drain.build_host
+            && let Some(graph) = crate::lockfile_graph_cache::load(config, key).await?
+        {
+            return Ok(Some(graph));
+        }
+        crate::lockfile_graph_cache::load(config, &self.exact_graph_key(key)).await
     }
 }
 
@@ -1124,11 +1140,10 @@ async fn rederive_memoized_graph(
             }
         }
     };
-    // Projected host conditions belong only to the runner's memo.
     if !expanded_cache_key.is_empty()
         && let Err(error) = crate::lockfile_graph_cache::store(
             config,
-            &ctx.graph_key(expanded_cache_key),
+            &ctx.exact_graph_key(expanded_cache_key),
             &expanded,
         )
         .await
@@ -1168,9 +1183,7 @@ async fn prepare_group(
     let mut expanded = if key.expanded_cache_key.is_empty() {
         None
     } else {
-        match crate::lockfile_graph_cache::load(config, &ctx.graph_key(&key.expanded_cache_key))
-            .await
-        {
+        match ctx.load_graph(config, &key.expanded_cache_key).await {
             Ok(None) => {
                 tracing::warn!(
                     journal = %journal.display(),
@@ -1554,8 +1567,12 @@ mod tests {
         let env = SessionEnv::of_this_process().unwrap();
         let foreign = PrepareContext::new(target, saved.recorded_build_host(), true, &env);
         let native = PrepareContext::new(target, target, true, &env);
-        assert_ne!(foreign.graph_key("build"), native.graph_key("build"));
-        assert_eq!(native.graph_key("build"), "build");
+        assert_ne!(
+            foreign.exact_graph_key("build"),
+            native.exact_graph_key("build")
+        );
+        assert_ne!(native.exact_graph_key("build"), "build");
+        assert_ne!(foreign.exact_graph_key("build"), "build");
     }
 
     /// Two builds of one daemon that share a target directory each keep
@@ -1636,12 +1653,23 @@ mod tests {
         )
     }
 
+    fn drain_context<'a>(
+        inputs: &crate::lockfile_graph_cache::KeyInputs<'a>,
+    ) -> PrepareContext<'a> {
+        PrepareContext::new(
+            inputs.target,
+            inputs.host_target,
+            inputs.target_given,
+            inputs.env,
+        )
+    }
+
     /// A session journal whose keyed store is absent re-derives the
     /// graph by memo: the sidecar's recorded inputs still hash to the
     /// journal's key, so the drain mints off the derived graph and
-    /// fills the store under the build's key (stow#588).
+    /// fills the exact memo for the build's inputs (stow#588).
     #[tokio::test]
-    async fn a_session_journal_drain_memoizes_rederivation_under_the_builds_key() {
+    async fn a_session_journal_drain_memoizes_rederivation_without_claiming_feature_evidence() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = test_config(dir.path());
         let (project, mut key_inputs) = keyed_project(dir.path());
@@ -1675,7 +1703,20 @@ mod tests {
             !journal.exists(),
             "the memo-derived group posted, so the journal is gone"
         );
-        let expanded = crate::lockfile_graph_cache::load(&config, &build_key)
+        assert!(
+            crate::lockfile_graph_cache::load(&config, &build_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::lockfile_graph_cache::inserted_at(&config, &build_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let expanded = drain_context(&key_inputs)
+            .load_graph(&config, &build_key)
             .await
             .expect("load")
             .expect("memoized graph");
@@ -1723,7 +1764,8 @@ mod tests {
             "a fully drained journal leaves no context sidecar"
         );
         assert!(
-            crate::lockfile_graph_cache::load(&config, &build_key)
+            drain_context(&key_inputs)
+                .load_graph(&config, &build_key)
                 .await
                 .expect("load")
                 .is_none(),
@@ -1762,7 +1804,8 @@ mod tests {
             "a command-held gate keeps the units journaled"
         );
         assert!(
-            crate::lockfile_graph_cache::load(&config, &build_key)
+            drain_context(&key_inputs)
+                .load_graph(&config, &build_key)
                 .await
                 .expect("load")
                 .is_none(),
@@ -1818,7 +1861,8 @@ mod tests {
             "the group that could not re-derive stayed journaled"
         );
         assert!(
-            crate::lockfile_graph_cache::load(&config, &build_key)
+            drain_context(&key_inputs)
+                .load_graph(&config, &build_key)
                 .await
                 .expect("load")
                 .is_none(),
