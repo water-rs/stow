@@ -144,6 +144,12 @@ pub async fn test_builder() -> stow_types::error::Result<(SandboxConfigBuilder, 
     let dir = smol::unblock(|| {
         use std::os::unix::fs::PermissionsExt as _;
 
+        // Darwin's per-user temporary path can consume over half of sun_path
+        // before a test creates its own project and daemon. Use the system
+        // temporary root (_PATH_TMP in paths.h) for the private directory.
+        #[cfg(target_os = "macos")]
+        let root = Path::new("/tmp").canonicalize()?;
+        #[cfg(not(target_os = "macos"))]
         let root = std::env::temp_dir().canonicalize()?;
         tempfile::Builder::new()
             .prefix("")
