@@ -375,25 +375,46 @@ async fn run_sandboxed_test(
         )
     })?;
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    let ((builder, _dir), roots) =
+        futures_util::future::try_join(crate::sandbox::test_builder(), async {
+            if config.offline {
+                Ok(None)
+            } else {
+                // Cargo applied its environment before starting the runner.
+                crate::sandbox::trust::export(None).await
+            }
+        })
+        .await?;
+    #[cfg(all(unix, not(target_os = "macos")))]
     let (builder, _dir) = crate::sandbox::test_builder().await?;
     #[cfg(not(unix))]
     let builder = SandboxConfigBuilder::default().executable_working_dir(true);
     if config.offline {
-        let builder = configure_builder(builder, exe, env, config)?;
+        let builder = configure_builder(builder, exe, env, config, None)?;
         let sandbox = create_sandbox(builder.build(), config.mode).await?;
-        run_in_sandbox(&sandbox, &exe_str, &args_str, cwd, &audit_dir, config).await
+        run_in_sandbox(&sandbox, &exe_str, &args_str, cwd, &audit_dir, config, None).await
     } else {
         let log = NetworkAuditLog::rolling_daily(&audit_dir, config.audit_files)
             .map_err(|error| stow_types::stow_error!("open the network audit log: {error}"))?;
+        #[cfg(not(target_os = "macos"))]
+        let roots: Option<PathBuf> = None;
         let builder = configure_builder(
             builder.network(Audited::new(AllowAll, log)),
             exe,
             env,
             config,
+            roots.as_deref(),
         )?;
+        #[cfg(target_os = "macos")]
+        let (builder, tls_roots) = crate::sandbox::trust::grant(builder, roots)?;
+        #[cfg(not(target_os = "macos"))]
+        let tls_roots = None;
         let sandbox = create_sandbox(builder.build(), config.mode).await?;
-        run_in_sandbox(&sandbox, &exe_str, &args_str, cwd, &audit_dir, config).await
+        run_in_sandbox(
+            &sandbox, &exe_str, &args_str, cwd, &audit_dir, config, tls_roots,
+        )
+        .await
     }
 }
 
@@ -402,6 +423,7 @@ fn configure_builder<N: NetworkPolicy>(
     exe: &Path,
     env: &SessionEnv,
     config: &TestSandboxConfig,
+    trust_file: Option<&Path>,
 ) -> stow_types::error::Result<SandboxConfigBuilder<N, heel::IpcUnconfigured>> {
     builder = builder
         .process_isolation(heel::ProcessIsolation::Subreaper)
@@ -411,8 +433,10 @@ fn configure_builder<N: NetworkPolicy>(
     let mut grants: Vec<(PathBuf, Access)> = Vec::new();
     collect_common_test_grants(exe, env.cwd(), config, &mut grants);
 
+    let mut deny_writes = None;
     match config.mode {
         TestSandboxMode::Protect => {
+            deny_writes = Some(WriteDenylist::persistence());
             builder = builder
                 .filesystem_strict(false)
                 .writable_file_system(true)
@@ -422,8 +446,7 @@ fn configure_builder<N: NetworkPolicy>(
                         .allow_hardware(false)
                         .build(),
                 )
-                .read_denylist(ReadDenylist::credentials())
-                .write_denylist(WriteDenylist::persistence());
+                .read_denylist(ReadDenylist::credentials());
         }
         TestSandboxMode::Pure => {
             #[cfg(not(windows))]
@@ -478,7 +501,19 @@ fn configure_builder<N: NetworkPolicy>(
     for (resolved, access) in heel::resolve_paths(requests)
         .map_err(|error| stow_types::stow_error!("resolve test sandbox grants: {error}"))?
     {
+        // Even an explicit write grant on the file or an ancestor must
+        // leave the trust bundle read-only.
+        if access.can_write() && trust_file.is_some_and(|file| file.starts_with(resolved.as_path()))
+        {
+            deny_writes.get_or_insert_with(WriteDenylist::persistence);
+        }
         builder = builder.grant(resolved, access);
+    }
+    if let Some(mut denied) = deny_writes {
+        if let Some(dir) = trust_file.and_then(Path::parent) {
+            denied = denied.deny(dir);
+        }
+        builder = builder.write_denylist(denied);
     }
 
     Ok(builder)
@@ -729,6 +764,7 @@ async fn run_in_sandbox<N: NetworkPolicy>(
     cwd: &Path,
     audit_dir: &Path,
     config: &TestSandboxConfig,
+    tls_roots: Option<String>,
 ) -> stow_types::error::Result<ExitStatus> {
     let recorder = match sandbox.record_denials().await {
         Ok(recorder) => Some(recorder),
@@ -743,6 +779,11 @@ async fn run_in_sandbox<N: NetworkPolicy>(
         .command(exe)
         .args(args.iter().cloned())
         .env(STOW_IN_SANDBOX_ENV, "1")
+        .envs(
+            tls_roots
+                .into_iter()
+                .map(|file| ("SSL_CERT_FILE".to_owned(), file)),
+        )
         .current_dir(cwd)
         .status()
         .await

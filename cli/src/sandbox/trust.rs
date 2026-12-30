@@ -24,15 +24,16 @@ fn configured(dir: &Path, args: &[OsString], home: &Path) -> bool {
         })
 }
 
-pub(super) async fn export(request: &super::SandboxRequest<'_>) -> Result<Option<PathBuf>> {
+pub async fn export(request: Option<&super::SandboxRequest<'_>>) -> Result<Option<PathBuf>> {
     if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
         return Ok(None);
     }
     let home = crate::config::require_cargo_home()?;
-    let dir = request.cargo_dir.to_owned();
-    let args = request.cargo_args.to_vec();
+    // Cargo has already applied its configuration when invoking a test
+    // runner. A build launcher still has to check what Cargo will set.
+    let cargo = request.map(|r| (r.cargo_dir.to_owned(), r.cargo_args.to_vec()));
     smol::unblock(move || {
-        if configured(&dir, &args, &home) {
+        if cargo.is_some_and(|(dir, args)| configured(&dir, &args, &home)) {
             return Ok(None);
         }
         let roots = rustls_native_certs::load_native_certs();
@@ -45,6 +46,21 @@ pub(super) async fn export(request: &super::SandboxRequest<'_>) -> Result<Option
         publish(&directory(&home.canonicalize()?), roots.certs).map(Some)
     })
     .await
+}
+
+type Builder<N> = heel::SandboxConfigBuilder<N, heel::IpcUnconfigured>;
+
+pub fn grant<N: heel::NetworkPolicy>(
+    builder: Builder<N>,
+    path: Option<PathBuf>,
+) -> Result<(Builder<N>, Option<String>)> {
+    let Some(path) = path else {
+        return Ok((builder, None));
+    };
+    let resolved = heel::ResolvedPath::new(path)
+        .map_err(|error| stow_types::stow_error!("resolve TLS trust bundle: {error}"))?;
+    let file = super::utf8(resolved.as_path().as_os_str(), "TLS trust bundle")?;
+    Ok((builder.readable(resolved), Some(file)))
 }
 
 fn publish(dir: &Path, mut roots: Vec<CertificateDer<'_>>) -> Result<PathBuf> {

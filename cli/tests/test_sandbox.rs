@@ -358,6 +358,110 @@ fn assert_unsandboxed_secret_visible(fx: &ProbeFixture, mode: Option<&str>, reas
     );
 }
 
+#[cfg(target_os = "macos")]
+fn probe_trust(case: &str) {
+    let file = std::env::var_os("SSL_CERT_FILE");
+    let dir = std::env::var_os("SSL_CERT_DIR");
+    let receipt = std::env::var_os("PROBE_GRANTED_WRITE").unwrap();
+    assert_eq!(
+        std::env::var_os("STOW_IN_SANDBOX").is_some(),
+        case != "host"
+    );
+    match case {
+        "host" | "export" | "write" => {
+            assert!(dir.is_none());
+            if case == "host" {
+                assert!(file.is_none());
+            } else {
+                let path = file.expect("exported trust bundle");
+                let error = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                if case == "write" {
+                    return;
+                }
+            }
+            let mut roots = rustls_native_certs::load_native_certs();
+            assert!(roots.errors.is_empty(), "{:?}", roots.errors);
+            assert!(!roots.certs.is_empty(), "no public trust roots in {case}");
+            roots
+                .certs
+                .sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+            let certificates: Vec<&[u8]> = roots.certs.iter().map(AsRef::as_ref).collect();
+            std::fs::write(receipt, serde_json::to_vec(&certificates).unwrap()).unwrap();
+        }
+        "file" => {
+            assert_eq!(file, Some(receipt));
+            assert!(dir.is_none());
+        }
+        "dir" => {
+            assert_eq!(
+                dir.as_deref(),
+                Path::new(&receipt).parent().map(Path::as_os_str)
+            );
+            assert!(file.is_none());
+        }
+        "offline" => assert!(file.is_none() && dir.is_none()),
+        other => panic!("unknown trust probe {other}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_test_runner_preserves_public_trust() {
+    if let Ok(case) = std::env::var("PROBE_TRUST") {
+        probe_trust(&case);
+        return;
+    }
+    let fx = ProbeFixture::new();
+    let run = |mode: &str, case: &str| {
+        let mut cmd = fx.stow(Some(mode));
+        cmd.arg("test-runner")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "macos_test_runner_preserves_public_trust"])
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .env("PROBE_TRUST", case);
+        match case {
+            "file" => {
+                cmd.env("SSL_CERT_FILE", &fx.granted_file);
+            }
+            "dir" => {
+                cmd.env("SSL_CERT_DIR", fx.granted_file.parent().unwrap());
+            }
+            _ => {}
+        }
+        assert_ok(case, &cmd.output().unwrap());
+    };
+    run("off", "host");
+    let expected = std::fs::read(&fx.granted_file).unwrap();
+    for mode in ["pure", "protect"] {
+        std::fs::remove_file(&fx.granted_file).unwrap();
+        run(mode, "export");
+        assert_eq!(std::fs::read(&fx.granted_file).unwrap(), expected);
+        run(mode, "file");
+        run(mode, "dir");
+    }
+    // This grant contains both the receipt and the isolated Cargo home.
+    let parent = fx.cargo_home.parent().unwrap();
+    support::write_global_config(&[&fx.home], &ProbeFixture::config(parent, false));
+    run("pure", "export");
+    let trust = fx.cargo_home.join("stow/trust");
+    let bundles = std::fs::read_dir(trust)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let [bundle] = bundles.as_slice() else {
+        panic!("expected one public trust bundle")
+    };
+    support::write_global_config(&[&fx.home], &ProbeFixture::config(&bundle.path(), false));
+    run("pure", "write");
+    support::write_global_config(&[&fx.home], &ProbeFixture::config(&fx.cargo_home, true));
+    run("pure", "offline");
+}
+
 #[test]
 fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_through() {
     let fx = ProbeFixture::new();
