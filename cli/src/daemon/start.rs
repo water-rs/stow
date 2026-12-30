@@ -236,6 +236,18 @@ impl Succession {
         })
     }
 
+    pub(super) const fn replaying(&self) -> bool {
+        self.first.is_some()
+    }
+
+    /// A later request can meet a different replacement. Only the first
+    /// response to the replay is still waiting for this handoff.
+    pub(super) const fn served(&mut self) {
+        self.first = None;
+        self.until = None;
+        self.pause = FIRST_RECONNECT_PAUSE;
+    }
+
     pub fn status(&mut self) -> Result<StatusReply> {
         status_of_with(self, Started::begin)
     }
@@ -591,12 +603,20 @@ pub fn with_deadline<T: Send + 'static>(
         .wrap_err("spawn the daemon exchange thread")?;
     receiver
         .recv_timeout(bound)
-        .map_err(|_| stow_types::stow_error!("no answer within {} s", bound.as_secs()))?
+        .map_err(|_| stow_types::stow_error!("no answer within {} s", bound.as_secs_f64()))?
 }
 
 enum Attempt {
     Connected(Stream),
     Down,
+}
+
+#[cfg(unix)]
+pub(super) fn bound_stream(stream: &SyncStream, answer: Duration) -> Result<()> {
+    stream
+        .set_read_timeout(Some(answer))
+        .and_then(|()| stream.set_write_timeout(Some(answer)))
+        .wrap_err("bound the daemon connection")
 }
 
 /// Connect once. A missing endpoint or a refused connection means the
@@ -606,10 +626,7 @@ fn try_connect(endpoint: &Path, answer: Duration) -> Result<Attempt> {
     use std::io::ErrorKind;
     match Stream::connect(endpoint) {
         Ok(stream) => {
-            stream
-                .set_read_timeout(Some(answer))
-                .and_then(|()| stream.set_write_timeout(Some(answer)))
-                .wrap_err("bound the daemon connection")?;
+            bound_stream(&stream, answer)?;
             Ok(Attempt::Connected(stream))
         }
         Err(error)
