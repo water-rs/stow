@@ -757,10 +757,7 @@ fn link_config_documents(cargo_dir: &Path, cargo_home: Option<&Path>) -> Vec<(St
     // The walk carries the *injected* cargo home — `Walk::new` would
     // resolve the process `CARGO_HOME` and digest the developer's real
     // global config into every test key (stow#608).
-    let paths: Vec<PathBuf> = cargo_home.map_or_else(
-        || cargo_config2::Walk::new(cargo_dir).collect(),
-        |home| cargo_config2::Walk::with_cargo_home(cargo_dir, Some(home.to_path_buf())).collect(),
-    );
+    let paths: Vec<PathBuf> = config_walk(cargo_dir, cargo_home).collect();
     // Only documents that exist enter the key: two invocation
     // directories whose Walk names only absent files then digest the
     // same set — one key per machine, toolchain and target rather than
@@ -1266,6 +1263,17 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
+fn config_home(dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home
+        .map(Path::to_path_buf)
+        .or_else(|| cargo_config2::cargo_home_with_cwd(dir))?;
+    crate::config::distinct_config_home(dir, &home)
+}
+
+fn config_walk<'a>(dir: &'a Path, home: Option<&Path>) -> cargo_config2::Walk<'a> {
+    cargo_config2::Walk::with_cargo_home(dir, config_home(dir, home))
+}
+
 /// The cargo configuration `cargo-config2` resolves for an invocation
 /// at `cargo_dir` — the `$CARGO_HOME` + ancestor `.cargo/config*` chain
 /// merged and overridden the way cargo does, `target.<cfg>` tables
@@ -1275,10 +1283,8 @@ pub fn cargo_config(
     cargo_dir: &Path,
     cargo_home: Option<&Path>,
 ) -> Result<cargo_config2::Config, cargo_config2::Error> {
-    let mut options = cargo_config2::ResolveOptions::default();
-    if let Some(home) = cargo_home {
-        options = options.cargo_home(Some(home.to_path_buf()));
-    }
+    let options =
+        cargo_config2::ResolveOptions::default().cargo_home(config_home(cargo_dir, cargo_home));
     cargo_config2::Config::load_with_options(cargo_dir, options)
 }
 
@@ -1337,10 +1343,7 @@ pub fn cargo_config_documents(
     cargo_home: Option<&Path>,
 ) -> Vec<(String, toml_edit::DocumentMut)> {
     let mut documents = Vec::new();
-    let walk = cargo_home.map_or_else(
-        || cargo_config2::Walk::new(cargo_dir),
-        |home| cargo_config2::Walk::with_cargo_home(cargo_dir, Some(home.to_path_buf())),
-    );
+    let walk = config_walk(cargo_dir, cargo_home);
     // The walk yields closest-first and only existing files — reverse
     // to keep the documents in cargo's merge order.
     for path in walk.collect::<Vec<_>>().into_iter().rev() {
@@ -1692,6 +1695,34 @@ mod tests {
     use super::*;
 
     const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_home_alias_contributes_only_the_ancestor_config() {
+        let fixture = isolated_project(include_str!("../tests/fixtures/conditional-flags.toml"));
+        let project = &fixture.project;
+        let local = project.join(".cargo");
+        let alias = project.join("alias");
+        std::os::unix::fs::symlink(&local, &alias).unwrap();
+        let expected = link_config_documents(project, Some(&local));
+        assert_eq!(expected.len(), 1);
+        for home in [&alias, &PathBuf::from("alias")] {
+            assert_eq!(link_config_documents(project, Some(home)), expected);
+            let docs = cargo_config_documents(project, &[], Some(home));
+            assert_eq!(docs.len(), 1);
+            assert_eq!(docs[0].0, expected[0].0);
+        }
+        // Equal contents in two different directories still merge twice.
+        std::fs::copy(
+            local.join("config.toml"),
+            fixture.cargo_home.join("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            link_config_documents(project, Some(&fixture.cargo_home)).len(),
+            2
+        );
+    }
 
     /// A project directory whose cargo config chain is exactly `config`:
     /// the fixture's own environment answers `CARGO_HOME` with an empty

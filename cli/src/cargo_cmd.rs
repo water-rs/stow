@@ -1463,7 +1463,7 @@ impl ProjectContext {
     /// Everything `load` resolves without waiting on rustc: the workspace
     /// layout, and both probes already running beside it.
     fn begin(invocation: &CargoInvocation) -> stow_types::error::Result<PendingProjectContext> {
-        let env = SessionEnv::of_this_process()?;
+        let env = SessionEnv::of_this_process()?.for_project(false);
         let invocation_dir = env.cwd().to_path_buf();
         let metadata_args = MetadataArgs::parse(&invocation_dir, &invocation.cargo_args)?;
         // Cargo's target chain: spelled `--target`(s), then

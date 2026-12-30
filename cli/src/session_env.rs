@@ -22,6 +22,7 @@ pub struct SessionEnv {
     /// resolved from `environ` the way cargo does. `None` when neither
     /// `CARGO_HOME` nor a home directory is available.
     cargo_home: Option<PathBuf>,
+    pub(crate) config_probe: Option<std::sync::Arc<crate::workspace_deps::ConfigProbe>>,
     pub(crate) compilers: crate::toolchain::CompilerContext,
 }
 
@@ -41,8 +42,18 @@ impl SessionEnv {
             environ,
             cwd,
             cargo_home,
+            config_probe: None,
             compilers: crate::toolchain::CompilerContext::default(),
         }
+    }
+
+    /// One compiler answer for the graph, its lookup key and journal.
+    /// A new invocation or drain group always gets a new snapshot.
+    pub(crate) fn for_project(mut self, detached: bool) -> Self {
+        self.config_probe = Some(std::sync::Arc::new(
+            crate::workspace_deps::ConfigProbe::new(detached),
+        ));
+        self
     }
 
     /// Coordinate process creation with writes to executables.
@@ -91,6 +102,21 @@ impl SessionEnv {
     #[must_use]
     pub fn cargo_home(&self) -> Option<&Path> {
         self.cargo_home.as_deref()
+    }
+
+    /// Resolve config under the build's environment, including when the
+    /// process doing the lookup is a detached daemon.
+    pub(crate) fn cargo_config(
+        &self,
+        dir: &Path,
+    ) -> Result<cargo_config2::Config, cargo_config2::Error> {
+        let home = self
+            .cargo_home()
+            .and_then(|home| crate::config::distinct_config_home(dir, home));
+        let options = cargo_config2::ResolveOptions::default()
+            .cargo_home(home)
+            .env(self.environ().iter().cloned());
+        cargo_config2::Config::load_with_options(dir, options)
     }
 
     /// The value of `key`; a name compares as the platform compares
@@ -407,5 +433,7 @@ mod tests {
         );
         assert_eq!(env.cargo_home(), Some(home.path().join(".cargo").as_path()));
         assert_eq!(env.home_dir().as_deref(), Some(home.path()));
+        let empty = env.clone().with_var("CARGO_HOME", "");
+        assert_eq!(empty.cargo_home(), env.cargo_home());
     }
 }

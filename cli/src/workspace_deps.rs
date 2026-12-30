@@ -439,16 +439,6 @@ fn clear_stow_rustc_wrappers(command: &mut Command, current_dir: &Path, env: &Se
     }
 }
 
-fn session_cargo_config(
-    current_dir: &Path,
-    env: &SessionEnv,
-) -> Result<cargo_config2::Config, cargo_config2::Error> {
-    let options = cargo_config2::ResolveOptions::default()
-        .cargo_home(env.cargo_home().map(Path::to_path_buf))
-        .env(env.environ().iter().cloned());
-    cargo_config2::Config::load_with_options(current_dir, options)
-}
-
 /// Compiler inputs shared across one Cargo graph. Explicit target
 /// invocations suppress target flags on the host but still pass the
 /// deployment environment to every build script and rustc invocation.
@@ -467,12 +457,116 @@ impl Default for ProjectInputs {
     }
 }
 
-fn project_inputs(
+pub const CONFIG_PROBE: &str = "__project-inputs";
+
+/// The first reader can be prediction, enrichment or the miss journal.
+/// They can overlap on blocking threads, but must observe one answer.
+#[derive(Debug)]
+pub struct ConfigProbe {
+    detached: bool,
+    answer: std::sync::OnceLock<ProbeResult>,
+}
+
+#[derive(Debug)]
+struct ProbeResult {
+    directory: PathBuf,
+    arguments: Vec<OsString>,
+    target: String,
+    inputs: Result<Option<ProjectInputs>, String>,
+}
+
+impl ConfigProbe {
+    pub(crate) const fn new(detached: bool) -> Self {
+        Self {
+            detached,
+            answer: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+pub fn conditional_target(document: &toml_edit::DocumentMut) -> bool {
+    document
+        .get("target")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|table| table.iter().any(|(key, _)| key.starts_with("cfg(")))
+}
+
+/// cargo-config2 applies `ResolveOptions::env` to config values, but
+/// rustc --print cfg inherits the process environment and directory.
+/// Evaluate here, before starting a runtime or contacting the daemon.
+pub fn write_project_inputs(
+    target: &std::ffi::OsStr,
+    args: &[OsString],
+) -> stow_types::error::Result<()> {
+    let target = target
+        .to_str()
+        .ok_or_else(|| stow_types::stow_error!("non-UTF-8 Cargo target"))?;
+    let env = SessionEnv::of_this_process()?;
+    let inputs = project_inputs(env.cwd(), args, &env, target)?;
+    serde_json::to_writer(std::io::stdout().lock(), &inputs).wrap_err("write Cargo compiler inputs")
+}
+
+pub fn project_inputs(
     current_dir: &Path,
     cargo_args: &[OsString],
     env: &SessionEnv,
     target: &str,
 ) -> stow_types::error::Result<Option<ProjectInputs>> {
+    let Some(probe) = &env.config_probe else {
+        return read_project_inputs(current_dir, cargo_args, env, target);
+    };
+    let answer = probe.answer.get_or_init(|| ProbeResult {
+        directory: current_dir.to_owned(),
+        arguments: cargo_args.to_vec(),
+        target: target.to_owned(),
+        inputs: read_project_inputs(current_dir, cargo_args, env, target)
+            .map_err(|error| error.to_string()),
+    });
+    if answer.directory != current_dir || answer.arguments != cargo_args || answer.target != target
+    {
+        return Err(stow_types::stow_error!(
+            "Cargo compiler inputs requested for a different invocation in the same session"
+        ));
+    }
+    answer.inputs.clone().map_err(stow_types::error::Error::msg)
+}
+
+fn read_project_inputs(
+    current_dir: &Path,
+    cargo_args: &[OsString],
+    env: &SessionEnv,
+    target: &str,
+) -> stow_types::error::Result<Option<ProjectInputs>> {
+    if env
+        .config_probe
+        .as_ref()
+        .is_some_and(|probe| probe.detached)
+        && crate::mold::cargo_config_documents(current_dir, cargo_args, env.cargo_home())
+            .iter()
+            .any(|(_, document)| conditional_target(document))
+    {
+        let exe = std::env::current_exe().wrap_err("locate Cargo config probe")?;
+        let mut command = std::process::Command::new(exe);
+        command
+            .env_clear()
+            .envs(env.environ().iter().cloned())
+            .current_dir(current_dir)
+            .arg(CONFIG_PROBE)
+            .arg(target)
+            .args(cargo_args);
+        let output = env
+            .exec_write_gate()
+            .output_command(&mut command)
+            .wrap_err("run Cargo config probe")?;
+        if !output.status.success() {
+            return Err(stow_types::stow_error!(
+                "Cargo config probe failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        return serde_json::from_slice(&output.stdout).wrap_err("read Cargo compiler inputs");
+    }
     // Cargo's CLI config layer is not evaluated by cargo-config2. An
     // unmodelled override cannot silently turn into a stock compile.
     for (_, doc) in crate::mold::config_arg_documents(current_dir, cargo_args) {
@@ -497,7 +591,8 @@ fn project_inputs(
             }
         }
     }
-    let mut cfg = session_cargo_config(current_dir, env)
+    let mut cfg = env
+        .cargo_config(current_dir)
         .wrap_err("load Cargo compiler flag configuration")?;
     // A cfg probe must not re-enter the daemon currently planning this unit.
     for wrapper in [
@@ -534,7 +629,7 @@ fn project_inputs(
 }
 
 fn stow_wrappers_to_clear(current_dir: &Path, env: &SessionEnv) -> (bool, bool) {
-    match session_cargo_config(current_dir, env) {
+    match env.cargo_config(current_dir) {
         Ok(config) => (
             config
                 .build
@@ -659,13 +754,9 @@ pub async fn resolve_exact_dependency_graph_stoppable(
         .wrap_err("materialize Cargo host probe")?;
         // Cargo runs both host probes through the workspace chain. Keep
         // the user's other wrapper in that chain when stow occupies one slot.
-        let config = cargo_config2::Config::load_with_options(
-            current_dir,
-            cargo_config2::ResolveOptions::default()
-                .cargo_home(env.cargo_home().map(Path::to_path_buf))
-                .env(env.environ().iter().cloned()),
-        )
-        .wrap_err("resolve Cargo wrappers for the runner host probe")?;
+        let config = env
+            .cargo_config(current_dir)
+            .wrap_err("resolve Cargo wrappers for the runner host probe")?;
         let available = |wrapper: Option<&Path>| {
             wrapper.is_none_or(|path| {
                 path.as_os_str().is_empty()

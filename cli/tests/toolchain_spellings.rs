@@ -76,3 +76,59 @@ fn an_explicit_target_build_refuses_nothing() {
         .expect("rustc -vV names its host");
     build_without_refusals(&["build", "--offline", "--target", host], &[]);
 }
+
+#[cfg(unix)]
+#[test]
+fn conditional_flags_follow_the_session_compiler_and_wrappers() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = support::tempdir().unwrap();
+    let cargo = root.path().join(".cargo");
+    std::fs::create_dir(&cargo).unwrap();
+    let alias = root.path().join("global");
+    std::os::unix::fs::symlink(&cargo, &alias).unwrap();
+    std::fs::write(
+        cargo.join("config.toml"),
+        include_str!("fixtures/conditional-flags.toml"),
+    )
+    .unwrap();
+    let vv = rustc_output(&["-vV"]);
+    let host = vv.lines().find_map(|l| l.strip_prefix("host: ")).unwrap();
+    let run = |cfg: &str, wrapper: &str| {
+        let bin = root.path().join(cfg);
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["rustc", "outer", "inner"] {
+            let path = bin.join(name);
+            std::fs::write(&path, include_bytes!("fixtures/config-probe.sh")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Command::new(env!("CARGO_BIN_EXE_stow"))
+            .args(["__project-inputs", host])
+            .env_clear()
+            .env("PATH", bin)
+            .env("CARGO_HOME", &alias)
+            .env("PROBE_CFG", cfg)
+            .env("RUSTC_WRAPPER", wrapper)
+            .env("RUSTC_WORKSPACE_WRAPPER", "inner")
+            .current_dir(root.path())
+            .output()
+            .unwrap()
+    };
+    let inputs = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let unix = inputs(run("unix", "outer"));
+    assert_eq!(
+        unix["flags"],
+        serde_json::json!([{"cfg": "selected_by_compiler"}])
+    );
+    let windows = inputs(run("windows", "stow-rustc-wrapper"));
+    assert_eq!(windows["flags"], serde_json::json!([]));
+    let failed = run("fail", "outer");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("resolve Cargo rustflags"));
+}
