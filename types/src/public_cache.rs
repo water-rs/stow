@@ -424,7 +424,7 @@ fn split_package_version_component(component: &str) -> Option<(String, String)> 
 /// cargo places extracted registry sources in. Anchoring the fallback to
 /// this slot keeps an unrelated `<name>-<version>` directory elsewhere in
 /// a path (a vendored copy, a checkout dir) from being read as identity.
-fn is_registry_package_slot(dir: &std::path::Path) -> bool {
+pub(crate) fn is_registry_package_slot(dir: &std::path::Path) -> bool {
     let Some(src) = dir.parent().and_then(|index| index.parent()) else {
         return false;
     };
