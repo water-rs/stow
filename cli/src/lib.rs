@@ -9320,12 +9320,12 @@ async fn build_semantic_fetch_request(
     } else {
         None
     };
-    let build_script_features = native
-        .as_ref()
-        .map_or(unit_node::BuildScriptFeatures::None, |n| {
-            unit_node::BuildScriptFeatures::from_directives(&n.cargo_directives)
-        });
     let build_script = stow_types::upload_plan::BuildScriptInputs::of(native.as_ref());
+    let build_script_features = if native.is_some() {
+        unit_node::BuildScriptFeatures::Emitted(build_script.feature_cfgs.clone())
+    } else {
+        unit_node::BuildScriptFeatures::None
+    };
     let Some(features_json) = resolved_unit_features_json(
         table,
         &crate_name,

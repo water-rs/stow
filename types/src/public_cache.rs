@@ -1574,11 +1574,49 @@ mod tests {
                 .expect("parse");
         let consumer = consumer_of(&request, &own);
         assert_eq!(consumer.cfgs, ["probe_ok"]);
-        // A feature cfg is never a build-script cfg.
+    }
+
+    #[test]
+    fn script_feature_cfgs_reconstruct_the_rustc_key_without_relabelling_the_node() {
+        use crate::upload_plan::BuildScriptInputs;
+        let script = BuildScriptInputs::from_directives(&[
+            "cargo:rustc-cfg=feature=\"extra\"".to_owned(),
+            "cargo::rustc-cfg=feature=\"alpha\"".to_owned(),
+            "cargo::rustc-cfg=feature=\"extra\"".to_owned(),
+        ]);
+        assert_eq!(script.cfgs, [] as [std::string::String; 0]);
+        let parsed = ParsedRustcArgs::parse(&lib_args(&[
+            "--cfg",
+            "feature=\"extra\"",
+            "--cfg",
+            "feature=\"alpha\"",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.features, script.feature_cfgs);
+        let expected = stable_unit_identity_for_package(
+            &parsed,
+            "unicode-ident",
+            "1.0.24",
+            "aarch64-apple-darwin",
+            "1.91.1",
+            &crate::unit_graph::serialize_feature_set(&parsed.features).unwrap(),
+            "[]",
+        )
+        .unwrap();
+        let consumer = consumer_of(&parsed, &script);
         assert_eq!(
-            BuildScriptInputs::from_directives(&["cargo:rustc-cfg=feature=\"x\"".to_owned()]),
-            BuildScriptInputs::default()
+            recomputed_key(&parsed, &consumer, &script),
+            expected.compile_key
         );
+        let mut other = script.clone();
+        other.feature_cfgs.remove("extra");
+        assert_ne!(
+            recomputed_key(&parsed, &consumer, &other),
+            expected.compile_key
+        );
+        assert_eq!(script.exact_mismatch(&other), Some(("feature_cfgs", 1)));
+        assert!(!script.superset_honours(&other));
+        assert!(!other.superset_honours(&script));
     }
 
     /// Published linking keys keep the serialization they were published
