@@ -6155,7 +6155,7 @@ async fn run_cargo_passthrough_sandboxed(
         cargo_dir: current_dir,
         cargo_args,
         ipc: None,
-        allow_loopback_outbound: is_test_action,
+        is_test_action,
         test_pure_writes,
     };
     envs.extend(crate::sandbox::prepare_toolchain().await?);
@@ -6668,7 +6668,7 @@ async fn sandboxed_cargo_run(
         cargo_dir: plan.current_dir,
         cargo_args: plan.cargo_args,
         ipc: Some(router),
-        allow_loopback_outbound: is_test_action,
+        is_test_action,
         test_pure_writes,
     };
     launch

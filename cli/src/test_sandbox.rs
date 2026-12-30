@@ -375,15 +375,19 @@ async fn run_sandboxed_test(
         )
     })?;
 
+    #[cfg(unix)]
+    let (builder, _dir) = crate::sandbox::test_builder().await?;
+    #[cfg(not(unix))]
+    let builder = SandboxConfigBuilder::default().executable_working_dir(true);
     if config.offline {
-        let builder = configure_builder(SandboxConfigBuilder::default(), exe, env, config)?;
+        let builder = configure_builder(builder, exe, env, config)?;
         let sandbox = create_sandbox(builder.build(), config.mode).await?;
         run_in_sandbox(&sandbox, &exe_str, &args_str, cwd, &audit_dir, config).await
     } else {
         let log = NetworkAuditLog::rolling_daily(&audit_dir, config.audit_files)
             .map_err(|error| stow_types::stow_error!("open the network audit log: {error}"))?;
         let builder = configure_builder(
-            SandboxConfigBuilder::default().network(Audited::new(AllowAll, log)),
+            builder.network(Audited::new(AllowAll, log)),
             exe,
             env,
             config,
@@ -402,7 +406,6 @@ fn configure_builder<N: NetworkPolicy>(
     builder = builder
         .process_isolation(heel::ProcessIsolation::Subreaper)
         .broker_sync_wake_up(false)
-        .executable_working_dir(true)
         .allow_loopback_outbound(!cfg!(windows) || !config.offline);
 
     let mut grants: Vec<(PathBuf, Access)> = Vec::new();

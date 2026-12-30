@@ -72,6 +72,8 @@ fn loopback_and_temp_work() {
     }
 
     let tmp_file = std::env::temp_dir().join("stow-test-sandbox-tmp-probe");
+    #[cfg(unix)]
+    test_sandbox_probe::check_socket_dir(Path::new(&conf["granted_write"]));
     std::fs::write(&tmp_file, "ok").expect("write temp_dir");
     assert_eq!(std::fs::read_to_string(&tmp_file).expect("read temp_dir"), "ok");
 
@@ -200,6 +202,24 @@ struct ProbeFixture {
 }
 
 impl ProbeFixture {
+    fn config(granted_dir: &Path, offline: bool) -> String {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["cache"]["remote"] = toml_edit::value(false);
+        let mut grants = toml_edit::Array::new();
+        grants.push(granted_dir.to_str().unwrap());
+        doc["test_sandbox"]["write"] = toml_edit::value(grants);
+        doc["test_sandbox"]["offline"] = toml_edit::value(offline);
+        doc.to_string()
+    }
+
+    #[cfg(unix)]
+    fn check_cleanup(&self) {
+        let receipt = self.granted_file.with_file_name("socket-dir");
+        let dir = std::fs::read_to_string(&receipt).expect("test bound a nested socket");
+        assert!(!Path::new(&dir).try_exists().unwrap(), "retained {dir}");
+        std::fs::remove_file(receipt).unwrap();
+    }
+
     fn new() -> Self {
         let root = support::tempdir().expect("tempdir");
         let project = root.path().join("project");
@@ -234,9 +254,7 @@ impl ProbeFixture {
             ),
         )
         .expect("write probe.conf");
-        let granted_toml = granted_dir.display().to_string().replace('\\', "\\\\");
-        let stow_cfg =
-            format!("[cache]\nremote = false\n\n[test_sandbox]\nwrite = [\"{granted_toml}\"]\n");
+        let stow_cfg = Self::config(&granted_dir, false);
         setup_isolated_cargo(&project, &home, &cargo_home, &cache, &stow_cfg);
 
         // Strip `rustc-wrapper` from the isolated cargo config so plain `cargo`
@@ -371,6 +389,8 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
         ]);
         let protect_out = protect_cmd.output().expect("run cargo");
         assert_ok("protect test sandbox loopback_and_temp_work", &protect_out);
+        #[cfg(unix)]
+        fx.check_cleanup();
 
         let cred_out = fx.run_cargo(
             Some("protect"),
@@ -410,6 +430,8 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
         "pure test sandbox",
         &pure_probes.output().expect("run cargo"),
     );
+    #[cfg(unix)]
+    fx.check_cleanup();
     assert_eq!(
         std::fs::read_to_string(&fx.home_cargo_cfg).expect("read home cargo config"),
         "[build]\n"
@@ -441,9 +463,14 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
         "STOW_TEST_SANDBOX=off should disable sandboxing and let STOW_PROBE_SECRET_TOKEN through",
     );
 
-    // 6. `stow test` under `STOW_TEST_SANDBOX=pure` enforces the same pure
-    // confinement inside `BuildSandbox` (with direct loopback allowed and
-    // `STOW_IN_SANDBOX=1` preventing nested sandbox creation).
+    assert_stow_test_is_pure(&fx);
+    #[cfg(unix)]
+    assert_offline_test_directory(&fx);
+}
+
+// BuildSandbox supplies the test directory when the inner runner sees
+// STOW_IN_SANDBOX and skips creating a nested sandbox.
+fn assert_stow_test_is_pure(fx: &ProbeFixture) {
     assert_ok(
         "stow test in pure mode",
         &fx.run_stow(
@@ -460,4 +487,22 @@ fn plain_cargo_test_sandboxes_in_protect_and_pure_modes_while_cargo_run_passes_t
         !fx.ws_probe_file.exists(),
         "workspace file must not be created under stow test pure mode"
     );
+    #[cfg(unix)]
+    fx.check_cleanup();
+}
+
+#[cfg(unix)]
+fn assert_offline_test_directory(fx: &ProbeFixture) {
+    support::write_global_config(
+        &[&fx.home],
+        &ProbeFixture::config(fx.granted_file.parent().unwrap(), true),
+    );
+    assert_ok(
+        "offline pure test sandbox",
+        &fx.run_cargo(
+            Some("pure"),
+            &["test", "--test", "probes", "loopback_and_temp_work"],
+        ),
+    );
+    fx.check_cleanup();
 }

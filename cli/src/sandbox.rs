@@ -105,11 +105,9 @@ pub struct SandboxRequest<'a> {
     /// The driver's relay to the daemon when the build has a session; a
     /// passthrough cargo registers none and gets no IPC socket.
     pub ipc: Option<IpcRouter>,
-    /// Allow direct loopback outbound connections (`127.0.0.1` / `::1`) inside
-    /// the sandbox. Enabled only for test runs (`stow test` / `stow nextest`),
-    /// never for ordinary builds (`build.rs` / proc-macros stay strictly
-    /// restricted to the proxy).
-    pub allow_loopback_outbound: bool,
+    /// Test runs need a temporary directory for nested sockets and direct
+    /// loopback access. Ordinary builds stay restricted to the proxy.
+    pub is_test_action: bool,
     /// When `Some`, tighten `protect` mode to read-only host + allowlisted
     /// writes (build outputs, `CARGO_TARGET_TMPDIR`, sandbox `TMPDIR`, and
     /// these extra writable paths) so `stow test` / `stow nextest` enforces
@@ -130,9 +128,34 @@ enum Network {
 /// accesses are written to.
 pub struct BuildSandbox {
     network: Network,
+    // Drop the sandbox before removing its working directory.
+    #[cfg(unix)]
+    _test_dir: Option<tempfile::TempDir>,
     audit: DeniedAccessLog,
     #[cfg(target_os = "macos")]
     tls_roots: Option<String>,
+}
+
+/// Heel exports its working directory as TMPDIR. Tests need room for
+/// nested sockets there and may launch helpers they build in it.
+#[cfg(unix)]
+pub async fn test_builder() -> stow_types::error::Result<(SandboxConfigBuilder, tempfile::TempDir)>
+{
+    let dir = smol::unblock(|| {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().canonicalize()?;
+        tempfile::Builder::new()
+            .prefix("")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)
+    })
+    .await
+    .wrap_err("create a private test sandbox directory")?;
+    let builder = SandboxConfigBuilder::default()
+        .working_dir(dir.path())
+        .executable_working_dir(true);
+    Ok((builder, dir))
 }
 
 /// A command as heel spells it: UTF-8 argv and environment — stow works
@@ -219,15 +242,21 @@ impl BuildSandbox {
         };
         let ipc = request.ipc.take();
         let level = request.isolation.level.as_str();
+        #[cfg(unix)]
+        let (builder, test_dir) = if request.is_test_action {
+            let (builder, dir) = test_builder().await?;
+            (builder, Some(dir))
+        } else {
+            (SandboxConfigBuilder::default(), None)
+        };
+        #[cfg(not(unix))]
+        let builder = SandboxConfigBuilder::default();
         #[cfg(target_os = "macos")]
         let mut tls_roots = None;
         let network = if request.confinement.network_allowed() {
             let log = NetworkAuditLog::rolling_daily(&audit.dir, audit.files)
                 .map_err(|error| stow_types::stow_error!("open the network audit log: {error}"))?;
-            let builder = confined_builder(
-                SandboxConfigBuilder::default().network(Audited::new(AllowAll, log)),
-                &request,
-            );
+            let builder = confined_builder(builder.network(Audited::new(AllowAll, log)), &request);
             #[cfg(target_os = "macos")]
             let builder = {
                 let (builder, roots) =
@@ -246,11 +275,13 @@ impl BuildSandbox {
             let builder = builder.await?;
             Network::Allowed(create_sandbox(build_config(builder, ipc), level).await?)
         } else {
-            let builder = confined_builder(SandboxConfigBuilder::default(), &request).await?;
+            let builder = confined_builder(builder, &request).await?;
             Network::Denied(create_sandbox(build_config(builder, ipc), level).await?)
         };
         Ok(Self {
             network,
+            #[cfg(unix)]
+            _test_dir: test_dir,
             audit,
             #[cfg(target_os = "macos")]
             tls_roots,
@@ -476,7 +507,7 @@ fn extend_linux_test_path_grants(
     request: &SandboxRequest<'_>,
     grants: &mut Vec<(PathBuf, Access, &'static str)>,
 ) {
-    if !cfg!(target_os = "linux") || !request.allow_loopback_outbound {
+    if !cfg!(target_os = "linux") || !request.is_test_action {
         return;
     }
     let mut excluded: Vec<PathBuf> = request.source_roots.to_vec();
@@ -516,8 +547,7 @@ async fn confined_builder<N: NetworkPolicy>(
         .broker_sync_wake_up(false)
         .audit_file_read_denials(request.isolation.config.audit_file_read_denials)
         .allow_loopback_outbound(
-            request.allow_loopback_outbound
-                && (!cfg!(windows) || request.confinement.network_allowed()),
+            request.is_test_action && (!cfg!(windows) || request.confinement.network_allowed()),
         );
     // Xcode discovers the installed Metal toolchain through mobileassetd.
     // Without it xcrun can return the placeholder shipped with Xcode.
@@ -1934,7 +1964,7 @@ mod tests {
             cargo_dir: Path::new("/tmp"),
             cargo_args: &args,
             ipc: None,
-            allow_loopback_outbound: false,
+            is_test_action: false,
             test_pure_writes: None,
         };
         let targets = build_targets(&request);
@@ -1981,7 +2011,7 @@ mod tests {
             cargo_dir: Path::new("/tmp/host-project"),
             cargo_args: &host_args,
             ipc: None,
-            allow_loopback_outbound: false,
+            is_test_action: false,
             test_pure_writes: None,
         };
         let cross_build = SandboxRequest {
@@ -1999,7 +2029,7 @@ mod tests {
             cargo_dir: Path::new("/tmp/cross-project"),
             cargo_args: &cross_args,
             ipc: None,
-            allow_loopback_outbound: false,
+            is_test_action: false,
             test_pure_writes: None,
         };
         assert_eq!(
@@ -2074,7 +2104,7 @@ mod tests {
                 cargo_dir: workspace.path(),
                 cargo_args: &args,
                 ipc: None,
-                allow_loopback_outbound: false,
+                is_test_action: false,
                 test_pure_writes: None,
             };
             let config =
