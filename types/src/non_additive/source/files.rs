@@ -26,17 +26,24 @@ pub(super) fn scan(
         }
     }
     let mut seen = BTreeSet::new();
-    let mut pending = vec![Source::root(&package, &manifest.library)?];
-    while let Some(source) = pending.pop() {
-        if !seen.insert(source.clone()) {
+    let mut pending = vec![(Source::root(&package, &manifest.library)?, BTreeSet::new())];
+    while let Some((source, gates)) = pending.pop() {
+        let first = seen.insert(source.clone());
+        if !first && gates.is_empty() {
             continue;
         }
         let text = package.read_to_string(&source.file).ok()?;
         let tokens = text.parse::<TokenStream>().ok()?;
+        // The same source may also be selected through a different gate.
+        // Inspect each selection but count its bindings only once.
+        evidence.module(&gates, &tokens);
+        if !first {
+            continue;
+        }
         if text.contains("mod") {
             modules(&package, tokens.clone(), &source, &mut pending)?;
         }
-        evidence.walk(tokens)?;
+        evidence.walk_file(tokens)?;
     }
     Some(())
 }
@@ -91,14 +98,43 @@ impl Source {
 struct Selectors {
     paths: Vec<String>,
     unconditional: bool,
+    gates: BTreeSet<String>,
 }
 
 impl Selectors {
+    fn enqueue(
+        self,
+        package: &Dir,
+        dir: &Directory,
+        module: Option<String>,
+        pending: &mut Vec<(Source, BTreeSet<String>)>,
+    ) -> Option<()> {
+        if !self.unconditional {
+            pending.push((
+                Source::ordinary(package, &dir.ordinary, &module?)?,
+                self.gates.clone(),
+            ));
+        }
+        for path in self.paths {
+            pending.push((
+                Source::root(package, &dir.explicit.join(path))?,
+                self.gates.clone(),
+            ));
+        }
+        Some(())
+    }
+
     fn record(&mut self, attr: TokenStream) -> Option<()> {
         let mut pending = vec![(attr, false)];
         while let Some((stream, conditional)) = pending.pop() {
             let tokens: Vec<_> = stream.into_iter().collect();
-            if symbol(tokens.first(), "path") {
+            if symbol(tokens.first(), "cfg") {
+                let [_, TokenTree::Group(condition)] = tokens.as_slice() else {
+                    return None;
+                };
+                self.gates
+                    .extend(super::syntax::features(condition.stream())?);
+            } else if symbol(tokens.first(), "path") {
                 let [_, eq, path] = tokens.as_slice() else {
                     return None;
                 };
@@ -130,7 +166,7 @@ fn modules(
     package: &Dir,
     tokens: TokenStream,
     source: &Source,
-    pending: &mut Vec<Source>,
+    pending: &mut Vec<(Source, BTreeSet<String>)>,
 ) -> Option<()> {
     let root = Directory {
         ordinary: source.children.clone(),
@@ -148,7 +184,12 @@ fn modules(
                     return None;
                 };
                 selectors.record(attr.stream())?;
-            } else if punct(tokens.peek(), '!') && symbol(Some(&token), "macro_rules") {
+                continue;
+            }
+            if !ident(Some(&token), "pub") && !ident(Some(&token), "mod") {
+                selectors.gates.clear();
+            }
+            if punct(tokens.peek(), '!') && symbol(Some(&token), "macro_rules") {
                 tokens.next();
                 name(&tokens.next()?)?;
                 let TokenTree::Group(body) = tokens.next()? else {
@@ -179,13 +220,7 @@ fn modules(
                 };
                 let end = tokens.next()?;
                 if punct(Some(&end), ';') {
-                    let dir = directory.as_ref()?;
-                    if !selectors.unconditional {
-                        pending.push(Source::ordinary(package, &dir.ordinary, &module?)?);
-                    }
-                    for path in selectors.paths {
-                        pending.push(Source::root(package, &dir.explicit.join(path))?);
-                    }
+                    selectors.enqueue(package, directory.as_ref()?, module, pending)?;
                 } else if let TokenTree::Group(body) = end
                     && body.delimiter() == Delimiter::Brace
                 {
@@ -261,6 +296,47 @@ mod tests {
             assert!(contains_additively(&request, &request, proof));
         }
         assert!(contains_additively(&["extra".into()], &[], proof));
+    }
+
+    #[test]
+    fn an_unreferenced_module_can_install_an_implementation() {
+        let ambient = "impl crate::Api for crate::S {}";
+        for declaration in [
+            r#"#[cfg(feature="mode")] mod branch;"#,
+            r#"#[cfg(feature="mode")] #[path="branch.rs"] pub(crate) mod implementation;"#,
+            r#"#[cfg(feature="mode")] #[path="branch.rs"] pub(in crate) mod external;
+                #[path="branch.rs"] mod common;"#,
+            r#"#[path="branch.rs"] mod common;
+                #[cfg(feature="mode")] #[path="branch.rs"] mod external;"#,
+            r#"#[cfg(feature="mode")] #[path="branch.rs"] mod first;
+                #[cfg(feature="mode")] #[path="branch.rs"] mod second;"#,
+        ] {
+            restricted(&inspect(
+                MANIFEST,
+                &[("src/lib.rs", declaration), ("src/branch.rs", ambient)],
+            ));
+        }
+        restricted(&inspect(
+            MANIFEST,
+            &[
+                (
+                    "src/lib.rs",
+                    r#"pub mod outer { #[cfg(feature="mode")] mod branch; }"#,
+                ),
+                ("src/outer/branch.rs", ambient),
+            ],
+        ));
+        let allowed = inspect(
+            MANIFEST,
+            &[
+                (
+                    "src/lib.rs",
+                    r#"#[cfg(feature="mode")] #[path="src.in"] mod branch;"#,
+                ),
+                ("src/src.in", "pub struct New; impl crate::Api for New {}"),
+            ],
+        );
+        assert!(contains_additively(&["mode".into()], &[], &allowed));
     }
 
     #[test]

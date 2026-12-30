@@ -1,12 +1,19 @@
 //! Visit Rust token groups. Literals and comments must not add, hide or
 //! terminate a feature predicate. Unreadable syntax is not evidence.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
+use super::resolution::{self, Nested};
 use super::{ManifestFeatures, Restrictions};
 
 type Names = BTreeSet<String>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn features(condition: TokenStream) -> Option<Names> {
+    Some(Predicates::read(condition)?.features)
+}
 
 pub(super) fn name(token: &TokenTree) -> Option<String> {
     let TokenTree::Ident(ident) = token else {
@@ -15,7 +22,7 @@ pub(super) fn name(token: &TokenTree) -> Option<String> {
     Some(spelling(ident))
 }
 
-fn spelling(ident: &proc_macro2::Ident) -> String {
+pub(super) fn spelling(ident: &proc_macro2::Ident) -> String {
     let mut text = ident.to_string();
     if text.starts_with("r#") {
         text.drain(..2);
@@ -86,13 +93,40 @@ impl Predicates {
 #[derive(Default)]
 struct Imports {
     aliases: BTreeMap<String, Names>,
+    traits: Names,
+    exports: BTreeMap<String, Names>,
     globs: Names,
     calls: Names,
     qualified: Names,
     macro_use: bool,
+    local_macros: bool,
+    gated_invocations: Names,
 }
 
 impl Imports {
+    // A local expansion can introduce an impl in expression position.
+    // Resolve this after walking all files, including macro definitions
+    // that were visited after the invocation.
+    fn record_expansion(&mut self, effects: &Nested, gates: &Names) {
+        if effects.invokes_macro {
+            self.gated_invocations.extend(gates.iter().cloned());
+        }
+    }
+
+    fn derives(&mut self, attr: TokenStream) -> Option<()> {
+        let mut tokens = attr.into_iter();
+        if symbol(tokens.next().as_ref(), "derive") {
+            let TokenTree::Group(group) = tokens.next()? else {
+                return None;
+            };
+            let args: Vec<_> = group.stream().into_iter().collect();
+            for path in args.split(|token| punct(Some(token), ',')) {
+                self.invocation(path);
+            }
+        }
+        Some(())
+    }
+
     fn declaration(&mut self, tokens: &[TokenTree]) -> Option<()> {
         let is_use = ident(tokens.first(), "use");
         let is_extern_crate = ident(tokens.first(), "extern") && ident(tokens.get(1), "crate");
@@ -141,11 +175,21 @@ impl Imports {
                 }
             }
             syn::UseTree::Rename(item) => {
-                let key = root.map_or_else(|| spelling(&item.ident), str::to_owned);
-                self.aliases
-                    .entry(key)
-                    .or_default()
-                    .insert(spelling(&item.rename));
+                let key = if item.ident == "self" {
+                    parent.unwrap_or("self").to_owned()
+                } else {
+                    spelling(&item.ident)
+                };
+                let alias = spelling(&item.rename);
+                // A re-export through a local module can rename the
+                // terminal binding again, without naming the original crate.
+                if let Some(root) = root {
+                    self.aliases
+                        .entry(root.to_owned())
+                        .or_default()
+                        .insert(alias.clone());
+                }
+                self.aliases.entry(key).or_default().insert(alias);
             }
             syn::UseTree::Glob(_) => {
                 if let Some(root) = root {
@@ -181,25 +225,46 @@ impl Imports {
         }
     }
 
-    fn external(mut self, manifest: &ManifestFeatures) -> bool {
-        if self.macro_use && !self.calls.is_empty() {
-            return true;
-        }
-        let mut todo: Vec<_> = manifest.dependencies.iter().cloned().collect();
+    fn reachable<'a>(
+        &'a self,
+        roots: impl Iterator<Item = &'a String>,
+        mut visit: impl FnMut(&str, Option<&Names>),
+    ) {
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<_> = roots.collect();
         while let Some(root) = todo.pop() {
-            if self.qualified.contains(&root)
-                || (!self.calls.is_empty() && self.globs.contains(&root))
-            {
-                return true;
-            }
-            if let Some(names) = self.aliases.remove(&root) {
-                if !self.calls.is_disjoint(&names) {
-                    return true;
-                }
-                todo.extend(names);
+            if seen.insert(root) {
+                let names = self.aliases.get(root);
+                visit(root, names);
+                todo.extend(names.into_iter().flatten());
             }
         }
-        false
+    }
+
+    fn restrict(&self, manifest: &ManifestFeatures, blocked: &mut Names) {
+        let mut external = self.macro_use && !self.calls.is_empty();
+        self.reachable(manifest.dependencies.iter(), |root, names| {
+            external |= self.qualified.contains(root)
+                || (!self.calls.is_empty() && self.globs.contains(root))
+                || names.is_some_and(|bindings| !self.calls.is_disjoint(bindings));
+        });
+        if external {
+            blocked.extend(manifest.declared.keys().cloned());
+        } else if !self.exports.is_empty() {
+            // A consumer importing this crate with a glob picks up trait
+            // methods even if the library makes no calls itself. Treat an
+            // imported external binding as a possible trait.
+            let roots = self.traits.iter().chain(&manifest.dependencies).chain(
+                self.aliases
+                    .keys()
+                    .filter(|name| resolution::implicit(name)),
+            );
+            self.reachable(roots, |name, _| {
+                if let Some(gates) = self.exports.get(name) {
+                    blocked.extend(gates.iter().cloned());
+                }
+            });
+        }
     }
 }
 
@@ -207,30 +272,58 @@ impl Imports {
 struct Attributes {
     gated: Predicates,
     required: Option<String>,
-    exported: bool,
+    alternatives: Option<Rc<Names>>,
     macro_use: bool,
+    unknown: bool,
 }
 
 // A positive conjunct is required whenever this item exists. Never
 // infer that about a child of any(), not(), or an unknown predicate.
-fn required_feature(condition: TokenStream) -> Option<String> {
-    let tokens: Vec<_> = condition.into_iter().collect();
-    let single = |part: &[TokenTree]| {
-        if let [key, eq, value] = part
-            && symbol(Some(key), "feature")
-            && punct(Some(eq), '=')
-        {
-            return string(value);
-        }
-        None
-    };
-    if let [op, TokenTree::Group(group)] = tokens.as_slice()
+fn single(part: &[TokenTree]) -> Option<String> {
+    if let [key, eq, value] = part
+        && symbol(Some(key), "feature")
+        && punct(Some(eq), '=')
+    {
+        return string(value);
+    }
+    None
+}
+
+fn required_feature(tokens: &[TokenTree]) -> Option<String> {
+    if let [op, TokenTree::Group(group)] = tokens
         && symbol(Some(op), "all")
     {
         let args: Vec<_> = group.stream().into_iter().collect();
         return args.split(|t| punct(Some(t), ',')).find_map(single);
     }
-    single(&tokens)
+    single(tokens)
+}
+
+// For a module gated by any(a, b), a method added under a can only
+// displace a trait method if the requested build already enabled b.
+fn alternatives(tokens: &[TokenTree]) -> Option<Names> {
+    if let [op, TokenTree::Group(group)] = tokens
+        && symbol(Some(op), "any")
+    {
+        let args: Vec<_> = group.stream().into_iter().collect();
+        return args
+            .split(|t| punct(Some(t), ','))
+            .filter(|a| !a.is_empty())
+            .map(single)
+            .collect();
+    }
+    Some(Names::from([required_feature(tokens)?]))
+}
+
+fn item(tail: &[TokenTree]) -> &[TokenTree] {
+    if !ident(tail.first(), "pub") {
+        return tail;
+    }
+    if matches!(tail.get(1),Some(TokenTree::Group(g)) if g.delimiter()==Delimiter::Parenthesis) {
+        &tail[2..]
+    } else {
+        &tail[1..]
+    }
 }
 
 impl Attributes {
@@ -239,7 +332,7 @@ impl Attributes {
         let head = name(&tokens.next()?);
         let head = head.as_deref();
         self.macro_use |= head == Some("macro_use");
-        self.exported |= head == Some("macro_export");
+        self.unknown |= !resolution::inert(head) && head != Some("cfg_attr");
         if matches!(head, Some("cfg" | "cfg_attr")) {
             let TokenTree::Group(condition) = tokens.next()? else {
                 return None;
@@ -268,8 +361,12 @@ impl Attributes {
                 // is private or there is no next item.
                 blocked.extend(gates.features);
             } else {
+                let tokens: Vec<_> = condition.stream().into_iter().collect();
                 if self.required.is_none() {
-                    self.required = required_feature(condition.stream());
+                    self.required = required_feature(&tokens);
+                }
+                if self.alternatives.is_none() {
+                    self.alternatives = alternatives(&tokens).map(Rc::new);
                 }
                 self.gated.features.extend(gates.features);
                 self.gated.negative.extend(gates.negative);
@@ -278,24 +375,86 @@ impl Attributes {
         Some(())
     }
 
-    fn apply(&self, tail: &[TokenTree], scope: Scope, evidence: &mut Evidence<'_>) {
+    fn apply(&self, tail: &[TokenTree], scope: &Scope, evidence: &mut Evidence<'_>) {
         evidence.imports.macro_use |= self.macro_use && ident(tail.first(), "extern");
+        if self.gated.features.is_empty() {
+            return;
+        }
+        if self.unknown {
+            evidence.blocked.extend(self.gated.features.iter().cloned());
+            return;
+        }
         let public = ident(tail.first(), "pub")
             && !matches!(tail.get(1),Some(TokenTree::Group(g)) if g.delimiter()==Delimiter::Parenthesis);
-        if (scope.is_body && !(scope.implementation && public))
-            || symbol(tail.first(), "compile_error")
-            || implementation(tail)
+        if scope.implementation
+            && public
+            && let Some(guards) = &scope.owner
         {
+            for feature in &self.gated.features {
+                evidence
+                    .conditional
+                    .entry(feature.clone())
+                    .or_default()
+                    .extend(guards.iter().filter(|key| *key != feature).cloned());
+            }
+            return;
+        }
+        if scope.is_body || symbol(tail.first(), "compile_error") || implementation(tail) {
             evidence.blocked.extend(self.gated.features.iter().cloned());
-        } else if public || self.exported {
+            return;
+        }
+        let item = item(tail);
+        let mut effects = Nested::default();
+        let key = effects.binding(item);
+        evidence
+            .imports
+            .record_expansion(&effects, &self.gated.features);
+        if ident(item.first(), "use") {
+            // A trait can change method dispatch without any occurrence
+            // of the imported name, including when imported as an alias.
+            evidence.traits.extend(self.gated.features.iter().cloned());
+            if public && let Some(name) = &key {
+                evidence
+                    .imports
+                    .exports
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(self.gated.features.iter().cloned());
+            }
+        }
+        if ident(item.first(), "mod") {
+            if let Some(TokenTree::Group(body)) = item.get(2) {
+                evidence.module(&self.gated.features, &body.stream());
+            } else if !evidence.resolving_files {
+                // A list of source strings has no filenames to associate
+                // with an out-of-line declaration.
+                evidence.blocked.extend(self.gated.features.iter().cloned());
+            }
+        }
+        let added = self
+            .gated
+            .features
+            .difference(&self.gated.negative)
+            .cloned();
+        if let Some(name) = &key {
+            if (public || ident(item.first(), "mod")) && resolution::implicit(name) {
+                evidence.blocked.extend(added);
+                return;
+            }
+            let entries = if ident(item.first(), "mod") {
+                &mut evidence.modules
+            } else {
+                &mut evidence.shadow
+            };
+            entries.entry(name.clone()).or_default().extend(added);
+        } else {
+            evidence.blocked.extend(added);
+        }
+        if public {
             evidence.blocked.extend(self.gated.negative.iter().cloned());
         } else if !self.gated.negative.is_empty() {
             // A private item can still implement a public function. Save its
             // switch until the rest of the package has been examined.
-            let mut item = tail;
-            if ident(item.first(), "pub") && item.len() >= 2 {
-                item = &item[2..];
-            }
             // A private module or import can be the only route to a
             // public implementation. Keep the condition even if a second
             // module, path override or alias supplies an identically named item.
@@ -311,32 +470,17 @@ impl Attributes {
             } else {
                 danger.always.clone_from(&self.gated.negative);
             }
-            let key = match item {
-                [head, TokenTree::Ident(binding), ..]
-                    if [
-                        "fn", "const", "type", "static", "struct", "enum", "trait", "union", "mod",
-                    ]
-                    .iter()
-                    .any(|n| ident(Some(head), n)) =>
-                {
-                    Some(spelling(binding))
-                }
-                [head, rest @ ..] if ident(Some(head), "use") => rest
-                    .iter()
-                    .take_while(|t| !punct(Some(t), ';'))
-                    .last()
-                    .and_then(name),
-                _ => None,
-            };
             evidence.private.push((key, danger));
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Scope {
     is_body: bool,
     implementation: bool,
+    owner: Option<Rc<Names>>,
+    import: bool,
 }
 
 fn implementation(mut tokens: &[TokenTree]) -> bool {
@@ -349,19 +493,36 @@ fn implementation(mut tokens: &[TokenTree]) -> bool {
 }
 
 impl Scope {
-    fn nested(self, head: &[TokenTree], delimiter: Delimiter) -> Self {
+    fn nested(
+        &self,
+        head: &[TokenTree],
+        delimiter: Delimiter,
+        module_gate: Option<Rc<Names>>,
+    ) -> Self {
         // Only an inline module introduces another list of independent
         // items. A brace in a const argument must not consume the scope of
         // the following body. Trait members have implicit visibility.
-        let item = !self.is_body && delimiter == Delimiter::Brace;
-        let module = item
+        let body = !self.is_body && delimiter == Delimiter::Brace;
+        let module = body
             && matches!(head, [.., keyword, TokenTree::Ident(_)] if ident(Some(keyword), "mod"));
         Self {
             is_body: !module,
             // Only inherent impls permit explicit public members.
-            implementation: item && implementation(head),
+            implementation: body && implementation(head),
+            import: self.import || ident(item(head).first(), "use"),
+            owner: if module {
+                module_gate
+            } else {
+                self.owner.clone()
+            },
         }
     }
+}
+
+#[derive(Default)]
+struct Occurrences {
+    repeated: bool,
+    referenced: bool,
 }
 
 pub(super) struct Evidence<'a> {
@@ -370,7 +531,14 @@ pub(super) struct Evidence<'a> {
     blocked: Names,
     script_cfgs: BTreeMap<String, Names>,
     private: Vec<(Option<String>, Restrictions)>,
-    repeated: HashMap<String, bool>,
+    occurrences: HashMap<String, Occurrences>,
+    shadow: BTreeMap<String, Names>,
+    modules: BTreeMap<String, Names>,
+    paths: Names,
+    traits: Names,
+    dispatch: bool,
+    resolving_files: bool,
+    conditional: BTreeMap<String, Names>,
 }
 
 impl<'a> Evidence<'a> {
@@ -381,20 +549,55 @@ impl<'a> Evidence<'a> {
             blocked: Names::new(),
             script_cfgs: BTreeMap::new(),
             private: Vec::new(),
-            repeated: HashMap::new(),
+            occurrences: HashMap::new(),
+            shadow: BTreeMap::new(),
+            modules: BTreeMap::new(),
+            paths: Names::new(),
+            traits: Names::new(),
+            dispatch: false,
+            resolving_files: false,
+            conditional: BTreeMap::new(),
         }
     }
 
     pub(super) fn finish(mut self) -> Restrictions {
-        if self.imports.external(self.manifest) {
-            self.blocked.extend(self.manifest.declared.keys().cloned());
+        if self.imports.local_macros {
+            self.blocked.append(&mut self.imports.gated_invocations);
         }
-        let mut rules = Restrictions::default();
-        for (key, danger) in self.private {
-            if key
-                .as_ref()
-                .is_some_and(|name| self.repeated.get(name) == Some(&false))
+        if self.dispatch {
+            self.blocked.extend(self.traits);
+        }
+        let wildcard = !self.imports.globs.is_empty();
+        for (name, gates) in self.modules {
+            // A path can previously have resolved via a wildcard, the
+            // prelude, or an extern crate. Qualified segments inside a
+            // different import don't reference this module.
+            if self.paths.contains(&name) || self.manifest.dependencies.contains(&name) || wildcard
             {
+                self.blocked.extend(gates);
+            }
+        }
+        self.imports.restrict(self.manifest, &mut self.blocked);
+        for (name, gates) in self.shadow {
+            if wildcard
+                || self
+                    .occurrences
+                    .get(&name)
+                    .is_some_and(|seen| seen.repeated && seen.referenced)
+            {
+                self.blocked.extend(gates);
+            }
+        }
+        let mut rules = Restrictions {
+            when_active: self.conditional,
+            ..Restrictions::default()
+        };
+        for (key, danger) in self.private {
+            if key.as_ref().is_some_and(|name| {
+                self.occurrences
+                    .get(name)
+                    .is_some_and(|seen| !seen.repeated)
+            }) {
                 continue;
             }
             self.blocked.extend(danger.always);
@@ -525,12 +728,60 @@ impl<'a> Evidence<'a> {
         }
     }
 
+    pub(super) fn module(&mut self, gates: &Names, body: &TokenStream) {
+        if gates.is_empty() {
+            return;
+        }
+        let mut effects = Nested::default();
+        if !effects.independent(body.clone()) {
+            self.blocked.extend(gates.iter().cloned());
+        }
+        self.imports.record_expansion(&effects, gates);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn walk_file(&mut self, source: TokenStream) -> Option<()> {
+        self.resolving_files = true;
+        self.walk(source)
+    }
+
+    fn reference(
+        &mut self,
+        id: &proc_macro2::Ident,
+        head: &[TokenTree],
+        tail: &[TokenTree],
+        scope: &Scope,
+    ) -> Option<()> {
+        self.imports.declaration(tail)?;
+        if ident(head.last(), "trait") {
+            self.imports.traits.insert(spelling(id));
+        }
+        self.imports.local_macros |= symbol(tail.first(), "macro_rules") && punct(tail.get(1), '!');
+        let in_use = scope.import || ident(item(head).first(), "use");
+        if !in_use && punct(tail.get(1), ':') && punct(tail.get(2), ':') {
+            self.dispatch = true;
+            if !matches!(head, [.., a,b] if punct(Some(a), ':') && punct(Some(b), ':')) {
+                self.paths.insert(spelling(id));
+            }
+        }
+        let entry = self
+            .occurrences
+            .entry(spelling(id))
+            .and_modify(|seen| seen.repeated = true)
+            .or_default();
+        if !entry.referenced && !in_use {
+            entry.referenced = !resolution::definition(head.last());
+        }
+        Some(())
+    }
+
     pub(super) fn walk(&mut self, source: TokenStream) -> Option<()> {
         let mut stack = vec![(source, Scope::default())];
         while let Some((tree, scope)) = stack.pop() {
             let tokens: Vec<_> = tree.into_iter().collect();
             let mut head = 0;
             let mut i = 0;
+            let mut module_gate = None;
             while i < tokens.len() {
                 let mut conditions = Attributes::default();
                 let start = i;
@@ -546,6 +797,7 @@ impl<'a> Evidence<'a> {
                     if !self.script_cfgs.is_empty() {
                         self.observe_cfgs(attr.stream());
                     }
+                    self.imports.derives(attr.stream())?;
                     conditions.read(attr, inner, &mut self.blocked)?;
                     i = next + 1;
                 }
@@ -553,20 +805,30 @@ impl<'a> Evidence<'a> {
                     if head == start {
                         head = i;
                     }
-                    conditions.apply(&tokens[i..], scope, self);
+                    conditions.apply(&tokens[i..], &scope, self);
+                    let declaration = item(&tokens[i..]);
+                    if ident(declaration.first(), "mod") {
+                        let body = tokens.len() - declaration.len() + 2;
+                        module_gate = conditions.alternatives.map(|gate| (body, gate));
+                    }
                     if i == tokens.len() {
                         break;
                     }
                 }
                 match &tokens[i] {
                     TokenTree::Ident(id) => {
-                        self.imports.declaration(&tokens[i..])?;
-                        self.repeated
-                            .entry(spelling(id))
-                            .and_modify(|seen| *seen = true)
-                            .or_insert(false);
+                        self.reference(id, &tokens[head..i], &tokens[i..], &scope)?;
                     }
-                    TokenTree::Punct(p) if p.as_char() == ';' => head = i + 1,
+                    TokenTree::Punct(p) if p.as_char() == ';' => {
+                        module_gate = None;
+                        head = i + 1;
+                    }
+                    TokenTree::Punct(p)
+                        if p.as_char() == '.'
+                            && matches!(tokens.get(i + 1), Some(TokenTree::Ident(_))) =>
+                    {
+                        self.dispatch = true;
+                    }
                     TokenTree::Group(group) => {
                         if i >= 2
                             && punct(tokens.get(i - 1), '!')
@@ -576,9 +838,17 @@ impl<'a> Evidence<'a> {
                         }
                         stack.push((
                             group.stream(),
-                            scope.nested(&tokens[head..i], group.delimiter()),
+                            scope.nested(
+                                &tokens[head..i],
+                                group.delimiter(),
+                                module_gate
+                                    .as_ref()
+                                    .filter(|(at, _)| *at == i)
+                                    .map(|(_, gate)| gate.clone()),
+                            ),
                         ));
                         if group.delimiter() == Delimiter::Brace {
+                            module_gate = None;
                             head = i + 1;
                         }
                     }

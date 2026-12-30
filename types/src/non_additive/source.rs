@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
+mod resolution;
 mod syntax;
 /// Inputs to feature selection in a Cargo package.
 struct ManifestFeatures {
@@ -11,6 +12,8 @@ struct ManifestFeatures {
     declared: BTreeMap<String, Vec<String>>,
     /// Names visible to Rust, including Cargo dependency renames.
     dependencies: BTreeSet<String>,
+    /// A dependency can change behavior without a cfg in this package.
+    dependency_switches: BTreeSet<String>,
     /// A helper can emit directives or generate files outside the script source.
     has_build_dependencies: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -56,20 +59,47 @@ fn scan_sources(
         return FeatureEvidence::default();
     }
     let mut rules = evidence.finish();
-    rules.always = transitive_activating_closure(&manifest.declared, rules.always);
-    let mut inherited = BTreeMap::<String, BTreeSet<String>>::new();
-    for (feature, guards) in rules.when_active {
-        let triggers = transitive_activating_closure(&manifest.declared, BTreeSet::from([feature]));
-        for trigger in triggers {
-            if !rules.always.contains(&trigger) {
-                inherited
-                    .entry(trigger)
+    rules
+        .always
+        .extend(manifest.dependency_switches.iter().cloned());
+    rules
+        .when_active
+        .retain(|feature, guards| !guards.is_empty() && !rules.always.contains(feature));
+    let mut activated_by = BTreeMap::<&String, Vec<&String>>::new();
+    for (parent, children) in &manifest.declared {
+        for child in children {
+            activated_by.entry(child).or_default().push(parent);
+        }
+    }
+    // Walk only the aliases of each restriction. A package can have
+    // thousands of unrelated features, including activation cycles.
+    let aliases = |feature: &String| {
+        let mut seen = BTreeSet::new();
+        let mut pending = activated_by.get(feature).cloned().unwrap_or_default();
+        while let Some(parent) = pending.pop() {
+            if seen.insert(parent)
+                && let Some(next) = activated_by.get(parent)
+            {
+                pending.extend(next);
+            }
+        }
+        seen
+    };
+    for guards in rules.when_active.values_mut() {
+        let inherited: BTreeSet<_> = guards.iter().flat_map(aliases).cloned().collect();
+        guards.extend(inherited);
+    }
+    for cause in rules.always.iter().chain(rules.when_active.keys()) {
+        for trigger in aliases(cause) {
+            if trigger != cause && !rules.always.contains(trigger) {
+                rules
+                    .implies
+                    .entry(trigger.clone())
                     .or_default()
-                    .extend(guards.iter().cloned());
+                    .insert(cause.clone());
             }
         }
     }
-    rules.when_active = inherited;
     FeatureEvidence(Some(rules))
 }
 
@@ -78,6 +108,7 @@ fn parse_manifest_features(manifest_toml: &str) -> Option<ManifestFeatures> {
     let table = value.as_table()?;
     let mut raw_features: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut explicit_dep_triggers = BTreeSet::new();
+    let mut dependency_switches = BTreeSet::new();
     if let Some(features) = table.get("features").and_then(toml::Value::as_table) {
         for (name, list) in features {
             let mut items = Vec::new();
@@ -86,7 +117,13 @@ fn parse_manifest_features(manifest_toml: &str) -> Option<ManifestFeatures> {
                     let entry = value.as_str()?;
                     if let Some(dep_name) = entry.strip_prefix("dep:") {
                         explicit_dep_triggers.insert(dep_name.to_owned());
-                    } else if !entry.contains('/') {
+                        dependency_switches.insert(name.clone());
+                    } else if entry.contains('/') {
+                        // Both dep/feature and dep?/feature can switch an
+                        // existing dependency. A complete published chain
+                        // only proves availability, not equivalence.
+                        dependency_switches.insert(name.clone());
+                    } else {
                         items.push(entry.to_owned());
                     }
                 }
@@ -105,6 +142,7 @@ fn parse_manifest_features(manifest_toml: &str) -> Option<ManifestFeatures> {
             .and_then(toml::Value::as_bool)
             .unwrap_or(false);
         if optional && !explicit_dep_triggers.contains(dep_key) {
+            dependency_switches.insert(dep_key.to_owned());
             raw_features.entry(dep_key.to_owned()).or_default();
         }
     });
@@ -122,6 +160,7 @@ fn parse_manifest_features(manifest_toml: &str) -> Option<ManifestFeatures> {
     Some(ManifestFeatures {
         declared,
         dependencies,
+        dependency_switches,
         has_build_dependencies,
         #[cfg(not(target_arch = "wasm32"))]
         library: match table.get("lib").and_then(|lib| lib.get("path")) {
@@ -156,23 +195,6 @@ fn collect_dep_tables(
             }
         }
     }
-}
-
-fn transitive_activating_closure(
-    declared: &BTreeMap<String, Vec<String>>,
-    mut marked: BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut changed = !marked.is_empty();
-    while changed {
-        changed = false;
-        for (feature, activates) in declared {
-            if !marked.contains(feature) && activates.iter().any(|dep| marked.contains(dep)) {
-                marked.insert(feature.clone());
-                changed = true;
-            }
-        }
-    }
-    marked
 }
 
 /// Inspect an unpacked Cargo package directory on disk and return its
@@ -260,10 +282,91 @@ mod tests {
         scripts: &[&str],
         rust: &[&str],
     ) -> BTreeSet<String> {
-        super::non_additive_features_in_sources(manifest, scripts, rust)
-            .0
+        let proof = super::non_additive_features_in_sources(manifest, scripts, rust);
+        assert!(proof.0.is_some());
+        parse_manifest_features(manifest)
             .unwrap()
-            .always
+            .declared
+            .into_keys()
+            .filter(|key| proof.rejects(key, &[]))
+            .collect()
+    }
+
+    #[test]
+    fn activation_cycles_do_not_hide_or_duplicate_restrictions() {
+        let proof = super::non_additive_features_in_sources(
+            "[features]\nfirst=['second']\nsecond=['first','third']\nthird=[]\nother=[]",
+            &[],
+            &[r#"pub const FLAG:bool=cfg!(feature="third");"#],
+        );
+        for key in ["first", "second", "third"] {
+            assert!(proof.rejects(key, &[]));
+        }
+        assert!(!proof.rejects("first", &["third".into()]));
+        assert!(!proof.rejects("other", &[]));
+    }
+
+    #[test]
+    fn forwarding_to_a_dependency_can_change_an_unchanged_parent() {
+        use crate::feature_sets::contains_additively;
+        let manifest = r#"
+[dependencies]
+inner = {version="1", optional=true}
+renamed = {package="other", version="1", optional=true}
+[features]
+strong = ["inner/behavior"]
+weak = ["inner?/behavior"]
+indirect = ["strong"]
+explicit = ["dep:renamed"]
+independent = []
+"#;
+        let proof = super::non_additive_features_in_sources(manifest, &[], &["pub fn f() {}"]);
+        for extra in ["inner", "explicit", "strong", "indirect", "weak"] {
+            let request = [extra.to_owned()];
+            assert!(!contains_additively(&request, &[], &proof), "{extra}");
+            assert!(contains_additively(&request, &request, &proof), "{extra}");
+        }
+        assert!(!contains_additively(
+            &["inner".into(), "weak".into()],
+            &["inner".into()],
+            &proof
+        ));
+        assert!(contains_additively(
+            &["independent".into(), "inner".into()],
+            &["inner".into()],
+            &proof
+        ));
+    }
+
+    #[test]
+    fn an_indirect_restriction_only_matters_if_the_cause_is_new() {
+        use crate::feature_sets::contains_additively;
+        let manifest = "[features]\nbase=[]\nextra=['base']\nfull=['extra']\nseparate=[]";
+        let proof = super::non_additive_features_in_sources(
+            manifest,
+            &[],
+            &[r#"pub fn enabled() -> bool { cfg!(feature="base") }"#],
+        );
+        let mut merged = FeatureEvidence::from(BTreeSet::from(["separate".into()]));
+        merged.merge(serde_json::from_slice(&serde_json::to_vec(&proof).unwrap()).unwrap());
+        let base = ["base".to_owned()];
+        for feature in ["extra", "full"] {
+            let larger = ["base".to_owned(), feature.to_owned()];
+            assert!(!contains_additively(&[feature.to_owned()], &[], &merged));
+            assert!(contains_additively(&larger, &base, &merged));
+            assert!(!contains_additively(&larger, &[], &merged));
+        }
+        assert!(!contains_additively(
+            &["base".into(), "separate".into()],
+            &base,
+            &merged
+        ));
+        merged.merge(BTreeSet::from(["full".into()]).into());
+        assert!(!contains_additively(
+            &["base".into(), "full".into()],
+            &base,
+            &merged
+        ));
     }
 
     #[test]
@@ -372,6 +475,7 @@ mod tests {
             r#"#[cfg(feature="mode")] unsafe impl Api for T {}"#,
             r#"#[cfg(feature="mode")] default unsafe impl Api for T {}"#,
             r#"impl T { #[cfg(not(feature="mode"))] pub fn existing(&self) {} }"#,
+            r#"pub struct S; #[allow(dead_code)] impl S { #[cfg(feature="mode")] pub fn added(&self){} }"#,
             r#"pub trait Api: Bound<{1}> { #[cfg(feature="mode")] type Item; }"#,
             r#"pub struct S<const N:usize={2}> { #[cfg(feature="mode")] pub field:u8 }"#,
             r#"pub fn f() -> [u8; {1}] { #[cfg(feature="mode")] return [1]; [0] }"#,
@@ -396,10 +500,102 @@ mod tests {
     }
 
     #[test]
+    fn gated_bindings_and_implementations_can_change_existing_calls() {
+        use crate::feature_sets::contains_additively;
+        let manifest = "[features]\nmode=[]\nextra=[]\nfull=['mode']";
+        for source in [
+            r#"use base::*; #[cfg(feature="mode")] use opt::pick; fn f(){pick()}"#,
+            r#"use base::*; #[cfg(feature="mode")] pub use opt::pick; fn f(){pick()}"#,
+            r#"use base::*; #[cfg(feature="mode")] pub(crate) use other::f as pick; fn f(){pick()}"#,
+            r#"#[cfg(feature="mode")] use opt::{pick}; fn f(){pick()}"#,
+            r#"#[cfg(feature="mode")] use opt::*; fn f(){drop(())}"#,
+            r#"#[cfg(feature="mode")] use opt::Trait; fn f(s:S){s.method()}"#,
+            r#"#[cfg(not(feature="mode"))] use opt::Trait as Other; fn f(){S::method()}"#,
+            r#"#[cfg(feature="mode")] use opt::Trait as _; fn f(s:S){s.method()}"#,
+            r#"#[cfg(feature="mode")] pub use std::io::Read;"#,
+            r#"#[cfg(feature="mode")] pub use std::io::Read as Alias;"#,
+            r#"mod inner { pub use std::io::Read as Inner; } #[cfg(feature="mode")] pub use inner::Inner as Export;"#,
+            r#"mod inner { pub trait Pick {} } #[cfg(feature="mode")] pub use inner::Pick as Export;"#,
+            r#"use base::*; #[cfg(feature="mode")] fn r#pick(){} fn f(){pick()}"#,
+            r#"use base::*; #[cfg(feature="mode")] pub const unsafe extern "C" fn pick(){} fn f(){unsafe {pick()}}"#,
+            r#"use base::*; #[cfg(feature="mode")] mod chosen {} fn f(){chosen::pick()}"#,
+            r#"#[cfg(feature="mode")] mod String {pub fn new(){}} fn f(){String::new()}"#,
+            r#"#[cfg(feature="mode")] mod std {pub mod mem {pub fn size_of<T>()->usize {1}}} pub use std::mem::size_of;"#,
+            r#"#[cfg(feature="mode")] pub fn r#drop(_:())->u8 {1}"#,
+            r#"#[cfg(feature="mode")] pub use crate::helpers::choose as size_of_val;"#,
+            r#"#[cfg(feature="mode")] pub struct Option;"#,
+            r#"#[cfg(feature="mode")] pub type u8 = u16;"#,
+            r#"#[cfg(feature="mode")] pub trait IntoFuture {}"#,
+            r#"#[cfg(feature="mode")] pub(crate) mod m { impl super::Api for super::S{} }"#,
+            r#"#[cfg(feature="mode")] mod m { use super::S as T; impl super::Api for T {} }"#,
+            r#"#[cfg(feature="mode")] mod m { mod bump { impl crate::Api for crate::S {} } }"#,
+            r#"#[cfg(feature="mode")] mod m { struct T; impl<T> super::Api for T {} }"#,
+            r#"#[cfg(feature="mode")] mod m { struct T; impl super::Api for super::T {} }"#,
+            r#"#[cfg(feature="mode")] mod m { impl super::S { pub fn get(&self){} } }"#,
+            r#"#[cfg(feature="mode")] mod m { fn f(){impl super::Api for super::S{}} }"#,
+            r#"#[cfg(feature="mode")] mod m { include_items!(); }"#,
+            r#"#[cfg(feature="mode")] const _:() = { impl Api for S{} };"#,
+            r#"#[cfg(feature="mode")] const NEW:() = { impl Api for S{} };"#,
+            r#"#[cfg(feature="mode")] fn f(){impl Api for S{}}"#,
+            r#"#[cfg(feature="mode")] #[global_allocator] static HEAP: Alloc = Alloc;"#,
+            r#"#[cfg(feature="mode")] #[link(name="native")] unsafe extern "C" {}"#,
+            r#"#[cfg(feature="mode")] #[custom] pub struct New;"#,
+            r#"#[cfg(feature="mode")] invoke!();"#,
+            r#"macro_rules! f {()=>{impl Api for S {}}} #[cfg(feature="mode")] fn extra(){ f!(); }"#,
+            r#"#[cfg(feature="mode")] mod m { fn extra(){ f!{} } } macro_rules! f {()=>{impl Api for S {}}}"#,
+            r#"#[cfg(feature="mode")] mod external;"#,
+        ] {
+            let proof = super::non_additive_features_in_sources(manifest, &[], &[source]);
+            for key in ["mode", "full"] {
+                let selected = [key.to_owned()];
+                assert!(!contains_additively(&selected, &[], &proof), "{source}");
+                assert!(
+                    contains_additively(&selected, &selected, &proof),
+                    "{source}"
+                );
+            }
+            assert!(
+                contains_additively(&["extra".into()], &[], &proof),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn method_additions_depend_on_whether_the_type_already_exists() {
+        use crate::feature_sets::contains_additively;
+        let manifest = "[features]\na=[]\nb=[]\nmore=['a']\nbase=['b']\nextra=[]";
+        let source = r#"#[cfg(any(feature="a",feature="b"))] pub mod api {
+            pub struct Value;
+            impl Value {
+                #[cfg(feature="a")] pub fn added(&self) {}
+            }
+        }"#;
+        let proof = super::non_additive_features_in_sources(manifest, &[], &[source]);
+        for new in ["a", "more"] {
+            assert!(contains_additively(&[new.into()], &[], &proof));
+            for prior in ["b", "base"] {
+                let mut selected = [new.to_owned(), prior.to_owned()];
+                selected.sort();
+                assert!(!contains_additively(&selected, &[prior.into()], &proof));
+                assert!(contains_additively(&selected, &selected, &proof));
+            }
+        }
+        for unguarded in [
+            r#"#[cfg(feature="a")] mod first {} mod second {pub struct S; impl S {#[cfg(feature="a")] pub fn added(){}}}"#,
+            r#"#[cfg(any(unix,feature="a"))] mod api {pub struct S; impl S {#[cfg(feature="a")] pub fn added(&self){}}}"#,
+        ] {
+            let proof = super::non_additive_features_in_sources(manifest, &[], &[unguarded]);
+            assert!(!contains_additively(&["a".into()], &[], &proof));
+        }
+    }
+
+    #[test]
     fn independent_exports_still_allow_additive_features() {
         for source in [
             r#"pub mod outer { mod inner { #[cfg(feature="mode")] pub fn added(){} } }"#,
-            r#"pub struct S; #[allow(dead_code)] impl S { #[cfg(feature="mode")] pub fn added(&self){} }"#,
+            r#"pub mod new { pub fn f() {} } #[cfg(feature="mode")] pub use new::f;"#,
+            r#"#[cfg(feature="mode")] pub mod new { pub struct S; impl S { #[cfg(feature="mode")] pub fn added(&self){} } }"#,
             r#"pub trait Api { fn f(&self); } #[cfg(feature="mode")] pub trait Extra {}"#,
             r#"#![cfg_attr(not(feature="mode"), no_std)] pub fn f(){}"#,
         ] {
@@ -526,8 +722,8 @@ docs = []
     #[test]
     fn disabling_a_conditional_implementation_matters_only_when_active() {
         use crate::feature_sets::contains_additively;
-        let source = r#"#[cfg(all(feature="fallback", not(feature="mode")))] mod backend;
-            #[cfg(feature="mode")] mod backend;
+        let source = r#"#[cfg(all(feature="fallback", not(feature="mode")))] mod backend { pub fn api() {} }
+            #[cfg(feature="mode")] mod backend { pub fn api() {} }
             #[cfg(any(feature="mode", feature="fallback"))] pub use backend::api;"#;
         let manifest = "[features]\nmode=[]\nfallback=[]\nextra=[]\ndefault=['mode']";
         let evidence = super::non_additive_features_in_sources(manifest, &[], &[source]);
@@ -718,11 +914,11 @@ portable-atomic = []
 
 #[cfg(all(feature = "critical-section", not(feature = "std")))]
 #[path = "imp_cs.rs"]
-mod imp;
+mod imp {}
 
 #[cfg(all(feature = "std", not(feature = "parking_lot")))]
 #[path = "imp_std.rs"]
-mod imp;
+mod imp {}
 
 #[cfg(not(feature = "portable-atomic"))]
 use core::sync::atomic;
