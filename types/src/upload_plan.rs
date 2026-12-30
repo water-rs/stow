@@ -2,7 +2,7 @@
 //! the compile-key hash that binds a cached artifact to one exact rustc
 //! invocation identity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use blake3::Hasher;
@@ -379,6 +379,9 @@ pub fn compute_compile_key(inputs: &CompileKeyInputs<'_>) -> crate::error::Resul
 /// and `cargo:rustc-env` directives.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildScriptInputs {
+    /// Feature cfgs added by the script. These affect rustc's key without
+    /// changing the features Cargo resolved for the node.
+    pub feature_cfgs: BTreeSet<String>,
     /// Non-feature `--cfg` values, in directive order.
     pub cfgs: Vec<String>,
     /// Link arguments, in `link-arg=…` spelling and directive order.
@@ -396,8 +399,8 @@ pub struct BuildScriptInputs {
 impl BuildScriptInputs {
     /// Whether a published artifact's build-script outputs (`self`) match the
     /// consumer's local build script (`request`) on an exact compile-key serve:
-    /// link arguments, native link libraries, and `rustc-env` directives must
-    /// match identically (`stow#1878`).
+    /// emitted features, link arguments, libraries, generated inputs and
+    /// environment directives must match identically.
     #[must_use]
     pub fn exact_matches(&self, request: &Self) -> bool {
         self.exact_mismatch(request).is_none()
@@ -410,28 +413,40 @@ impl BuildScriptInputs {
     pub fn exact_mismatch(&self, request: &Self) -> Option<(&'static str, usize)> {
         fn first<T: Eq>(
             field: &'static str,
-            left: &[T],
-            right: &[T],
+            left: impl ExactSizeIterator<Item = T>,
+            right: impl ExactSizeIterator<Item = T>,
         ) -> Option<(&'static str, usize)> {
-            left.iter()
-                .zip(right)
+            let (a, b) = (left.len(), right.len());
+            left.zip(right)
                 .position(|(a, b)| a != b)
-                .or_else(|| (left.len() != right.len()).then_some(left.len().min(right.len())))
+                .or_else(|| (a != b).then_some(a.min(b)))
                 .map(|index| (field, index))
         }
 
-        first("link_args", &self.link_args, &request.link_args)
-            .or_else(|| first("link_libs", &self.link_libs, &request.link_libs))
-            .or_else(|| first("rustc_envs", &self.rustc_envs, &request.rustc_envs))
-            .or_else(|| first("generated", &self.generated, &request.generated))
-            .or_else(|| first("archives", &self.archives, &request.archives))
+        first("link_args", self.link_args.iter(), request.link_args.iter())
+            .or_else(|| first("link_libs", self.link_libs.iter(), request.link_libs.iter()))
+            .or_else(|| {
+                first(
+                    "rustc_envs",
+                    self.rustc_envs.iter(),
+                    request.rustc_envs.iter(),
+                )
+            })
+            .or_else(|| first("generated", self.generated.iter(), request.generated.iter()))
+            .or_else(|| first("archives", self.archives.iter(), request.archives.iter()))
+            .or_else(|| {
+                first(
+                    "feature_cfgs",
+                    self.feature_cfgs.iter(),
+                    request.feature_cfgs.iter(),
+                )
+            })
     }
 
     /// Whether a feature-superset candidate's build-script outputs (`self`)
     /// preserve everything the consumer's local build script (`request`)
-    /// required: link arguments, native link libraries, and `rustc-env`
-    /// directives must match identically, while the superset's build script
-    /// may emit additional additive `rustc-cfg` flags without dropping any of
+    /// required. Only additional non-feature predicates can be additive.
+    /// The superset's script must preserve every entry in
     /// `request.cfgs` (`stow#881`, `stow#1668`, `stow#1857`).
     #[must_use]
     pub fn superset_honours(&self, request: &Self) -> bool {
@@ -452,8 +467,12 @@ impl BuildScriptInputs {
                 continue;
             };
             match body.split_once('=') {
-                Some(("rustc-cfg", cfg)) if crate::rustc::parse_feature_cfg(cfg).is_none() => {
-                    inputs.cfgs.push(cfg.to_owned());
+                Some(("rustc-cfg", cfg)) => {
+                    if let Some(feature) = crate::rustc::parse_feature_cfg(cfg) {
+                        inputs.feature_cfgs.insert(feature);
+                    } else {
+                        inputs.cfgs.push(cfg.to_owned());
+                    }
                 }
                 Some(("rustc-link-arg", arg)) => inputs.link_args.push(format!("link-arg={arg}")),
                 Some(("rustc-link-lib", lib)) => inputs.link_libs.push(lib.to_owned()),
@@ -622,7 +641,7 @@ pub struct CandidateIdentity<'a> {
     pub target: &'a str,
     /// rustc version string.
     pub rustc_version: &'a str,
-    /// Canonical JSON-encoded features list the key hashed.
+    /// Cargo's resolved features before adding the build script's cfgs.
     pub features_json: &'a str,
     /// Canonical JSON-encoded dependency `c_metadata` identities.
     pub dependency_c_metadata_json: &'a str,
@@ -675,6 +694,17 @@ pub fn candidate_compile_key(
     };
     let mut link_libs = build_script.link_libs.clone();
     link_libs.extend_from_slice(&consumer.link_libs);
+    // The row names Cargo's features. The builder hashed the entire
+    // --cfg feature set it passed to rustc, including the script's.
+    let augmented;
+    let features_json = if build_script.feature_cfgs.is_empty() {
+        candidate.features_json
+    } else {
+        let mut features: BTreeSet<String> = serde_json::from_str(candidate.features_json)?;
+        features.extend(build_script.feature_cfgs.iter().cloned());
+        augmented = crate::unit_graph::serialize_feature_set(&features)?;
+        &augmented
+    };
     compute_compile_key(&CompileKeyInputs {
         link_libs: &link_libs,
         crate_name: candidate.crate_name,
@@ -684,7 +714,7 @@ pub fn candidate_compile_key(
         profile: candidate.profile,
         crate_types: candidate.crate_types,
         emit: candidate.emit,
-        features_json: candidate.features_json,
+        features_json,
         dependency_c_metadata_json: candidate.dependency_c_metadata_json,
         kind: candidate.kind,
         embed_metadata: consumer.embed_metadata,

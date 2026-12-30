@@ -2481,25 +2481,10 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn configured_profile_must_prove_the_actual_compiler_inputs() {
-        use stow_types::node_profile::{
-            CompilerFlag, DeploymentTargets, NodeProfile, SplitDebuginfo, UnitSettings,
-        };
-        use stow_types::public_cache::{
-            UnitInvocation, UnitSide, stable_unit_identity_for_package,
-        };
+    fn configured_invocation(flags: &[String]) -> stow_types::rustc::ParsedRustcArgs {
+        use stow_types::node_profile::DeploymentTargets;
         use stow_types::rustc::ParsedRustcArgs;
 
-        let mut task = task();
-        let mut row = planned("demo", "1.0.0");
-        let flags = [
-            "-C",
-            "symbol-mangling-version=v0",
-            "--cfg",
-            "workspace_client",
-        ]
-        .map(str::to_owned);
         let mut args = [
             "--crate-name",
             "demo",
@@ -2521,18 +2506,61 @@ pub mod tests {
         .map(std::ffi::OsString::from)
         .to_vec();
         args.extend(flags.iter().map(std::ffi::OsString::from));
+        args.extend(
+            [
+                "--cfg",
+                "feature=\"default\"",
+                "--cfg",
+                "feature=\"compiler_compat\"",
+            ]
+            .map(std::ffi::OsString::from),
+        );
         let mut parsed = ParsedRustcArgs::parse(&args).unwrap();
         parsed.deployment = DeploymentTargets::read(|key| {
             (key == "MACOSX_DEPLOYMENT_TARGET").then(|| Some("12.0".into()))
         })
         .unwrap();
+        parsed
+    }
+
+    #[test]
+    fn configured_profile_must_prove_the_actual_compiler_inputs() {
+        use stow_types::node_profile::{
+            CompilerFlag, DeploymentTargets, NodeProfile, SplitDebuginfo, UnitSettings,
+        };
+        use stow_types::public_cache::{
+            UnitInvocation, UnitSide, stable_unit_identity_for_package,
+        };
+
+        let mut task = task();
+        let mut row = planned("demo", "1.0.0");
+        let flags = [
+            "-C",
+            "symbol-mangling-version=v0",
+            "--cfg",
+            "workspace_client",
+        ]
+        .map(str::to_owned);
+        let parsed = configured_invocation(&flags);
+        task.features_json = FeaturesJson::canonicalize(vec!["default".into()]).unwrap();
+        row.features_json = task.features_json.clone();
+        row.native = Some(stow_types::artifact::NativeArtifacts {
+            cargo_directives: vec![
+                "cargo:rustc-cfg=feature=\"default\"".into(),
+                "cargo::rustc-cfg=feature=\"compiler_compat\"".into(),
+            ],
+            static_libs: Vec::new(),
+            out_dir_files: Vec::new(),
+            dep_env_vars: std::collections::BTreeMap::new(),
+            original_out_dir: std::path::PathBuf::new(),
+        });
         let fingerprint = stable_unit_identity_for_package(
             &parsed,
             "demo",
             "1.0.0",
             task.target.as_str(),
             task.rustc_version.as_str(),
-            &task.features_json.raw(),
+            &stow_types::unit_graph::serialize_feature_set(&parsed.features).unwrap(),
             &row.dependency_c_metadata_json.raw(),
         )
         .unwrap();
@@ -2555,6 +2583,9 @@ pub mod tests {
         super::validate_profile(&task, &row).unwrap();
 
         let mut mismatched = row.clone();
+        mismatched.native = None;
+        assert!(super::validate_profile(&task, &mismatched).is_err());
+        mismatched = row.clone();
         mismatched.unit_shape.side = UnitSide::Host;
         assert!(super::validate_profile(&task, &mismatched).is_err());
         mismatched = row.clone();

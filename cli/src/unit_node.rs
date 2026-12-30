@@ -414,9 +414,8 @@ pub enum BuildScriptFeatures {
     None,
     /// A build-script `OUT_DIR` is present and its `output` directives were
     /// parsed cleanly; the set lists every `feature="…"` cfg the build script
-    /// emitted. Every feature in `node.features` must appear in
-    /// `unit.feature_scan`, and every feature in `unit.feature_scan` absent
-    /// from `node.features` must appear in this set.
+    /// emitted. Cargo's features and these cfgs must account for exactly
+    /// the features passed to rustc.
     Emitted(BTreeSet<String>),
     /// A build-script `OUT_DIR` is present, but `OUT_DIR` could not be decoded
     /// or its `output` file was missing or unreadable. Feature verification
@@ -429,19 +428,9 @@ impl BuildScriptFeatures {
     /// feature names from captured build-script directives.
     #[must_use]
     pub fn from_directives(directives: &[String]) -> Self {
-        let emitted = directives
-            .iter()
-            .filter_map(|directive| {
-                let body = directive
-                    .strip_prefix("cargo::")
-                    .or_else(|| directive.strip_prefix("cargo:"))?;
-                let ("rustc-cfg", cfg) = body.split_once('=')? else {
-                    return None;
-                };
-                stow_types::rustc::parse_feature_cfg(cfg)
-            })
-            .collect();
-        Self::Emitted(emitted)
+        Self::Emitted(
+            stow_types::upload_plan::BuildScriptInputs::from_directives(directives).feature_cfgs,
+        )
     }
 
     /// Read build-script feature directives from `out_dir`'s sibling `output`
@@ -478,8 +467,8 @@ impl BuildScriptFeatures {
     ) -> bool {
         let emitted = match self {
             Self::None => None,
-            Self::Emitted(emitted) => Some(emitted),
-            Self::Unverified => return false,
+            Self::Emitted(emitted) if emitted.is_subset(feature_scan) => Some(emitted),
+            Self::Emitted(_) | Self::Unverified => return false,
         };
         if !node_features
             .iter()
@@ -1357,6 +1346,12 @@ mod tests {
         let version = Version::parse("0.12.16").unwrap();
         let dev = dev();
         let cargo_features = strings(&["default", "std"]);
+        // A stale script output would make the candidate key include a
+        // feature this invocation did not pass to rustc.
+        assert!(
+            !emitted
+                .matches_node_features(&cargo_features, &scan(&["default", "std", "rust_1_40"]),)
+        );
         let nodes = [node(
             "target-lexicon",
             &version,
@@ -1371,7 +1366,7 @@ mod tests {
                 "target-lexicon",
                 "0.12.16",
                 false,
-                &scan(&["default", "std", "rust_1_40"]),
+                &scan(&["default", "std", "rust_1_40", "rust_1_50"]),
                 dev.clone(),
             ),
             &emitted,

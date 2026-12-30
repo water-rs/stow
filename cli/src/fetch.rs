@@ -1026,6 +1026,12 @@ pub mod tests {
         };
         super::validate_semantic_bundle_identity(&bundle, &request, false)
             .expect("same inputs serve");
+        request
+            .build_script
+            .feature_cfgs
+            .insert("script_only".into());
+        assert!(super::validate_semantic_bundle_identity(&bundle, &request, false).is_err());
+        request.build_script.feature_cfgs.clear();
         request.consumer.cfgs = vec!["custom".to_owned()];
         assert!(super::validate_semantic_bundle_identity(&bundle, &request, false).is_err());
 
