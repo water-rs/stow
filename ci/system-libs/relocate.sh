@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Relocate an extracted system-libs tree: rewrite every .pc variable
-# assignment whose value is exactly /usr or begins /usr/ so it names
-# the root's own usr/, and repoint every absolute symlink inside the
-# tree (stow#850).
+# Relocate an extracted system-libs tree: root .pc variables and
+# compiler search paths under its own usr/ and repoint absolute symlinks
+# inside the tree (stow#850).
 #
 # Usage: ci/system-libs/relocate.sh <tree> [<relocate-to>]
 #
@@ -26,5 +25,11 @@ into="${2:-$tree}"
 find "$tree" -type l -lname '/*' | while IFS= read -r l; do
     ln -sfn "$into$(readlink "$l")" "$l"
 done
+# A .pc file can spell -L/usr/... or -I/usr/... directly, even when it
+# defines libdir and includedir. Keep references to those variables intact.
+replacement="$(printf '%s' "$into" | sed 's/[\\&#]/\\&/g')"
 find "$tree" -type f -name '*.pc' -print0 \
-    | xargs -0 -r sed -i -E "s#^([A-Za-z_][A-Za-z0-9_.]*)=/usr(/|\$)#\1=$into/usr\2#"
+    | xargs -0 -r sed -E -i -e "
+        s#^([A-Za-z_][A-Za-z0-9_.]*)=/usr(/|\$)#\1=$replacement/usr\2#
+        /^(Libs|Cflags)([.]private)?:/s#([[:blank:]:]-[LI])/usr(/|\$)#\1$replacement/usr\2#g
+    "
