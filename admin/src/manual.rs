@@ -722,11 +722,14 @@ async fn slices_for_trees(
     published_slices(&pairs).await
 }
 
-/// Pull the verified slices once per lane, including its host-side nodes.
-pub async fn coverage_for_trees(
+/// Plans that display the resolver's own identities only need signed
+/// coverage when submitting. Substitution still reads it before rendering.
+pub async fn submit_resolved(
+    edge: &Edge,
     trees: &[SubmissionTree],
-) -> stow_types::error::Result<PublishedCoverage> {
-    PublishedCoverage::new(&slices_for_trees(trees).await?)
+) -> stow_types::error::Result<crate::projects::SubmitOutcome> {
+    let published = PublishedCoverage::new(&slices_for_trees(trees).await?)?;
+    crate::projects::submit_chunked(edge, trees, &published).await
 }
 
 /// Complete exact node identities for each required invocation shape.

@@ -491,32 +491,21 @@ async fn dispatch(command: Command, output: Output) -> stow_types::error::Result
         Command::Cache(args) => cache::run(&github_token().await?, args, output).await,
         Command::Maintenance(args) => maintenance::run(args, output).await,
         Command::Watchdog(args) => watchdog::run(&Edge::connect(&*store)?, args, output).await,
-        Command::DispatchFreeze(args) => {
-            dispatch_freeze_switch(&Edge::connect(&*store)?, args, output).await
-        }
-        Command::DispatchCap(args) => {
-            dispatch_cap_command(&Edge::connect(&*store)?, args, output).await
-        }
-        Command::DispatchRate(args) => {
-            dispatch_rate_command(&Edge::connect(&*store)?, args, output).await
-        }
-        Command::ReleasePriority(args) => {
-            release_priority_command(&Edge::connect(&*store)?, args, output).await
-        }
-        Command::MinCliVersion(args) => {
-            min_cli_version_command(&Edge::connect(&*store)?, args, output).await
-        }
-        Command::CostBudget(args) => {
-            cost_budget_command(&Edge::connect(&*store)?, args, output).await
-        }
-        Command::MemoryLine(args) => {
-            memory_line_command(&Edge::connect(&*store)?, args, output).await
-        }
+        Command::DispatchFreeze(args) => dispatch_freeze_switch(&*store, args, output).await,
+        Command::DispatchCap(args) => dispatch_cap_command(&*store, args, output).await,
+        Command::DispatchRate(args) => dispatch_rate_command(&*store, args, output).await,
+        Command::ReleasePriority(args) => release_priority_command(&*store, args, output).await,
+        Command::MinCliVersion(args) => min_cli_version_command(&*store, args, output).await,
+        Command::CostBudget(args) => cost_budget_command(&*store, args, output).await,
+        Command::MemoryLine(args) => memory_line_command(&*store, args, output).await,
         Command::Index(args) => index_cmd::run(args, &*store).await,
         Command::LaunchModel(args) => launch_model::run(args, output).await,
         Command::TrafficCost(args) => traffic_cost::run(*args, output, &*store).await,
         Command::Request(args) => request::run(args, output, &*store).await,
-        Command::Submit(args) => submit_command(&Edge::connect(&*store)?, args, output).await,
+        Command::Submit(args) => {
+            let edge = Edge::connect_to_submit(&*store, args.yes)?;
+            submit_command(edge.as_ref(), args, output).await
+        }
         Command::Deploy(args) => deploy::run(args, output).await,
         Command::Enterprise(args) => enterprise::run(args, output, &*store).await,
         Command::Login(args) => login::run(args, &*store).await,
@@ -1102,12 +1091,12 @@ async fn status(edge: &Edge, args: StatusArgs, output: Output) -> stow_types::er
 /// outcome so a freeze nobody was emailed about is visible. `clear` is
 /// a mutation: it prints the plan and only applies under `--yes`.
 async fn dispatch_freeze_switch(
-    edge: &Edge,
+    store: &(impl CredentialStoreApi + Sync),
     args: DispatchFreezeArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
     if args.action == DispatchFreezeAction::Status {
-        let switch = read_dispatch_freeze(edge).await?;
+        let switch = read_dispatch_freeze(&Edge::connect(store)?).await?;
         return render::emit(output, &switch, render_freeze);
     }
     let enabled = args.action == DispatchFreezeAction::Engage;
@@ -1132,8 +1121,9 @@ async fn dispatch_freeze_switch(
             let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
             out
         },
-        args.yes
-            .then_some(async move |plan: &DispatchFreeze| write_dispatch_freeze(edge, plan).await),
+        args.yes.then_some(async move |plan: &DispatchFreeze| {
+            write_dispatch_freeze(&Edge::connect(store)?, plan).await
+        }),
     )
     .await
 }
@@ -1154,19 +1144,41 @@ pub(crate) async fn write_dispatch_freeze(
     edge.post_json("/api/v1/admin/dispatch-freeze", plan).await
 }
 
+async fn render_setting<P, R>(
+    store: &(impl CredentialStoreApi + Sync),
+    path: &str,
+    yes: bool,
+    output: Output,
+    plan: P,
+    human: impl FnOnce(&render::Planned<P, R>) -> String + Send,
+) -> stow_types::error::Result<()>
+where
+    P: serde::Serialize + Send + Sync,
+    R: serde::Serialize + serde::de::DeserializeOwned + Send,
+{
+    render::mutation(
+        output,
+        plan,
+        human,
+        yes.then_some(async move |plan: &P| Edge::connect(store)?.post_json(path, plan).await),
+    )
+    .await
+}
+
 /// `stow-admin dispatch-cap status|set` — read the caps in force or
 /// write the operator setting that replaces the deploy bindings'
 /// `STOW_MAX_CONCURRENT_JOBS` / `STOW_MAX_CONCURRENT_MACOS_JOBS` at
 /// claim time (stow#1039). `set` is a mutation: it prints the plan and
 /// only applies under `--yes`.
 async fn dispatch_cap_command(
-    edge: &Edge,
+    store: &(impl CredentialStoreApi + Sync),
     args: DispatchCapArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
+    let path = "/api/v1/admin/dispatch-cap";
     match args.command {
         DispatchCapCommand::Status => {
-            let caps: DispatchCaps = edge.get_json("/api/v1/admin/dispatch-cap").await?;
+            let caps: DispatchCaps = Edge::connect(store)?.get_json(path).await?;
             render::emit(output, &caps, render_caps)
         }
         DispatchCapCommand::Set(args) => {
@@ -1174,7 +1186,10 @@ async fn dispatch_cap_command(
                 max_concurrent_jobs: args.jobs,
                 max_concurrent_macos_jobs: args.macos,
             };
-            render::mutation(
+            render_setting(
+                store,
+                path,
+                args.yes,
                 output,
                 plan,
                 |envelope: &render::Planned<DispatchCapSet, DispatchCaps>| {
@@ -1185,9 +1200,6 @@ async fn dispatch_cap_command(
                     let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
                     out
                 },
-                args.yes.then_some(async move |plan: &DispatchCapSet| {
-                    edge.post_json("/api/v1/admin/dispatch-cap", plan).await
-                }),
             )
             .await
         }
@@ -1199,20 +1211,24 @@ async fn dispatch_cap_command(
 /// setting that replaces it (stow#1568). `set` is a mutation: it prints
 /// the plan and only applies under `--yes`.
 async fn dispatch_rate_command(
-    edge: &Edge,
+    store: &(impl CredentialStoreApi + Sync),
     args: DispatchRateArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
+    let path = "/api/v1/admin/dispatch-rate";
     match args.command {
         DispatchRateCommand::Status => {
-            let view: DispatchRate = edge.get_json("/api/v1/admin/dispatch-rate").await?;
+            let view: DispatchRate = Edge::connect(store)?.get_json(path).await?;
             render::emit(output, &view, render_dispatch_rate)
         }
         DispatchRateCommand::Set(args) => {
             let plan = DispatchRateSet {
                 max_runs_per_minute: args.per_minute,
             };
-            render::mutation(
+            render_setting(
+                store,
+                path,
+                args.yes,
                 output,
                 plan,
                 |envelope: &render::Planned<DispatchRateSet, DispatchRate>| {
@@ -1223,9 +1239,6 @@ async fn dispatch_rate_command(
                     let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
                     out
                 },
-                args.yes.then_some(async move |plan: &DispatchRateSet| {
-                    edge.post_json("/api/v1/admin/dispatch-rate", plan).await
-                }),
             )
             .await
         }
@@ -1237,20 +1250,24 @@ async fn dispatch_rate_command(
 /// replaces its default (stow#1012). `set` is a mutation: it prints the
 /// plan and only applies under `--yes`.
 async fn release_priority_command(
-    edge: &Edge,
+    store: &(impl CredentialStoreApi + Sync),
     args: ReleasePriorityArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
+    let path = "/api/v1/admin/release-priority";
     match args.command {
         ReleasePriorityCommand::Status => {
-            let view: ReleasePriority = edge.get_json("/api/v1/admin/release-priority").await?;
+            let view: ReleasePriority = Edge::connect(store)?.get_json(path).await?;
             render::emit(output, &view, render_release_priority)
         }
         ReleasePriorityCommand::Set(args) => {
             let plan = ReleasePrioritySet {
                 percent: args.percent,
             };
-            render::mutation(
+            render_setting(
+                store,
+                path,
+                args.yes,
                 output,
                 plan,
                 |envelope: &render::Planned<ReleasePrioritySet, ReleasePriority>| {
@@ -1261,9 +1278,6 @@ async fn release_priority_command(
                     let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
                     out
                 },
-                args.yes.then_some(async move |plan: &ReleasePrioritySet| {
-                    edge.post_json("/api/v1/admin/release-priority", plan).await
-                }),
             )
             .await
         }
@@ -1275,20 +1289,24 @@ async fn release_priority_command(
 /// setting that replaces its default (stow#1605). `set` is a mutation:
 /// it prints the plan and only applies under `--yes`.
 async fn min_cli_version_command(
-    edge: &Edge,
+    store: &(impl CredentialStoreApi + Sync),
     args: MinCliVersionArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
+    let path = "/api/v1/admin/min-cli-version";
     match args.command {
         MinCliVersionCommand::Status => {
-            let view: MinCliVersion = edge.get_json("/api/v1/admin/min-cli-version").await?;
+            let view: MinCliVersion = Edge::connect(store)?.get_json(path).await?;
             render::emit(output, &view, render_min_cli_version)
         }
         MinCliVersionCommand::Set(args) => {
             let plan = MinCliVersionSet {
                 version: args.version,
             };
-            render::mutation(
+            render_setting(
+                store,
+                path,
+                args.yes,
                 output,
                 plan,
                 |envelope: &render::Planned<MinCliVersionSet, MinCliVersion>| {
@@ -1299,9 +1317,6 @@ async fn min_cli_version_command(
                     let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
                     out
                 },
-                args.yes.then_some(async move |plan: &MinCliVersionSet| {
-                    edge.post_json("/api/v1/admin/min-cli-version", plan).await
-                }),
             )
             .await
         }
@@ -1314,13 +1329,14 @@ async fn min_cli_version_command(
 /// bindings. `set` is a mutation: it prints the plan and only applies
 /// under `--yes`.
 async fn cost_budget_command(
-    edge: &Edge,
+    store: &(impl CredentialStoreApi + Sync),
     args: CostBudgetArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
+    let path = "/api/v1/admin/cost-budget";
     match args.command {
         CostBudgetCommand::Status => {
-            let view: CostBudget = edge.get_json("/api/v1/admin/cost-budget").await?;
+            let view: CostBudget = Edge::connect(store)?.get_json(path).await?;
             render::emit(output, &view, render_cost_budget)
         }
         CostBudgetCommand::Set(args) => {
@@ -1343,7 +1359,10 @@ async fn cost_budget_command(
                 do_rows_read_monthly: args.rows_read_monthly,
                 do_rows_written_monthly: args.rows_written_monthly,
             };
-            render::mutation(
+            render_setting(
+                store,
+                path,
+                args.yes,
                 output,
                 plan,
                 |envelope: &render::Planned<CostBudgetSet, CostBudget>| {
@@ -1361,9 +1380,6 @@ async fn cost_budget_command(
                     let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
                     out
                 },
-                args.yes.then_some(async move |plan: &CostBudgetSet| {
-                    edge.post_json("/api/v1/admin/cost-budget", plan).await
-                }),
             )
             .await
         }
@@ -1402,13 +1418,14 @@ fn render_cost_budget(view: &CostBudget) -> String {
 /// cannot wake, so a `set` raising the small line is how a graph the
 /// old line refused wakes again.
 async fn memory_line_command(
-    edge: &Edge,
+    store: &(impl CredentialStoreApi + Sync),
     args: MemoryLineArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
+    let path = "/api/v1/admin/memory-line";
     match args.command {
         MemoryLineCommand::Status => {
-            let view: MemoryLines = edge.get_json("/api/v1/admin/memory-line").await?;
+            let view: MemoryLines = Edge::connect(store)?.get_json(path).await?;
             render::emit(output, &view, render_memory_lines)
         }
         MemoryLineCommand::Set(args) => {
@@ -1417,7 +1434,10 @@ async fn memory_line_command(
                 small_line_bytes: args.small,
                 small_increment_bytes: args.small_increment,
             };
-            render::mutation(
+            render_setting(
+                store,
+                path,
+                args.yes,
                 output,
                 plan,
                 |envelope: &render::Planned<MemoryLineSet, MemoryLines>| {
@@ -1428,9 +1448,6 @@ async fn memory_line_command(
                     let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
                     out
                 },
-                args.yes.then_some(async move |plan: &MemoryLineSet| {
-                    edge.post_json("/api/v1/admin/memory-line", plan).await
-                }),
             )
             .await
         }
@@ -1613,7 +1630,7 @@ fn summarize_notify(notify: &ChannelOutcome) -> String {
 /// per-request loop and no local retry — the response reports what the
 /// batch became.
 async fn submit_command(
-    edge: &Edge,
+    edge: Option<&Edge>,
     args: SubmitArgs,
     output: Output,
 ) -> stow_types::error::Result<()> {
@@ -1672,7 +1689,6 @@ async fn submit_command(
         },
         &requests,
     )?];
-    let published = manual::coverage_for_trees(&trees).await?;
     render::mutation(
         output,
         trees,
@@ -1703,10 +1719,11 @@ async fn submit_command(
             let _ = write!(out, "{}", render::plan_footer(envelope.dry_run));
             out
         },
-        args.yes
-            .then_some(async move |trees: &Vec<stow_types::api::SubmissionTree>| {
-                projects::submit_chunked(edge, trees, &published).await
-            }),
+        edge.map(|edge| {
+            async move |trees: &Vec<stow_types::api::SubmissionTree>| {
+                manual::submit_resolved(edge, trees).await
+            }
+        }),
     )
     .await
 }
