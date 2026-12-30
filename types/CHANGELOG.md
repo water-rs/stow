@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.2](https://github.com/water-rs/stow/compare/types/v0.37.1...types/v0.37.2) - 2026-12-30
+
+### Fixed
+
+- verify proc macro debug files for each Cargo invocation
+
 ## [0.37.1](https://github.com/water-rs/stow/compare/types/v0.37.0...types/v0.37.1) - 2026-12-30
 
 ### Fixed
