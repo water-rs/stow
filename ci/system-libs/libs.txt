@@ -13,3 +13,5 @@ libasound2-dev
 libva-dev
 libglib2.0-dev
 libudev-dev
+libx11-dev
+libfontconfig-dev
