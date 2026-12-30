@@ -8,7 +8,7 @@ use super::{ManifestFeatures, Restrictions};
 
 type Names = BTreeSet<String>;
 
-fn name(token: &TokenTree) -> Option<String> {
+pub(super) fn name(token: &TokenTree) -> Option<String> {
     let TokenTree::Ident(ident) = token else {
         return None;
     };
@@ -23,15 +23,21 @@ fn spelling(ident: &proc_macro2::Ident) -> String {
     text
 }
 
-fn ident(token: Option<&TokenTree>, word: &str) -> bool {
+pub(super) fn ident(token: Option<&TokenTree>, word: &str) -> bool {
     matches!(token, Some(TokenTree::Ident(i)) if i == word)
 }
 
-fn punct(token: Option<&TokenTree>, mark: char) -> bool {
+// Rust keywords retain their spelling. Attribute names, predicates and
+// macros can also be written with a raw identifier.
+pub(super) fn symbol(token: Option<&TokenTree>, word: &str) -> bool {
+    token.and_then(name).as_deref() == Some(word)
+}
+
+pub(super) fn punct(token: Option<&TokenTree>, mark: char) -> bool {
     matches!(token,Some(TokenTree::Punct(p)) if p.as_char()==mark)
 }
 
-fn string(token: &TokenTree) -> Option<String> {
+pub(super) fn string(token: &TokenTree) -> Option<String> {
     let TokenTree::Literal(literal) = token else {
         return None;
     };
@@ -46,6 +52,7 @@ fn string(token: &TokenTree) -> Option<String> {
 struct Predicates {
     features: Names,
     negative: Names,
+    parameterized: bool,
 }
 
 impl Predicates {
@@ -55,11 +62,12 @@ impl Predicates {
         while let Some((stream, negative)) = todo.pop() {
             let tokens: Vec<_> = stream.into_iter().collect();
             for (index, token) in tokens.iter().enumerate() {
+                predicates.parameterized |= punct(Some(token), '$');
                 if let TokenTree::Group(group) = token {
-                    let negate = index > 0 && ident(tokens.get(index - 1), "not");
+                    let negate = index > 0 && symbol(tokens.get(index - 1), "not");
                     todo.push((group.stream(), negative ^ negate));
                 }
-                if ident(Some(token), "feature") && punct(tokens.get(index + 1), '=') {
+                if punct(tokens.get(index + 1), '=') && symbol(Some(token), "feature") {
                     let feature = string(tokens.get(index + 2)?)?;
                     if negative {
                         predicates.negative.insert(feature.clone());
@@ -209,7 +217,7 @@ fn required_feature(condition: TokenStream) -> Option<String> {
     let tokens: Vec<_> = condition.into_iter().collect();
     let single = |part: &[TokenTree]| {
         if let [key, eq, value] = part
-            && ident(Some(key), "feature")
+            && symbol(Some(key), "feature")
             && punct(Some(eq), '=')
         {
             return string(value);
@@ -217,7 +225,7 @@ fn required_feature(condition: TokenStream) -> Option<String> {
         None
     };
     if let [op, TokenTree::Group(group)] = tokens.as_slice()
-        && ident(Some(op), "all")
+        && symbol(Some(op), "all")
     {
         let args: Vec<_> = group.stream().into_iter().collect();
         return args.split(|t| punct(Some(t), ',')).find_map(single);
@@ -228,25 +236,29 @@ fn required_feature(condition: TokenStream) -> Option<String> {
 impl Attributes {
     fn read(&mut self, group: &proc_macro2::Group, blocked: &mut Names) -> Option<()> {
         let mut tokens = group.stream().into_iter();
-        let head = tokens.next()?;
-        self.macro_use |= ident(Some(&head), "macro_use");
-        if ident(Some(&head), "macro_export") {
-            self.exported = true;
-        }
-        if ident(Some(&head), "cfg") || ident(Some(&head), "cfg_attr") {
+        let head = name(&tokens.next()?);
+        let head = head.as_deref();
+        self.macro_use |= head == Some("macro_use");
+        self.exported |= head == Some("macro_export");
+        if matches!(head, Some("cfg" | "cfg_attr")) {
             let TokenTree::Group(condition) = tokens.next()? else {
                 return None;
             };
             let gates = Predicates::read(condition.stream())?;
-            if ident(Some(&head), "cfg_attr") {
+            // A metavariable can supply the predicate name or its polarity,
+            // leaving no literal feature predicate in the declaration.
+            if gates.parameterized {
+                return None;
+            }
+            if head == Some("cfg_attr") {
                 // A crate-level no_std fallback and documentation attributes
                 // do not modify the declarations themselves.
                 let tokens: Vec<_> = condition.stream().into_iter().collect();
                 let mut args = tokens.split(|t| punct(Some(t), ',')).skip(1);
                 if args.any(|arg| {
                     let inert = arg.is_empty()
-                        || ident(arg.first(), "doc")
-                        || (arg.len() == 1 && ident(arg.first(), "no_std"));
+                        || symbol(arg.first(), "doc")
+                        || (arg.len() == 1 && symbol(arg.first(), "no_std"));
                     !inert
                 }) {
                     blocked.extend(gates.features);
@@ -266,7 +278,7 @@ impl Attributes {
         evidence.imports.macro_use |= self.macro_use && ident(tail.first(), "extern");
         let public = ident(tail.first(), "pub")
             && !matches!(tail.get(1),Some(TokenTree::Group(g)) if g.delimiter()==Delimiter::Parenthesis);
-        if scope.is_body || ident(tail.first(), "compile_error") || ident(tail.first(), "impl") {
+        if scope.is_body || symbol(tail.first(), "compile_error") || ident(tail.first(), "impl") {
             evidence.blocked.extend(self.gated.features.iter().cloned());
         } else if public || self.exported {
             evidence.blocked.extend(self.gated.negative.iter().cloned());
@@ -444,13 +456,9 @@ impl<'a> Evidence<'a> {
         Some(())
     }
 
-    pub(super) fn library(&mut self, source: &str) -> Option<()> {
-        self.walk(source.parse().ok()?)
-    }
-
     fn invocation(&mut self, prefix: &[TokenTree], group: &proc_macro2::Group) -> Option<()> {
         let macro_name = prefix.last();
-        if ident(macro_name, "include") {
+        if symbol(macro_name, "include") {
             self.blocked.extend(self.manifest.declared.keys().cloned());
             return Some(());
         }
@@ -458,6 +466,9 @@ impl<'a> Evidence<'a> {
             self.observe_cfgs(group.stream());
         }
         let selected = Predicates::read(group.stream())?;
+        if selected.parameterized && symbol(macro_name, "cfg") {
+            return None;
+        }
         if selected.features.is_empty() {
             self.imports.invocation(prefix);
         } else {
@@ -481,7 +492,7 @@ impl<'a> Evidence<'a> {
         }
     }
 
-    fn walk(&mut self, source: TokenStream) -> Option<()> {
+    pub(super) fn walk(&mut self, source: TokenStream) -> Option<()> {
         let mut stack = vec![(source, Scope::default())];
         while let Some((tree, scope)) = stack.pop() {
             let tokens: Vec<_> = tree.into_iter().collect();

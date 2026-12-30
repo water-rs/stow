@@ -2,6 +2,8 @@
 use super::{FeatureEvidence, Restrictions};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod files;
 mod syntax;
 /// Inputs to feature selection in a Cargo package.
 struct ManifestFeatures {
@@ -11,6 +13,8 @@ struct ManifestFeatures {
     dependencies: BTreeSet<String>,
     /// A helper can emit directives or generate files outside the script source.
     has_build_dependencies: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    library: std::path::PathBuf,
     /// Explicit `package.build` path, if not disabled (`build = false`).
     #[cfg(not(target_arch = "wasm32"))]
     build_script_rel: Option<String>,
@@ -29,27 +33,27 @@ pub fn non_additive_features_in_sources(
     let Some(manifest) = parse_manifest_features(manifest_toml) else {
         return FeatureEvidence::default();
     };
-    scan_sources(&manifest, build_script_sources, rust_sources)
+    scan_sources(&manifest, |evidence| {
+        for source in build_script_sources {
+            evidence.script(source)?;
+        }
+        for source in rust_sources {
+            evidence.walk(source.parse().ok()?)?;
+        }
+        Some(())
+    })
 }
 
 fn scan_sources(
     manifest: &ManifestFeatures,
-    build_script_sources: &[&str],
-    rust_sources: &[&str],
+    scan: impl FnOnce(&mut syntax::Evidence<'_>) -> Option<()>,
 ) -> FeatureEvidence {
     if manifest.declared.is_empty() {
         return BTreeSet::new().into();
     }
     let mut evidence = syntax::Evidence::new(manifest);
-    for source in build_script_sources {
-        if evidence.script(source).is_none() {
-            return FeatureEvidence::default();
-        }
-    }
-    for source in rust_sources {
-        if evidence.library(source).is_none() {
-            return FeatureEvidence::default();
-        }
+    if scan(&mut evidence).is_none() {
+        return FeatureEvidence::default();
     }
     let mut rules = evidence.finish();
     rules.always = transitive_activating_closure(&manifest.declared, rules.always);
@@ -120,6 +124,11 @@ fn parse_manifest_features(manifest_toml: &str) -> Option<ManifestFeatures> {
         dependencies,
         has_build_dependencies,
         #[cfg(not(target_arch = "wasm32"))]
+        library: match table.get("lib").and_then(|lib| lib.get("path")) {
+            Some(path) => path.as_str()?.into(),
+            None => "src/lib.rs".into(),
+        },
+        #[cfg(not(target_arch = "wasm32"))]
         build_script_rel,
         #[cfg(not(target_arch = "wasm32"))]
         implicit_build_script: table
@@ -177,60 +186,9 @@ pub fn non_additive_features_in_package_dir(package_dir: &std::path::Path) -> Fe
     else {
         return FeatureEvidence::default();
     };
-    if manifest.declared.is_empty() {
-        return BTreeSet::new().into();
-    }
-    let build_path = manifest
-        .build_script_rel
-        .as_ref()
-        .map(|rel| package_dir.join(rel));
-    let mut build_sources = Vec::new();
-    if let Some(path) = &build_path {
-        match std::fs::read_to_string(path) {
-            Ok(text) => build_sources.push(text),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound && manifest.implicit_build_script => {}
-            Err(_) => return FeatureEvidence::default(),
-        }
-    }
-    let mut rust_sources = Vec::new();
-    if collect_rs_files(package_dir, build_path.as_deref(), &mut rust_sources).is_err()
-        || rust_sources.is_empty()
-    {
-        return FeatureEvidence::default();
-    }
-    let build_refs: Vec<&str> = build_sources.iter().map(String::as_str).collect();
-    let rust_refs: Vec<&str> = rust_sources.iter().map(String::as_str).collect();
-    scan_sources(&manifest, &build_refs, &rust_refs)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn collect_rs_files(
-    dir: &std::path::Path,
-    skip_file: Option<&std::path::Path>,
-    out: &mut Vec<String>,
-) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            if matches!(
-                name.to_str(),
-                Some("target" | ".git" | "tests" | "benches" | "examples")
-            ) {
-                continue;
-            }
-            collect_rs_files(&path, skip_file, out)?;
-        } else if file_type.is_file()
-            && path.extension().is_some_and(|ext| ext == "rs")
-            && skip_file != Some(path.as_path())
-        {
-            out.push(std::fs::read_to_string(&path)?);
-        }
-    }
-    Ok(())
+    scan_sources(&manifest, |evidence| {
+        files::scan(package_dir, &manifest, evidence)
+    })
 }
 
 /// Resolve unpacked `<cargo_home>/registry/src/*/<name>-<version>` directories
@@ -270,8 +228,8 @@ pub fn non_additive_features_in_cargo_home(
     out
 }
 
-/// Find the enclosing Cargo package root of `source_file` by walking upward to
-/// the nearest `Cargo.toml`.
+/// Find the source package. An extracted registry package may contain
+/// another manifest between its library root and the registry slot.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn enclosing_package_dir(source_file: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -280,12 +238,17 @@ pub fn enclosing_package_dir(source_file: &std::path::Path) -> Option<std::path:
     } else {
         source_file.parent()?
     };
-    for ancestor in start.ancestors() {
-        if ancestor.join("Cargo.toml").is_file() {
-            return Some(ancestor.to_path_buf());
-        }
+    let mut slots = start
+        .ancestors()
+        .filter(|dir| crate::public_cache::is_registry_package_slot(dir));
+    if let Some(slot) = slots.next() {
+        return (slots.next().is_none() && slot.join("Cargo.toml").is_file())
+            .then(|| slot.to_owned());
     }
-    None
+    start
+        .ancestors()
+        .find(|dir| dir.join("Cargo.toml").is_file())
+        .map(std::path::Path::to_owned)
 }
 
 #[cfg(test)]
@@ -301,6 +264,21 @@ mod tests {
             .0
             .unwrap()
             .always
+    }
+
+    #[test]
+    fn macro_arguments_can_supply_the_feature_predicate_itself() {
+        let manifest = "[features]\nmode=[]";
+        for source in [
+            r#"macro_rules! choose { ($k:ident) => { cfg!($k = "mode") } } pub fn f() -> bool { choose!(feature) }"#,
+            r#"macro_rules! choose { ($k:ident) => { #[cfg(not($k = "mode"))] pub fn f() {} } } choose!(feature);"#,
+            r#"macro_rules! choose { ($k:ident) => { #[cfg_attr($k = "mode", path = "other.rs")] mod alt; } } choose!(feature);"#,
+        ] {
+            assert_eq!(
+                super::non_additive_features_in_sources(manifest, &[], &[source]),
+                FeatureEvidence::default()
+            );
+        }
     }
 
     #[test]
@@ -332,7 +310,7 @@ mod tests {
         assert_eq!(scan(), FeatureEvidence::default());
         std::fs::write(
             root.join("Cargo.toml"),
-            "[package]\nbuild='gen.rs'\n[features]\nextra=[]",
+            "[package]\nbuild='gen.rs'\n[lib]\npath='lib.rs'\n[features]\nextra=[]",
         )
         .unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn run() {}").unwrap();
