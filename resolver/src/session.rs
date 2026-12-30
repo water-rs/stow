@@ -536,6 +536,9 @@ impl Resolver {
             ForceAllTargets::No
         };
         let mut outputs = Vec::with_capacity(targets.len());
+        // Every projection reads the same PackageSet. Keep Cargo's full
+        // source identity until we combine the observations by release.
+        let mut non_additive_cache = HashMap::new();
         for (index, (host, family_targets)) in groups.iter().enumerate() {
             for target in family_targets {
                 let requested = [(*target).to_owned()];
@@ -563,6 +566,7 @@ impl Resolver {
                         &kinds,
                         host,
                         opts.members_are_crates_io,
+                        &mut non_additive_cache,
                     )?;
                     let input = ProjectTarget {
                         workspace: &wss[index],
@@ -907,8 +911,9 @@ impl SourceResolve {
                     unit.version.parse::<stow_types::identity::CrateVersion>(),
                 )
             {
-                self.non_additive_features
-                    .insert((name, ver), unit.non_additive_features.clone());
+                unit.non_additive_features
+                    .clone()
+                    .record(self.non_additive_features.entry((name, ver)));
             }
         }
     }
@@ -941,6 +946,62 @@ fn reclaim_sources(gctx: &GlobalContext) -> CargoResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn feature_evidence_survives_other_targets_and_incomplete_scans() {
+        use crate::units::{StowResolveOutput, StowSide, StowUnit, StowUnitKey, StowUnitKind};
+        use stow_types::non_additive::FeatureEvidence;
+        let output = |platform: &str, evidence: FeatureEvidence| {
+            let key = StowUnitKey {
+                pkg: cargo::core::PackageIdSpec::parse("example@1.0.0").unwrap(),
+                platform: platform.to_owned(),
+                side: StowSide::Target,
+                kind: StowUnitKind::Lib,
+            };
+            StowResolveOutput {
+                units: vec![StowUnit {
+                    key: key.clone(),
+                    name: "example".into(),
+                    version: "1.0.0".into(),
+                    unit_kind: key.kind,
+                    crate_types: Vec::new(),
+                    features: Vec::new(),
+                    is_crates_io: true,
+                    deps: Vec::new(),
+                    non_additive_features: evidence,
+                }],
+                roots: vec![key],
+                has_binary: false,
+            }
+        };
+        let scanned = |names: &[&str]| {
+            FeatureEvidence::from(
+                names
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect::<std::collections::BTreeSet<_>>(),
+            )
+        };
+        let first = output("x86_64-unknown-linux-gnu", scanned(&["one"]));
+        let second = output("aarch64-apple-darwin", scanned(&["two"]));
+        let missing = output("aarch64-unknown-linux-gnu", FeatureEvidence::default());
+        for (a, b, expected) in [
+            (&first, &second, scanned(&["one", "two"])),
+            (&first, &missing, FeatureEvidence::default()),
+        ] {
+            for order in [[a, b], [b, a]] {
+                let mut source = super::SourceResolve::default();
+                for graph in order {
+                    source.record(graph);
+                }
+                assert_eq!(source.non_additive_features.len(), 1);
+                assert_eq!(
+                    source.non_additive_features.values().next(),
+                    Some(&expected)
+                );
+            }
+        }
+    }
+
     #[test]
     fn source_gc_retains_downloads_and_reclaims_derived_sources() {
         use cargo::core::global_cache_tracker::{DeferredGlobalLastUse, GitCheckout};
