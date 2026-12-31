@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/water-rs/stow/compare/v0.35.2...v0.36.0) - 2026-12-31
+
+### Fixed
+
+- *(types)* [**breaking**] retain script feature cfgs when reconstructing compiler keys
+- *(admin)* recover concentrated runs across incomplete Actions pages
+- *(types)* merge repeated observations of registry features
+
+### Other
+
+- *(edge)* pack dependency requirements and fulfillment in memory
+- Merge pull request #2555 from water-rs/fix/scriptcfg-2548
+
 ## [0.35.2](https://github.com/water-rs/stow/compare/v0.35.1...v0.35.2) - 2026-12-30
 
 ### Fixed
