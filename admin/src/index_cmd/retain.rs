@@ -163,11 +163,11 @@ impl<'a> Plan<'a> {
             if record.unit_shape.invocation != owner.output.invocation {
                 continue;
             }
-            let (target, version, task) = super::script_owner(tag, records)?;
+            let (node, task) = super::script_owner(tag, records)?;
             if task != owner.task
-                || version != owner.header.rustc_version
-                || target != owner.header.target
-                || record.rustc_version != version
+                || node.rustc_version != owner.header.rustc_version
+                || node.target != owner.header.target
+                || record.rustc_version != node.rustc_version
                 || record.target != owner.host.target
                 || record.compile_key != owner.key
                 || record.artifact_kind != ArtifactKind::BuildScript

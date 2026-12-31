@@ -29,11 +29,11 @@ use stow_types::records::{BuildRecords, LocalProcMacro};
 mod eligibility;
 pub mod rebuild;
 mod retain;
+mod script_repair;
 
 use clap::{Args, Subcommand};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use keyring_core::api::CredentialStoreApi;
-#[cfg(test)]
 use stow_types::api::ArtifactRecord;
 use stow_types::api::{CI_TARGET_TRIPLES, PublishedSliceRow, runner_family};
 use stow_types::identity::{
@@ -796,8 +796,11 @@ pub async fn verify_missing_output(
         context.live(&task.target, &task.rustc_version),
         context.records(&tag)
     )?;
-    let (target, rustc, owner) = script_owner(&tag, &records)?;
-    if owner != task.task_id || target != task.target || rustc != task.rustc_version {
+    let (node, owner) = script_owner(&tag, &records)?;
+    if owner != task.task_id
+        || node.target != task.target
+        || node.rustc_version != task.rustc_version
+    {
         return Err(stow_error!(
             "signed run {tag} does not match {}",
             task.task_id
@@ -1048,6 +1051,7 @@ type NodeBundle = (
 struct RowsByIdentity {
     local_builds: BTreeMap<String, stow_types::eligibility::GeneratedConflict>,
     scripts: stow_types::index::TaskBundles,
+    local_scripts: BTreeSet<(String, String)>,
     retired_scripts: BTreeSet<String>,
     rows: BTreeMap<RowKey, ArtifactIndexRow>,
     by_bundle: BTreeMap<NodeBundle, BundleRows>,
@@ -1194,7 +1198,7 @@ struct FoldedDelta {
 fn script_owner(
     tag: &str,
     records: &BuildRecords,
-) -> stow_types::error::Result<(TargetTriple, WireRustcVersion, String)> {
+) -> stow_types::error::Result<(stow_types::task_graph::TaskNodeIdentity, String)> {
     let hash = parse_records_tag(tag)
         .ok_or_else(|| stow_error!("invalid records tag {tag}"))?
         .task_hash;
@@ -1202,7 +1206,7 @@ fn script_owner(
         if record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript {
             continue;
         }
-        let id = stow_types::task_graph::TaskNodeIdentity::of_published_row(
+        let node = stow_types::task_graph::TaskNodeIdentity::of_published_row(
             &record.crate_name,
             &record.version,
             &record.features_json,
@@ -1210,20 +1214,16 @@ fn script_owner(
             &record.rustc_version,
             record.unit_shape.side,
             record.node_profile.clone(),
-        )
-        .task_id(&record.dependency_identity()?);
+        );
+        let id = node.task_id(&record.dependency_identity()?);
         if stow_types::records::task_id_hash(&id) == hash {
-            return Ok((record.target.clone(), record.rustc_version.clone(), id));
+            return Ok((node, id));
         }
     }
     for program in &records.local_programs {
         let id = program.task_id()?;
         if stow_types::records::task_id_hash(&id) == hash {
-            return Ok((
-                program.node.target.clone(),
-                program.node.rustc_version.clone(),
-                id,
-            ));
+            return Ok((program.node.clone(), id));
         }
     }
     Err(stow_error!("no matching build script owner in {tag}"))
@@ -1291,23 +1291,14 @@ impl FoldedDelta {
                 if stow_types::records::Withdrawals::default().excludes_record(record) {
                     continue;
                 }
-                let (target, rustc, task) = match &owner {
+                let (node, task) = match &owner {
                     Some(owner) => owner,
                     None => owner.insert(script_owner(tag, &records)?),
                 };
                 self.new_rows
-                    .entry((target.clone(), rustc.clone()))
+                    .entry((node.target.clone(), node.rustc_version.clone()))
                     .or_default()
-                    .scripts
-                    .entry(task.clone())
-                    .or_default()
-                    .insert(
-                        record.compile_key.clone(),
-                        stow_types::index::TaskOutput {
-                            bundle_digest: record.bundle_digest.clone(),
-                            invocation: record.unit_shape.invocation,
-                        },
-                    );
+                    .script(node, task, record, &records, options.withdrawals)?;
                 self.script_rows.insert(
                     (
                         record.compile_key.clone(),
@@ -1459,6 +1450,11 @@ impl FoldedDelta {
                 missing.insert(hash.as_str());
             }
         }
+        let mut review = script_repair::Review::default();
+        for (key, slice) in prev.iter().filter(|(key, _)| !reset.contains(*key)) {
+            review.include(&slice.index, self.new_rows.get(key), policy)?;
+        }
+        missing.extend(review.owners());
         // The previous host slice only retained its winner. A withdrawal
         // can expose another owner's script without a new build. Read
         // only that owner's signed history, without replaying its library.
@@ -1472,6 +1468,7 @@ impl FoldedDelta {
                         .then_some((parsed.task_hash, parsed.build, tag))
                 })
                 .collect();
+            drop(missing);
             tags.sort_unstable();
             let mut reads = futures_util::stream::iter(tags.into_iter().map(|(hash, _, tag)| {
                 let read = pull(tag);
@@ -1483,6 +1480,7 @@ impl FoldedDelta {
                 if classify_records(&records, options) != RecordDisposition::Fold {
                     continue;
                 }
+                review.recover(hash, tag, &records, policy, &mut self.new_rows)?;
                 for record in &records.artifacts {
                     if record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript
                         && !policy.excludes_record(record)
@@ -1507,6 +1505,7 @@ impl FoldedDelta {
                 }
             }
         }
+        review.finish()?;
         for (key, (hash, digest, invocation)) in winners {
             let (host, row) = self
                 .script_rows
@@ -1904,6 +1903,7 @@ fn merge_exports(
         let mut outputs = stow_types::index::TaskOutputs::default();
         let local_builds = std::mem::take(&mut incoming.local_builds);
         let incoming_scripts = std::mem::take(&mut incoming.scripts);
+        let local_scripts = std::mem::take(&mut incoming.local_scripts);
         let retired_scripts = std::mem::take(&mut incoming.retired_scripts);
         let programs = merge_local_programs(
             prev_slice.as_ref().filter(|_| !reset),
@@ -1950,9 +1950,7 @@ fn merge_exports(
             folded.extend(marks.iter().cloned());
         }
         outputs.local_builds.extend(local_builds);
-        for (task, keys) in incoming_scripts {
-            outputs.scripts.entry(task).or_default().extend(keys);
-        }
+        script_repair::merge(&mut outputs, incoming_scripts, local_scripts);
         slices.push(MergedSliceInput {
             target: key.0.clone(),
             rustc_version: key.1.clone(),
@@ -4108,6 +4106,8 @@ async fn index_join(args: IndexJoinArgs) -> stow_types::error::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod script_repair;
+
     use super::*;
     use std::sync::Mutex;
     use stow_types::index::{folded_tag, folded_tag_parts, index_tag};
@@ -5877,13 +5877,16 @@ mod tests {
         index: ArtifactIndex,
         folded: BTreeSet<String>,
     ) -> impl Fn(&str) -> PullFut<'static, PrevPullOut> + Send + Sync {
-        let folded_name = index.header.channel().folded_tag(TARGET, RUSTC);
+        let folded_name = index.header.channel().folded_tag(
+            index.header.target.as_str(),
+            index.header.rustc_version.as_str(),
+        );
         move |tag: &str| {
             let got = (tag == folded_name).then(|| {
                 (
                     (
-                        TargetTriple::parse(TARGET).expect("target"),
-                        WireRustcVersion::parse(RUSTC).expect("rustc"),
+                        index.header.target.clone(),
+                        index.header.rustc_version.clone(),
                     ),
                     previous(index.clone(), folded.clone()),
                 )
