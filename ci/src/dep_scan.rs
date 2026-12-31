@@ -245,7 +245,7 @@ pub async fn scan_artifacts(
     // anything that no longer matches its recorded digest is fatal, not
     // droppable.
     verify_output_digests(
-        selected.iter().map(|artifact| &artifact.captured).chain(
+        planned_captures(&selected, captured_artifacts).chain(
             consumed_captures
                 .iter()
                 .flat_map(|capture| capture.records.iter()),
@@ -397,6 +397,23 @@ pub struct ConsumablePackage {
     /// The feature set cargo activated for this unit — the identity the
     /// dep's own task published it under.
     pub(crate) features: BTreeSet<String>,
+}
+
+/// A local macro contributes one claim, but every phase runs its own
+/// binary. Check each such capture, including any absorbed by selection.
+fn planned_captures<'a>(
+    selected: &'a [SelectedCapturedArtifact],
+    captures: &'a [CapturedRustcArtifact],
+) -> impl Iterator<Item = &'a CapturedRustcArtifact> {
+    selected
+        .iter()
+        .map(|artifact| &artifact.captured)
+        .filter(|record| !record.nonrelocatable_program)
+        .chain(
+            captures
+                .iter()
+                .filter(|record| record.restorable && record.nonrelocatable_program),
+        )
 }
 
 /// Re-hash every output of every selected capture — the snapshot when the
@@ -776,7 +793,8 @@ fn select_captured_artifact(
 /// key, target, profile, crate types, version, extra filename and
 /// dependency identities — must be equal, and the outputs must be the
 /// same files modulo the directory they were written to and, for the
-/// alias, modulo the name cargo asked for. Anything else is a collision.
+/// alias, modulo the name cargo asked for. Local proc macros share only
+/// their identity. Their binaries never enter the plan.
 ///
 /// Archive and PDB comparisons may be deferred to [`verify_output_pairs_agree`].
 /// Both files must still match their capture digests.
@@ -823,8 +841,8 @@ fn same_captured_unit(
             native_archives: right.native_archives.clone(),
         })));
     }
-    if let Some(peer) = output_conflict(left, right, host_target) {
-        return Ok(Selection::Output(Box::new(peer)));
+    if let Some(selection) = repeated_output(left, right, host_target) {
+        return Ok(selection);
     }
     captured_outputs_match(left, right, host_target).map(Selection::Merged)
 }
@@ -883,11 +901,11 @@ fn stable_output(
 
 // Called only after comparing the complete compiler and native inputs.
 // A duplicate report in the same phase must still fail as a collision.
-fn output_conflict(
+fn repeated_output(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
     host: &str,
-) -> Option<OutputRepeat> {
+) -> Option<Selection> {
     use CapturedRustcOutputKind::{DynamicLibrary, ProcMacroDebug, Rmeta};
     let invocation = right.invocation?;
     if left.invocation != Some(invocation)
@@ -898,7 +916,6 @@ fn output_conflict(
         || left.consumer.is_none()
         || left.consumer != right.consumer
         || left.is_build_script()
-        || left.nonrelocatable_program
         || left.consumed
         || right.consumed
     {
@@ -915,24 +932,33 @@ fn output_conflict(
             return None;
         }
         DynamicLibrary
-    } else if left.emit.iter().any(|e| e == "metadata") {
+    } else if !left.nonrelocatable_program && left.emit.iter().any(|e| e == "metadata") {
         Rmeta
     } else {
         return None;
     };
     let first = stable_output(left, kind)?;
     let peer = stable_output(right, kind)?;
-    if first.sha256 == peer.sha256 || first.path.file_name() != peer.path.file_name() {
+    if first.path.file_name() != peer.path.file_name() {
         return None;
     }
     paired_outputs(left, right).ok()?;
-    Some(OutputRepeat {
+    // Local proc macros can embed the phase's own OUT_DIR. The build
+    // records a local program, never an interchangeable image or a
+    // conflicting image claim for the publisher.
+    if left.nonrelocatable_program {
+        return Some(Selection::Merged(Vec::new()));
+    }
+    if first.sha256 == peer.sha256 {
+        return None;
+    }
+    Some(Selection::Output(Box::new(OutputRepeat {
         compile_key: left.compile_key.clone(),
         invocation,
         original: first.sha256.clone(),
         repeated: peer.sha256.clone(),
         source: frozen_path(peer),
-    })
+    })))
 }
 
 /// Dependency identities equal modulo the directory each capture's
@@ -2744,6 +2770,92 @@ mod tests {
     }
 
     #[test]
+    fn repeated_local_macros_share_only_the_program_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = |name: &str| {
+            let out = dir.path().join(name).join("debug/deps");
+            std::fs::create_dir_all(&out).unwrap();
+            let file = out.join("libequator_macro-0c5856ca18b3a9e0.dylib");
+            std::fs::write(&file, name).unwrap();
+            let mut capture = dylib_capture(
+                file.to_str().unwrap(),
+                out.to_str().unwrap(),
+                &hex::encode(sha2::Sha256::digest(name.as_bytes())),
+            );
+            capture.nonrelocatable_program = true;
+            capture
+        };
+        let captures = [phase("check"), phase("build")];
+        let host = "aarch64-apple-darwin";
+        let mut package = indexed("equator_macro", "0.4.2");
+        package.crate_types = vec![RustCrateType::ProcMacro];
+        let index = BTreeMap::from([(
+            package.name.clone(),
+            BTreeMap::from([(package.version.to_string(), package.clone())]),
+        )]);
+        let selected = select_captured_artifacts(&index, &captures, host).unwrap();
+        assert_eq!(selected.absorbed_duplicates, 1);
+        assert!(selected.repeat.is_none() && selected.output_repeat.is_none());
+        let artifacts = &selected.artifacts;
+        let owners = output_owner_index(artifacts, &[]).unwrap();
+        assert_eq!(artifacts.len(), 1);
+        for record in &captures {
+            assert!(owners.contains_key(&record.outputs[0].path));
+        }
+        let verify = || {
+            smol::block_on(super::verify_output_digests(super::planned_captures(
+                artifacts, &captures,
+            )))
+        };
+        verify().unwrap();
+        let mut task = BuildTaskPayload {
+            crate_name: stow_types::identity::CrateName::parse(&package.name).unwrap(),
+            version: stow_types::identity::CrateVersion::new(package.version),
+            host_side: true,
+            features_json: stow_types::identity::FeaturesJson::canonicalize(Vec::new()).unwrap(),
+            ..consumer_task()
+        };
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&stow_types::identity::DependencyIdentity::leaf().unwrap());
+        let units = phase_units(
+            captures[0].target_dir.to_str().unwrap(),
+            &[("equator_macro", "0.4.2", true, &[])],
+        );
+        let plan = |task: &BuildTaskPayload, programs: &[stow_types::records::LocalProcMacro]| {
+            let mut cx = super::ResolveCx {
+                task,
+                selected: artifacts,
+                consumed: &[],
+                output_owners: &owners,
+                phase_units: &units,
+                resolved: &mut BTreeMap::new(),
+                visiting: &mut BTreeSet::new(),
+            };
+            let (uploads, claims) = smol::block_on(super::plan_selected(
+                task,
+                task.rustc_version.as_str(),
+                host,
+                &mut cx,
+                programs,
+            ))
+            .unwrap();
+            assert!(uploads.is_empty());
+            claims
+        };
+        let own = plan(&task, &[]);
+        assert_eq!(own.completed.len(), 1);
+        let dependency = plan(&consumer_task(), &own.completed);
+        assert_eq!(dependency.compiled, own.completed);
+        assert_eq!(
+            dependency.completed,
+            [] as [stow_types::records::LocalProcMacro; 0]
+        );
+        std::fs::write(&captures[1].outputs[0].path, "rewritten").unwrap();
+        assert!(verify().is_err());
+    }
+
+    #[test]
     fn macro_image_conflicts_require_a_matching_pair_of_host_compilations() {
         let host = "aarch64-apple-darwin";
         let file = "libequator_macro-0c5856ca18b3a9e0.dylib";
@@ -2773,6 +2885,12 @@ mod tests {
             let mut row = second.clone();
             mutate(&mut row);
             assert!(compare(&row).is_err());
+            if !row.nonrelocatable_program {
+                let mut local = first.clone();
+                local.nonrelocatable_program = true;
+                row.nonrelocatable_program = true;
+                assert!(super::same_captured_unit(&local, &row, host).is_err());
+            }
         };
         reject(|r| r.outputs[1].sha256 = "ff".repeat(32));
         reject(|r| r.outputs[1].path = r.outputs[0].path.clone());
