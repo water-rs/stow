@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1](https://github.com/water-rs/stow/compare/v0.36.0...v0.36.1) - 2026-12-31
+
+### Fixed
+
+- *(admin)* require only restorable build scripts in signed repairs
+
+### Other
+
+- Merge pull request #2560 from water-rs/fix/alarm-2558
+- *(edge)* reuse confirmed rebuild starts within the scheduler alarm
+- Merge pull request #2557 from water-rs/fix/program-2556
+
 ## [0.36.0](https://github.com/water-rs/stow/compare/v0.35.2...v0.36.0) - 2026-12-31
 
 ### Fixed
