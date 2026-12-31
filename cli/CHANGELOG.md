@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.1](https://github.com/water-rs/stow/compare/stow-cli/v0.31.0...stow-cli/v0.31.1) - 2026-12-31
+
+### Fixed
+
+- *(cli)* keep one download deadline across probes and prefetch handoffs
+
 ## [0.31.0](https://github.com/water-rs/stow/compare/stow-cli/v0.30.3...stow-cli/v0.31.0) - 2026-12-31
 
 ### Fixed
