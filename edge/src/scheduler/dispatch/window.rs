@@ -146,6 +146,55 @@ async fn submit_claim<T: CiTransport>(
     }
 }
 
+/// A pass can start at most as many runs as its first claim reserved.
+/// Only an alarm may spend the unused reservations of a signed rebuild.
+/// Each successful round spends at least one start and all graph limits
+/// are checked again before the next claim.
+pub struct DispatchWindow<'a, T: CiTransport, S> {
+    pub graph: graph::LoadedGraph<'a>,
+    pub db: &'a DurableDb,
+    pub backend: &'a CiInterface<T>,
+    pub sink: &'a S,
+    pub settings: &'a queue::SchedulerSettings,
+}
+
+impl<T: CiTransport, S: AlertSink + Sync> DispatchWindow<'_, T, S> {
+    pub async fn run(
+        &self,
+        bound: u32,
+        now: impl Fn() -> i64 + Send + Sync,
+        iso_now: impl Fn() -> String + Send + Sync,
+    ) -> Result<Vec<String>, QueueError> {
+        let mut available = bound;
+        let mut task_ids = Vec::new();
+        while available > 0 {
+            let settings = self
+                .graph
+                .with(|graph| self.settings.with_dispatch_cap(graph.dispatch_cap()));
+            let claims =
+                routes::claim_pass(self.graph, self.db, &settings, now(), available).await?;
+            if claims.is_empty() {
+                break;
+            }
+            task_ids.extend(claims.iter().map(|claim| claim.task_id.clone()));
+            available = dispatch_claims(
+                self.graph,
+                self.db,
+                self.backend,
+                self.sink,
+                claims,
+                &now,
+                &iso_now,
+            )
+            .await?;
+            if bound != u32::MAX {
+                break;
+            }
+        }
+        Ok(task_ids)
+    }
+}
+
 /// At most four requests are active. Observe each completion immediately so
 /// a rate-limit refusal prevents any further admission, then drain the active
 /// requests and apply their results in claim order.
@@ -163,15 +212,15 @@ async fn submit_claim<T: CiTransport>(
 /// # Errors
 /// Returns a payload invariant or storage error; accepted unbound runs remain
 /// recoverable through the persisted claims and normal run reconciliation.
-pub async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
+async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
     graph: graph::LoadedGraph<'_>,
     db: &DurableDb,
     backend: &CiInterface<T>,
     sink: &S,
     claims: Vec<graph::Claimed>,
-    now: impl Fn() -> i64,
-    iso_now: impl Fn() -> String,
-) -> Result<(), QueueError> {
+    now: impl Fn() -> i64 + Send + Sync,
+    iso_now: impl Fn() -> String + Send,
+) -> Result<u32, QueueError> {
     let mut pending = Pending::new(db, claims).await?;
     let mut active = FuturesUnordered::new();
     let mut order = 0;
@@ -208,45 +257,7 @@ pub async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
             order += 1;
         }
     }
-    let mut refused: Vec<_> = pending.claims.into_iter().map(wire_claim).collect();
-    outcomes.sort_unstable_by_key(|outcome| outcome.order);
-    let mut bindings = Vec::new();
-    let mut failures = Vec::new();
-    for outcome in outcomes {
-        for claim in outcome.claims {
-            match &outcome.result {
-                Ok(run) => bindings.push(stow_types::api::DispatchBinding {
-                    task_id: claim.task_id,
-                    generation: claim.generation,
-                    run_id: run.workflow_run_id.to_string(),
-                }),
-                Err(error)
-                    if error.rate_limit(now() / 1_000).is_some()
-                        || (inactive.is_some() && matches!(error, DispatchError::Api { .. })) =>
-                {
-                    refused.push(wire_claim(claim));
-                }
-                Err(error) => {
-                    tracing::error!(task_id = %claim.task_id, %error, "failed to dispatch build");
-                    failures.push(stow_types::api::DispatchFailure {
-                        task_id: claim.task_id,
-                        generation: claim.generation,
-                        error: error.to_string(),
-                    });
-                }
-            }
-        }
-    }
-    if !refused.is_empty() {
-        routes::commit(
-            graph,
-            db,
-            &[SchedulerEvent::ClaimsRefused { claims: refused }],
-            now(),
-        )
-        .await?;
-    }
-    routes::settle_dispatch(graph, db, bindings, failures, now()).await?;
+    let returned = settle_round(graph, db, pending, outcomes, inactive.is_some(), &now).await?;
     if let Some(state) = inactive {
         let store = graph::GraphFreezeStore::new(graph, iso_now(), now());
         let transition = freeze::apply_transition(
@@ -269,7 +280,65 @@ pub async fn dispatch_claims<T: CiTransport, S: AlertSink + Sync>(
             );
         }
     }
-    Ok(())
+    Ok(returned)
+}
+
+async fn settle_round(
+    graph: graph::LoadedGraph<'_>,
+    db: &DurableDb,
+    pending: Pending,
+    mut outcomes: Vec<ClaimOutcome>,
+    inactive: bool,
+    now: impl Fn() -> i64 + Send,
+) -> Result<u32, QueueError> {
+    let mut refused: Vec<_> = pending.claims.into_iter().map(wire_claim).collect();
+    outcomes.sort_unstable_by_key(|outcome| outcome.order);
+    let runs = outcomes.len();
+    let mut bindings = Vec::new();
+    let mut failures = Vec::new();
+    for outcome in outcomes {
+        for claim in outcome.claims {
+            match &outcome.result {
+                Ok(run) => bindings.push(stow_types::api::DispatchBinding {
+                    task_id: claim.task_id,
+                    generation: claim.generation,
+                    run_id: run.workflow_run_id.to_string(),
+                }),
+                Err(error)
+                    if error.rate_limit(now() / 1_000).is_some()
+                        || (inactive && matches!(error, DispatchError::Api { .. })) =>
+                {
+                    refused.push(wire_claim(claim));
+                }
+                Err(error) => {
+                    tracing::error!(task_id = %claim.task_id, %error, "failed to dispatch build");
+                    failures.push(stow_types::api::DispatchFailure {
+                        task_id: claim.task_id,
+                        generation: claim.generation,
+                        error: error.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    // Unsubmitted members, rejected posts and lost replies end this
+    // pass. Only confirmed runs return extra reservations.
+    let returned = if refused.is_empty() && failures.is_empty() {
+        u32::try_from(bindings.len() - runs).expect("claims bounded by free slots")
+    } else {
+        0
+    };
+    if !refused.is_empty() {
+        routes::commit(
+            graph,
+            db,
+            &[SchedulerEvent::ClaimsRefused { claims: refused }],
+            now(),
+        )
+        .await?;
+    }
+    routes::settle_dispatch(graph, db, bindings, failures, now()).await?;
+    Ok(returned)
 }
 
 /// The `state` GitHub reports for a workflow that dispatches.
@@ -411,6 +480,127 @@ mod tests {
             counts.push(decoded.len());
         }
         assert_eq!(counts, [2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    }
+
+    fn started(order: usize) -> CiResponse {
+        CiResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&serde_json::json!({
+                "workflow_run_id": 900_000 + order,
+                "run_url": "https://api.github.com/run",
+                "html_url": "https://github.com/run",
+            }))
+            .expect("response"),
+        }
+    }
+
+    struct Starts {
+        posts: Arc<AtomicUsize>,
+        sizes: Vec<usize>,
+        lose: Option<usize>,
+    }
+
+    impl CiTransport for Starts {
+        fn send(
+            &self,
+            request: CiRequest,
+        ) -> impl Future<Output = Result<CiResponse, DispatchError>> + Send {
+            assert_eq!(request.method, "POST");
+            let order = self.posts.fetch_add(1, Ordering::SeqCst);
+            let body: serde_json::Value = serde_json::from_slice(&request.body.unwrap()).unwrap();
+            let tasks =
+                stow_types::rebuild::decode(body["inputs"]["task"].as_str().unwrap()).unwrap();
+            assert_eq!(tasks.len(), self.sizes[order]);
+            std::future::ready(if self.lose == Some(order) {
+                Err(DispatchError::Network("response lost".into()))
+            } else {
+                Ok(started(order))
+            })
+        }
+    }
+
+    async fn check_window(bound: u32, signed: usize, sizes: &[usize], lose: Option<usize>) {
+        let db = test_db::memory_db().await.unwrap();
+        let owner = graph::GraphCell::default();
+        let graph = owner.install(graph::Graph::default());
+        let settings = fixture::claim_settings(12, 12);
+        let tree = graph::tests::rebuild_tree(12);
+        let ids: Vec<_> = tree.nodes.iter().map(|node| node.task_id.clone()).collect();
+        let buckets = ids
+            .iter()
+            .take(signed)
+            .map(|id| hex::encode(stow_types::rebuild::key(id)))
+            .collect();
+        routes::commit_trees(graph, &db, &[tree], None, HOST_NOW_MS - 3_600_000)
+            .await
+            .unwrap();
+        routes::commit(
+            graph,
+            &db,
+            &[graph::tests::rate_event(Some(4))],
+            HOST_NOW_MS,
+        )
+        .await
+        .unwrap();
+        store::rebuild_membership(
+            &db,
+            &stow_types::rebuild::Membership {
+                buckets,
+                remove: false,
+            },
+        )
+        .await
+        .unwrap();
+        graph.with(|g| g.rebuild_active = true);
+        let posts = Arc::new(AtomicUsize::new(0));
+        let backend = CiInterface::github(
+            "water-rs/stow",
+            "token",
+            crate::edge_release_tag(),
+            Starts {
+                posts: Arc::clone(&posts),
+                sizes: sizes.to_vec(),
+                lose,
+            },
+        );
+        let claimed = DispatchWindow {
+            graph,
+            db: &db,
+            backend: &backend,
+            sink: &Mailbox::default(),
+            settings: &settings,
+        }
+        .run(bound, || HOST_NOW_MS, iso)
+        .await
+        .unwrap();
+        assert_eq!(posts.load(Ordering::SeqCst), sizes.len());
+        assert_eq!(claimed, ids[..sizes.iter().sum::<usize>()]);
+        let (cold, _) = store::restore(&db, u64::MAX).await.unwrap();
+        let expected = u32::try_from(sizes.len()).unwrap();
+        let active = expected - u32::from(lose.is_some());
+        let check = |g: &graph::Graph| {
+            assert_eq!(g.inflight().0, active);
+            assert_eq!(
+                g.dispatch_rate_view(HOST_NOW_MS).started_last_minute,
+                expected
+            );
+        };
+        check(&cold);
+        graph.with(|g| check(g));
+    }
+
+    #[tokio::test]
+    async fn the_alarm_spends_only_confirmed_rebuild_savings_in_priority_order() {
+        check_window(u32::MAX, 12, &[4, 3, 2, 1], None).await;
+        check_window(u32::MAX, 4, &[4, 1, 1, 1], None).await;
+        check_window(u32::MAX, 1, &[1, 1, 1, 1], None).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_or_lost_response_stops_after_one_round() {
+        check_window(4, 12, &[4], None).await;
+        check_window(u32::MAX, 3, &[3, 1], Some(1)).await;
     }
 
     async fn refused_pass(
@@ -615,16 +805,7 @@ mod tests {
                         body: b"{}".to_vec(),
                     })
                 }
-                1 | 3 => Ok(CiResponse {
-                    status: 200,
-                    headers: Vec::new(),
-                    body: serde_json::to_vec(&serde_json::json!({
-                        "workflow_run_id": 900_000 + order,
-                        "run_url": "https://api.github.com/run",
-                        "html_url": "https://github.com/run",
-                    }))
-                    .expect("response"),
-                }),
+                1 | 3 => Ok(started(order)),
                 2 => Err(DispatchError::Network("response lost".into())),
                 _ => panic!("request admitted after rate-limit refusal"),
             }

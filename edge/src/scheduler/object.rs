@@ -2623,26 +2623,27 @@ pub(super) async fn dispatch_pass(
         }
     }
     let had_inflight = graph.with(|graph| graph.inflight().0 > 0);
-    let now = now_ms();
     // The breaker is evaluated every pass: the outcome ring it reads
     // is window-filtered in memory, so the check costs no row.
     let freeze = freeze_settings(env)?;
     evaluate_dispatch_freeze(graph, env, db, &freeze).await?;
-    let claims = routes::claim_pass(graph, db, settings, now, bound)
-        .await
-        .map_err(route_error)?;
-    let task_ids: Vec<String> = claims.iter().map(|claim| claim.task_id.clone()).collect();
+    let task_ids = dispatch::DispatchWindow {
+        graph,
+        db,
+        backend: &interface,
+        sink: &EdgeAlerter::new(env.as_js()),
+        settings,
+    }
+    .run(bound, now_ms, iso_now)
+    .await
+    .map_err(route_error)?;
     tracing::debug!(
         claimed = task_ids.len(),
         "scheduler dispatch_pending selected tasks"
     );
-    if claims.is_empty() {
-        return Ok(Vec::new());
+    if task_ids.is_empty() {
+        return Ok(task_ids);
     }
-    let sink = EdgeAlerter::new(env.as_js());
-    dispatch::dispatch_claims(graph, db, &interface, &sink, claims, now_ms, iso_now)
-        .await
-        .map_err(route_error)?;
     // Advance the settlement anchor past `dispatch_claims` whenever this pass
     // just settled or started the first in-flight batch, so a long dispatch
     // fan-out never causes `schedule_alarm` to re-fire with 0 ms sleep.
