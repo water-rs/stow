@@ -3413,6 +3413,20 @@ pub mod tests {
         evidence(&stable).unwrap();
     }
 
+    async fn check_quoted_arguments(stable: &ParsedRustcArgs, input: &std::path::Path) {
+        // Macros and attributes can reinterpret ordinary call syntax.
+        for source in [
+            r#"forward!(std::env::var("OUT_DIR"));"#,
+            r#"#[forward(var("OUT_DIR"))] fn f() {}"#,
+            r#"macro_rules! forward { () => { var("OUT_DIR") } }"#,
+        ] {
+            std::fs::write(input, source).unwrap();
+            let capture = super::captured_environment(stable).await.unwrap();
+            assert!(capture.evidence.is_some(), "{source}");
+        }
+        std::fs::write(input, "").unwrap();
+    }
+
     #[test]
     fn build_capture_record_captures_all_tracked_env_deps_on_rlib_excluding_out_dir() {
         let tempdir = tempdir().expect("tempdir");
@@ -3433,7 +3447,7 @@ pub mod tests {
         let source = tempdir.path().join("lib.rs");
         std::fs::write(&source, r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));"#).unwrap();
         let input = generated.join("gen.rs");
-        std::fs::write(&input, "").unwrap();
+        std::fs::write(&input, r#"fn runtime() -> String { std::env::var("OUT_DIR",).unwrap_or_else(|e| format!("{e}")) }"#).unwrap();
         std::fs::write(stable.output_rlib_path().expect("rlib"), b"demo-rlib").expect("write rlib");
         std::fs::write(stable.output_rmeta_path().expect("rmeta"), b"demo-rmeta")
             .expect("write rmeta");
@@ -3486,6 +3500,7 @@ pub mod tests {
                 !record.nonrelocatable_program,
                 "nonrelocatable_program remains scoped to build-scripts and proc-macros"
             );
+            check_quoted_arguments(&stable, &input).await;
             std::fs::write(&source, r#"const PATH: &str = env!("OUT_DIR");"#).unwrap();
             let env = super::captured_environment(&stable).await.unwrap();
             let directory = env.evidence.as_ref().unwrap();

@@ -17438,6 +17438,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_tracked_env_deps_distinguishes_runtime_names_in_generated_modules() {
+        let harness = TrackedEnvDepsHarness::new().await;
+        std::fs::write(
+            harness.out_a.join("gen.rs"),
+            r#"pub fn runtime() -> String { std::env::var("OUT_DIR").unwrap_or_else(|e| format!("{e}")) }"#,
+        ).unwrap();
+        let deps = harness
+            .compile_env_deps(
+                "runtime_name",
+                r#"pub mod generated { include!(concat!(env!("OUT_DIR"), "/gen.rs")); }"#,
+                &[("OUT_DIR", harness.out_a.to_str().unwrap().to_owned())],
+                true,
+            )
+            .await;
+        assert!(!deps.iter().any(|d| d.name == "OUT_DIR"), "{deps:?}");
+    }
+
+    #[tokio::test]
     async fn read_tracked_env_deps_disjoint_macro_prefix_keeps_include_relocatable() {
         let harness = TrackedEnvDepsHarness::new().await;
         let deps = harness
@@ -17503,6 +17521,14 @@ mod tests {
             (
                 "mixed_concat",
                 r#"include!(concat!(env!("OUT_DIR"), "/gen.rs")); pub static LEN: usize = env!(concat!("OUT", "_DIR")).len();"#,
+            ),
+            (
+                "forwarded_call",
+                r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+                   macro_rules! forward {
+                       ($func:ident($name:literal)) => { env!($name).len() };
+                   }
+                   pub static LEN: usize = forward!(var("OUT_DIR"));"#,
             ),
             (
                 "mixed",
