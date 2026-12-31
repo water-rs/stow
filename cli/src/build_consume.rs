@@ -19,6 +19,7 @@ use crate::state_db::StateDb;
 
 pub use crate::daemon::wrapper::ServedOutput as ArtifactNotifications;
 pub use crate::index::IndexSlice;
+pub use crate::inject::clone_or_copy_new;
 
 /// The `--json=…artifacts…` notification lines a served unit owes cargo.
 ///

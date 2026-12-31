@@ -46,7 +46,6 @@ zenwave.workspace = true
 rustls.workspace = true
 blake3.workspace = true
 fs2 = "0.4"
-reflink-copy = { version = "0.1.30", default-features = false }
 walkdir = "2"
 flate2.workspace = true
 tar.workspace = true

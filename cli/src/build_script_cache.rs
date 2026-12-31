@@ -1593,57 +1593,36 @@ fn materialize_single_file(
     executable: bool,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
 ) -> stow_types::error::Result<()> {
-    if fs::symlink_metadata(dest).is_ok() {
-        let _ = fs::remove_file(dest);
-    }
-    let write_dest = || -> stow_types::error::Result<()> {
-        if !crate::fuse_cow::try_virtual_clone(src, dest).wrap_err_with(|| {
+    let staged = crate::inject::stage_clone_gated(src, dest, executable.then_some(exec_write_gate))
+        .wrap_err_with(|| {
             format!(
-                "virtual-clone cached build-script output {} into {}",
+                "stage cached build-script output {} into {}",
                 src.display(),
                 dest.display()
             )
-        })? && reflink_copy::reflink(src, dest).is_err()
-        {
-            fs::copy(src, dest).wrap_err_with(|| {
-                format!(
-                    "copy cached build-script output {} into {}",
-                    src.display(),
-                    dest.display()
-                )
-            })?;
-        }
-        Ok(())
-    };
-    if executable {
-        exec_write_gate.write_executable(write_dest)?;
-    } else {
-        write_dest()?;
-    }
+        })?;
+    let stamped = crate::inject::open_to_read_and_stamp(staged.path())
+        .wrap_err_with(|| format!("open staged build-script output for {}", dest.display()))?;
     #[cfg(unix)]
     if executable {
         use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = fs::metadata(dest)
+        let mut perms = stamped
+            .metadata()
             .wrap_err_with(|| format!("stat {}", dest.display()))?
             .permissions();
         if (perms.mode() & 0o111) == 0 {
             perms.set_mode(perms.mode() | 0o111);
-            fs::set_permissions(dest, perms)
+            stamped
+                .set_permissions(perms)
                 .wrap_err_with(|| format!("chmod +x {}", dest.display()))?;
         }
     }
-    #[cfg(not(unix))]
-    let _ = executable;
     // Stamp fresh mtime so reflinked files never carry stale cached timestamps
     // that confuse Cargo or downstream build steps (`stow#1881`).
-    let stamped = crate::inject::open_to_read_and_stamp(dest).wrap_err_with(|| {
-        format!(
-            "open materialized build-script output {} to stamp mtime",
-            dest.display()
-        )
-    })?;
-    crate::inject::stamp_materialized_mtime(&stamped, dest)?;
-    Ok(())
+    crate::inject::stamp_materialized_mtime(&stamped, staged.path())?;
+    drop(stamped);
+    crate::inject::place_staged(staged, dest)
+        .wrap_err_with(|| format!("place cached build-script output {}", dest.display()))
 }
 
 #[cfg(unix)]
@@ -3937,6 +3916,21 @@ mod tests {
     use crate::daemon::session::invocation::OutputRoots;
 
     use crate::toolchain::{BuildToolchain, ToolchainFacts};
+
+    #[test]
+    fn restore_preserves_the_previous_output_until_staging_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("generated");
+        let output = dir.path().join("output");
+        let gate = crate::wrapper_shim::ExecWriteGate::default();
+        std::fs::write(&output, b"previous").unwrap();
+        assert!(super::materialize_single_file(&source, &output, false, &gate).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        std::fs::write(&source, b"restored").unwrap();
+        super::materialize_single_file(&source, &output, false, &gate).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"restored");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     fn test_toolchain(dir: &Path) -> BuildToolchain {
         let rt = tokio::runtime::Builder::new_current_thread()
