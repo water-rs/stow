@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0](https://github.com/water-rs/stow/compare/stow-cli/v0.30.3...stow-cli/v0.31.0) - 2026-12-31
+
+### Fixed
+
+- *(types)* [**breaking**] retain script feature cfgs when reconstructing compiler keys
+- *(cli)* leave room for nested macOS daemon sockets
+- *(cli)* preserve macOS trust roots in sandboxed tests
+
+### Other
+
+- Merge pull request #2555 from water-rs/fix/scriptcfg-2548
+- Merge pull request #2538 from water-rs/fix/socket-2537
+
 ## [0.30.3](https://github.com/water-rs/stow/compare/stow-cli/v0.30.2...stow-cli/v0.30.3) - 2026-12-30
 
 ### Other

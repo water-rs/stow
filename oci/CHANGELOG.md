@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.0](https://github.com/water-rs/stow/compare/oci/v0.37.2...oci/v0.38.0) - 2026-12-31
+
+### Fixed
+
+- *(oci)* retry missing blobs named by a manifest PUT
+
 ## [0.37.2](https://github.com/water-rs/stow/compare/oci/v0.37.1...oci/v0.37.2) - 2026-12-30
 
 ### Fixed

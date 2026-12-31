@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.0](https://github.com/water-rs/stow/compare/types/v0.37.2...types/v0.38.0) - 2026-12-31
+
+### Fixed
+
+- *(types)* [**breaking**] retain script feature cfgs when reconstructing compiler keys
+- *(types)* merge repeated observations of registry features
+- *(types)* preserve trait contracts when substituting feature sets
+
+### Other
+
+- Merge pull request #2555 from water-rs/fix/scriptcfg-2548
+- Merge pull request #2536 from water-rs/fix/evidence-2535
+
 ## [0.37.2](https://github.com/water-rs/stow/compare/types/v0.37.1...types/v0.37.2) - 2026-12-30
 
 ### Fixed
