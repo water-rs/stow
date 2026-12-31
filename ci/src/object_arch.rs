@@ -75,6 +75,94 @@ fn macho_platform_of_triple(triple: &str) -> Option<macho::Platform> {
     }
 }
 
+/// rustc writes the compiler version in the metadata header. Its byte
+/// offset and the header revision belong to the compiler.
+pub fn metadata_for(bytes: &[u8], version: &[u8]) -> bool {
+    bytes.starts_with(b"rust")
+        && !version.is_empty()
+        && bytes.windows(version.len()).any(|s| s == version)
+}
+
+pub struct MacroImage {
+    pub registrar: String,
+    pub contents: [blake3::Hash; 2],
+}
+
+/// Inspect the program without loading it. A different trailer, signature
+/// or debug directory alone cannot prove that two compilations diverged.
+pub fn macro_image(
+    bytes: &[u8],
+    name: &str,
+    host: &str,
+    compiler: &[u8],
+) -> stow_types::error::Result<MacroImage> {
+    use object::{BinaryFormat, ExportTarget, NameOrOrdinal, ObjectKind, ObjectSection as _};
+    use stow_types::api::RunnerFamily;
+    use stow_types::error::Context as _;
+
+    let invalid = || stow_types::stow_error!("invalid proc-macro image {name} for {host}");
+    let family = stow_types::api::runner_family(host).ok_or_else(invalid)?;
+    let format = match family {
+        RunnerFamily::Linux | RunnerFamily::LinuxArm => BinaryFormat::Elf,
+        RunnerFamily::Windows => BinaryFormat::Pe,
+        RunnerFamily::MacOs => BinaryFormat::MachO,
+    };
+    let image = object::File::parse(bytes).wrap_err("parse repeated proc macro")?;
+    if family.host_triple() != host
+        || image.format() != format
+        || image.kind() != ObjectKind::Dynamic
+    {
+        return Err(invalid());
+    }
+    check(bytes, name, ExpectedArch::of_triple(host)?)?;
+    let section = |key| {
+        image
+            .section_by_name(key)
+            .ok_or_else(invalid)?
+            .data()
+            .wrap_err("read repeated proc-macro section")
+    };
+    let metadata = section(".rustc")?;
+    let code = section(".text")?;
+    if !metadata_for(metadata, compiler) || code.is_empty() {
+        return Err(invalid());
+    }
+
+    // The registrar carries rustc's stable crate ID, shared by two
+    // compiles of this invocation even when a macro expands differently.
+    let mut registrar = None;
+    for symbol in image.exports().wrap_err("read proc-macro exports")? {
+        let symbol = symbol.wrap_err("read proc-macro symbol")?;
+        let NameOrOrdinal::Name(raw) = symbol.name() else {
+            continue;
+        };
+        let raw = if format == BinaryFormat::MachO {
+            raw.strip_prefix(b"_").unwrap_or(raw)
+        } else {
+            raw
+        };
+        if let Some(id) = raw.strip_prefix(b"__rustc_proc_macro_decls_") {
+            let id = id.strip_suffix(b"__").ok_or_else(invalid)?;
+            if !matches!(symbol.target(), ExportTarget::Address { .. })
+                || id.is_empty()
+                || !id.iter().all(u8::is_ascii_hexdigit)
+                || registrar.is_some()
+            {
+                return Err(invalid());
+            }
+            registrar = Some(
+                std::str::from_utf8(id)
+                    .wrap_err("read proc-macro registrar")?
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(MacroImage {
+        registrar: registrar.ok_or_else(invalid)?,
+        contents: [blake3::hash(metadata), blake3::hash(code)],
+    })
+}
+
 /// Check every object in `bytes` — a single object, or each member of an
 /// archive — and fail on the first one built for another machine. `what`
 /// names the file the error points at.

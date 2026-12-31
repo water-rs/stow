@@ -449,6 +449,33 @@ fn validate_profile(
     Ok(())
 }
 
+fn validate_artifact_outputs(
+    artifact: &PlannedArtifact,
+    closure: &DependencyClosure,
+) -> stow_types::error::Result<()> {
+    use stow_types::artifact::{ArtifactKind, RustCrateType};
+    if artifact.kind != ArtifactKind::BuildScript {
+        let program = closure.is_proc_macro(
+            artifact.crate_name.as_str(),
+            artifact.crate_version.as_semver(),
+        );
+        if program != (artifact.kind == ArtifactKind::ProcMacro)
+            || program != artifact.crate_types.contains(&RustCrateType::ProcMacro)
+        {
+            return Err(stow_types::stow_error!(
+                "proc-macro identity disagrees with the verified closure for {}",
+                artifact.crate_name
+            ));
+        }
+    }
+    stow_types::bundle_schema::validate_library_outputs(
+        &artifact.crate_types,
+        &artifact.emit,
+        artifact.outputs.iter().map(|o| &o.bundle_file),
+    )
+    .map_err(|e| stow_types::stow_error!("{e}"))
+}
+
 /// Reject the plan unless every entry — and every cache-consumption claim —
 /// belongs to `task`. The build stage only produces output when every phase
 /// finished and no foreign unit compiled, so a plan that reaches the
@@ -512,12 +539,7 @@ pub fn validate_plan<'a>(
             ));
         }
         validate_profile(task, artifact)?;
-        stow_types::bundle_schema::validate_library_outputs(
-            &artifact.crate_types,
-            &artifact.emit,
-            artifact.outputs.iter().map(|o| &o.bundle_file),
-        )
-        .map_err(|e| stow_types::stow_error!("{e}"))?;
+        validate_artifact_outputs(artifact, closure)?;
         // stow#588: the digest claim is the claim that matters most —
         // an artifact built under a different dependency context is a
         // different artifact the cache must never serve under this
@@ -1437,6 +1459,33 @@ pub mod tests {
             error.to_string().contains("no build-phase artifact"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_planned_macro_must_agree_with_the_publishers_cargo_graph() {
+        let task = task();
+        let mut row = planned("demo", "1.0.0");
+        let libs = closure(&[("demo", "1.0.0")]);
+        let packages = BTreeSet::from([("demo".to_owned(), semver::Version::new(1, 0, 0))]);
+        let macros = DependencyClosure::from_packages(packages.clone(), packages.clone(), packages);
+        let reject = |row: &PlannedArtifact, graph| {
+            let error = validate_plan(
+                &task,
+                &task,
+                std::slice::from_ref(row),
+                graph,
+                &[],
+                &[],
+                &crate::dep_scan::ProgramClaims::default(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("proc-macro identity"), "{error}");
+        };
+        reject(&row, &macros);
+        row.kind = ArtifactKind::ProcMacro;
+        reject(&row, &macros);
+        row.crate_types = vec![RustCrateType::ProcMacro];
+        reject(&row, &libs);
     }
 
     #[test]

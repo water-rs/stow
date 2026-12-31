@@ -25,8 +25,8 @@ use stow_types::capture::{
 pub struct ScanReport {
     /// A second observation of a planned key, never another publishable artifact.
     pub repeat: Option<RepeatedInput>,
-    /// A second phase produced different metadata for the same unit.
-    pub metadata_repeat: Option<MetadataRepeat>,
+    /// A second phase produced a different output for the same unit.
+    pub output_repeat: Option<OutputRepeat>,
     /// Completed local programs and signed dependencies compiled locally.
     pub programs: ProgramClaims,
     /// Restorable rustc-unit records the host collector delivered.
@@ -55,11 +55,11 @@ pub struct RepeatedInput {
     pub native_archives: BTreeMap<String, PathBuf>,
 }
 
-/// Both captures have the same stable metadata file name. Only the
+/// Both captures have the same stable output name. Only the
 /// second file needs to travel separately from the planned output.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MetadataRepeat {
+pub struct OutputRepeat {
     pub compile_key: String,
     pub invocation: stow_types::public_cache::UnitInvocation,
     pub original: String,
@@ -229,7 +229,7 @@ pub async fn scan_artifacts(
     verify_output_pairs_agree(&selected.output_pairs).await?;
     let plan_eligible_captures = restorable_captures - selected.absorbed_duplicates;
     let repeat = selected.repeat;
-    let metadata_repeat = selected.metadata_repeat;
+    let output_repeat = selected.output_repeat;
     let selected = selected.artifacts;
     let consumed_captures = collect_consumed_captures(
         &built.staged,
@@ -313,7 +313,7 @@ pub async fn scan_artifacts(
 
     Ok(ScanReport {
         repeat,
-        metadata_repeat,
+        output_repeat,
         programs,
         restorable_captures,
         artifacts,
@@ -548,7 +548,7 @@ fn select_captured_artifacts(
     let mut selected =
         BTreeMap::<(String, String, String, String), SelectedCapturedArtifact>::new();
     let mut repeat = None;
-    let mut metadata_repeat = None;
+    let mut output_repeat = None;
     let mut absorbed_duplicates = 0usize;
     let mut output_pairs = Vec::new();
     for captured in captured_artifacts {
@@ -604,8 +604,8 @@ fn select_captured_artifacts(
         };
         match select_captured_artifact(&mut selected, key, candidate, host_target)? {
             Selection::Selected => {}
-            Selection::Metadata(peer) => {
-                metadata_repeat.get_or_insert(*peer);
+            Selection::Output(peer) => {
+                output_repeat.get_or_insert(*peer);
                 absorbed_duplicates += 1;
             }
             Selection::Conflict(input) => {
@@ -620,7 +620,7 @@ fn select_captured_artifacts(
     }
     Ok(SelectedCaptures {
         repeat,
-        metadata_repeat,
+        output_repeat,
         artifacts: selected.into_values().collect(),
         absorbed_duplicates,
         output_pairs,
@@ -633,7 +633,7 @@ fn select_captured_artifacts(
 /// pairs those merges left pending.
 #[derive(Debug)]
 struct SelectedCaptures {
-    metadata_repeat: Option<MetadataRepeat>,
+    output_repeat: Option<OutputRepeat>,
     repeat: Option<RepeatedInput>,
     artifacts: Vec<SelectedCapturedArtifact>,
     absorbed_duplicates: usize,
@@ -688,7 +688,7 @@ struct OutputPair {
 enum Selection {
     /// The unit cannot publish. Require both inputs at the stage boundary.
     Conflict(Box<RepeatedInput>),
-    Metadata(Box<MetadataRepeat>),
+    Output(Box<OutputRepeat>),
     /// No record held the key — the candidate was selected as-is.
     Selected,
     /// The candidate is another capture of the unit already selected
@@ -823,8 +823,8 @@ fn same_captured_unit(
             native_archives: right.native_archives.clone(),
         })));
     }
-    if let Some(peer) = metadata_conflict(left, right) {
-        return Ok(Selection::Metadata(Box::new(peer)));
+    if let Some(peer) = output_conflict(left, right, host_target) {
+        return Ok(Selection::Output(Box::new(peer)));
     }
     captured_outputs_match(left, right, host_target).map(Selection::Merged)
 }
@@ -851,7 +851,7 @@ pub fn require_metadata_repeat(
                 && !record.emit.iter().any(|e| e == "link")
         });
         let first = records.next()?;
-        stable_metadata(first)?;
+        stable_output(first, CapturedRustcOutputKind::Rmeta)?;
         records
             .next()
             .is_none()
@@ -867,31 +867,36 @@ pub fn require_metadata_repeat(
     Ok(())
 }
 
-fn stable_metadata(record: &CapturedRustcArtifact) -> Option<&CapturedRustcOutput> {
-    let mut metadata = record
-        .outputs
-        .iter()
-        .filter(|out| out.kind == CapturedRustcOutputKind::Rmeta);
-    let mut stable = metadata
+fn stable_output(
+    record: &CapturedRustcArtifact,
+    kind: CapturedRustcOutputKind,
+) -> Option<&CapturedRustcOutput> {
+    let mut outputs = record.outputs.iter().filter(|out| out.kind == kind);
+    let mut stable = outputs
         .clone()
         .filter(|out| stable_output_name(record, out).is_some());
     let first = stable.next()?;
     // A disagreement between a file and its Cargo alias in one capture
     // cannot demonstrate a difference between two compiles.
-    (stable.next().is_none() && metadata.all(|out| out.sha256 == first.sha256)).then_some(first)
+    (stable.next().is_none() && outputs.all(|out| out.sha256 == first.sha256)).then_some(first)
 }
 
 // Called only after comparing the complete compiler and native inputs.
 // A duplicate report in the same phase must still fail as a collision.
-fn metadata_conflict(
+fn output_conflict(
     left: &CapturedRustcArtifact,
     right: &CapturedRustcArtifact,
-) -> Option<MetadataRepeat> {
+    host: &str,
+) -> Option<OutputRepeat> {
+    use CapturedRustcOutputKind::{DynamicLibrary, ProcMacroDebug, Rmeta};
     let invocation = right.invocation?;
     if left.invocation != Some(invocation)
         || left.target_dir == right.target_dir
         || left.emit != right.emit
-        || !left.emit.iter().any(|e| e == "metadata")
+        || !left.restorable
+        || !right.restorable
+        || left.consumer.is_none()
+        || left.consumer != right.consumer
         || left.is_build_script()
         || left.nonrelocatable_program
         || left.consumed
@@ -899,18 +904,34 @@ fn metadata_conflict(
     {
         return None;
     }
-    let first = stable_metadata(left)?;
-    let peer = stable_metadata(right)?;
+    let kind = if left.crate_types == ["proc-macro"] {
+        if left.target.as_deref().unwrap_or(host) != host
+            || !left.emit.iter().any(|e| e == "link")
+            || !left
+                .outputs
+                .iter()
+                .all(|o| matches!(o.kind, DynamicLibrary | ProcMacroDebug(_)))
+        {
+            return None;
+        }
+        DynamicLibrary
+    } else if left.emit.iter().any(|e| e == "metadata") {
+        Rmeta
+    } else {
+        return None;
+    };
+    let first = stable_output(left, kind)?;
+    let peer = stable_output(right, kind)?;
     if first.sha256 == peer.sha256 || first.path.file_name() != peer.path.file_name() {
         return None;
     }
     paired_outputs(left, right).ok()?;
-    Some(MetadataRepeat {
+    Some(OutputRepeat {
         compile_key: left.compile_key.clone(),
         invocation,
         original: first.sha256.clone(),
         repeated: peer.sha256.clone(),
-        source: peer.snapshot_path.as_ref().unwrap_or(&peer.path).clone(),
+        source: frozen_path(peer),
     })
 }
 
@@ -2723,6 +2744,59 @@ mod tests {
     }
 
     #[test]
+    fn macro_image_conflicts_require_a_matching_pair_of_host_compilations() {
+        let host = "aarch64-apple-darwin";
+        let file = "libequator_macro-0c5856ca18b3a9e0.dylib";
+        let phase = |dir: &str, sha: &str| {
+            let dir = format!("{dir}/debug/deps");
+            let mut record = dylib_capture(&format!("{dir}/{file}"), &dir, sha);
+            let mut alias = record.outputs[0].clone();
+            alias.path.set_file_name("equator_macro.dylib");
+            record.outputs.push(alias);
+            record
+        };
+        let first = phase("check", &"ab".repeat(32));
+        let second = phase("build", &"cd".repeat(32));
+        let compare = |row: &CapturedRustcArtifact| super::same_captured_unit(&first, row, host);
+        let Selection::Output(peer) = compare(&second).unwrap() else {
+            panic!("missing conflicting image")
+        };
+        assert_eq!(peer.original, first.outputs[0].sha256);
+        assert_eq!(peer.repeated, second.outputs[0].sha256);
+        assert_eq!(peer.source, second.outputs[0].path);
+        assert!(matches!(
+            compare(&phase("build", &peer.original)),
+            Ok(Selection::Merged(_))
+        ));
+        assert!(super::same_captured_unit(&first, &second, "x86_64-unknown-linux-gnu").is_err());
+        let reject = |mutate: fn(&mut CapturedRustcArtifact)| {
+            let mut row = second.clone();
+            mutate(&mut row);
+            assert!(compare(&row).is_err());
+        };
+        reject(|r| r.outputs[1].sha256 = "ff".repeat(32));
+        reject(|r| r.outputs[1].path = r.outputs[0].path.clone());
+        reject(|r| r.outputs[0].path.set_file_name("foreign.dylib"));
+        reject(|r| r.target_dir = "check".into());
+        reject(|r| r.consumer.as_mut().unwrap().embed_bitcode = false);
+        reject(|r| r.consumer = None);
+        reject(|r| r.invocation = Some(stow_types::public_cache::UnitInvocation::Native));
+        reject(|r| r.consumed = true);
+        reject(|r| r.nonrelocatable_program = true);
+        reject(|r| r.restorable = false);
+        reject(|r| r.profile.debuginfo += 1);
+        reject(|r| r.emit.clear());
+        reject(|r| r.compile_key = "ff".repeat(32));
+        for kind in ["dylib", "cdylib", "bin"] {
+            let mut a = first.clone();
+            let mut b = second.clone();
+            a.crate_types = vec![kind.to_owned()];
+            b.crate_types.clone_from(&a.crate_types);
+            assert!(super::same_captured_unit(&a, &b, host).is_err());
+        }
+    }
+
+    #[test]
     fn separate_phases_can_witness_divergent_metadata_only_for_the_same_unit() {
         let mut first = captured("demo", "0123456789abcdef", "first/debug/deps");
         first.target_dir = "first".into();
@@ -2734,7 +2808,7 @@ mod tests {
         second.outputs[0].snapshot_path = Some("snapshot".into());
         second.outputs[0].sha256 = "b".repeat(64);
         let compare = |row| super::same_captured_unit(&first, row, "aarch64-apple-darwin");
-        let Selection::Metadata(peer) = compare(&second).unwrap() else {
+        let Selection::Output(peer) = compare(&second).unwrap() else {
             panic!("missing evidence")
         };
         assert_eq!(peer.source, PathBuf::from("snapshot"));

@@ -24,7 +24,7 @@ use stow_types::api::BuildTaskPayload;
 use stow_types::error::Context;
 use stow_types::upload_plan::{PlannedArtifact, PlannedArtifactOutput};
 
-use crate::dep_scan::{ConsumedArtifact, MetadataRepeat, RepeatedInput, ScanReport};
+use crate::dep_scan::{ConsumedArtifact, OutputRepeat, RepeatedInput, ScanReport};
 use crate::object_arch::{self, ExpectedArch};
 
 const TASK_FILE: &str = "task.json";
@@ -33,6 +33,7 @@ const CONSUMED_FILE: &str = "consumed.json";
 const PLAN_FILE: &str = "upload-plan.json";
 const RUSTC_VERSION_FILE: &str = "rustc-version.txt";
 const BLOBS_DIR: &str = "blobs";
+const REPEAT_DIR: &str = "repeated-output";
 
 // Unlike a compilation, a projection produces exactly one document. The
 // publisher generates the expected document itself from its pristine graph.
@@ -178,9 +179,16 @@ impl BuildOutput {
                 |other| {
                     let mut file_sha256 = [found.output_sha256.clone(), other.clone()];
                     file_sha256.sort();
-                    Observation::Metadata {
-                        file_sha256,
-                        compile_key: found.compile_key.clone(),
+                    if owner.kind == stow_types::artifact::ArtifactKind::ProcMacro {
+                        Observation::Divergent {
+                            file_sha256,
+                            compile_keys: std::array::from_fn(|_| found.compile_key.clone()),
+                        }
+                    } else {
+                        Observation::Metadata {
+                            file_sha256,
+                            compile_key: found.compile_key.clone(),
+                        }
                     }
                 },
             ),
@@ -189,29 +197,54 @@ impl BuildOutput {
     }
 }
 
-/// Verify a repeat against the unique planned metadata output. Neither
-/// file name nor path comes from the second observation.
-async fn verified_metadata(
+/// Verify the unique output selected by the planned unit itself. The
+/// second observation supplies neither a path nor a choice of verifier.
+async fn verified_output(
     dir: &Path,
     plan: &[PlannedArtifact],
     compiler: &str,
-    peer: MetadataRepeat,
+    peer: OutputRepeat,
 ) -> stow_types::error::Result<OutputConflict> {
-    use stow_types::bundle::STOW_RMETA_MEDIA_TYPE;
-    let mismatch = || stow_types::stow_error!("unproven repeated Rust metadata");
+    use stow_types::artifact::{ArtifactKind, RustCrateType};
+    use stow_types::bundle::{STOW_PROC_MACRO_MEDIA_TYPE, STOW_RMETA_MEDIA_TYPE};
+    use stow_types::public_cache::{UnitKind, UnitSide, stable_c_metadata_for_compile_key};
+    let mismatch = || stow_types::stow_error!("unproven repeated compiler output");
     let mut matches = plan
         .iter()
         .filter(|row| row.compile_key == peer.compile_key);
     let owner = matches.next().ok_or_else(mismatch)?;
+    let program = owner.kind == ArtifactKind::ProcMacro;
+    let media = if program {
+        if owner.crate_types != [RustCrateType::ProcMacro]
+            || owner.unit_shape.side != UnitSide::Host
+            || owner.unit_shape.kind != UnitKind::Linked
+            || !owner.emit.iter().any(|e| e == "link")
+            || stable_c_metadata_for_compile_key(&owner.compile_key)? != owner.c_metadata.as_str()
+            || owner.extra_filename.strip_prefix('-') != Some(owner.c_metadata.as_str())
+        {
+            return Err(mismatch());
+        }
+        STOW_PROC_MACRO_MEDIA_TYPE
+    } else {
+        if owner.kind == ArtifactKind::BuildScript
+            || owner.crate_types.contains(&RustCrateType::ProcMacro)
+            || !owner.emit.iter().any(|e| e == "metadata")
+        {
+            return Err(mismatch());
+        }
+        STOW_RMETA_MEDIA_TYPE
+    };
     let mut outputs = owner
         .outputs
         .iter()
-        .filter(|file| file.bundle_file.media_type == STOW_RMETA_MEDIA_TYPE);
+        .filter(|file| file.bundle_file.media_type == media);
     let file = &outputs.next().ok_or_else(mismatch)?.bundle_file;
     if matches.next().is_some()
         || outputs.next().is_some()
-        || owner.kind == stow_types::artifact::ArtifactKind::BuildScript
-        || !owner.emit.iter().any(|e| e == "metadata")
+        || (program
+            && !Path::new(&file.file_name)
+                .file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().ends_with(&owner.extra_filename)))
         || owner.unit_shape.invocation != peer.invocation
         || peer.original != file.sha256
         || peer.original == peer.repeated
@@ -221,10 +254,12 @@ async fn verified_metadata(
     }
     let root = dir.to_owned();
     let version = compiler.as_bytes().to_vec();
-    let path_sha256 = hex::encode(Sha256::digest(file.file_name.as_bytes()));
+    let name = file.file_name.clone();
+    let target = owner.target.clone();
     smol::unblock(move || {
         use std::io::Read as _;
-        for (folder, digest) in [(BLOBS_DIR, &peer.original), ("metadata", &peer.repeated)] {
+        let mut original: Option<object_arch::MacroImage> = None;
+        for (folder, digest) in [(BLOBS_DIR, &peer.original), (REPEAT_DIR, &peer.repeated)] {
             let mut bytes = Vec::new();
             let blob = stow_types::artifact::OutDirFile {
                 relative_path: digest.clone(),
@@ -232,16 +267,23 @@ async fn verified_metadata(
             };
             stow_types::native_capture::open_generated(&root.join(folder), &blob)?
                 .read_to_end(&mut bytes)?;
-            // rustc stores its version in the metadata header. Avoid
-            // relying on a particular metadata encoding or byte offset.
-            if !bytes.starts_with(b"rust") || !bytes.windows(version.len()).any(|s| s == version) {
+            if program {
+                let image = object_arch::macro_image(&bytes, &name, target.as_str(), &version)?;
+                if let Some(first) = &original {
+                    if first.registrar != image.registrar || first.contents == image.contents {
+                        return Err(mismatch());
+                    }
+                } else {
+                    original = Some(image);
+                }
+            } else if !object_arch::metadata_for(&bytes, &version) {
                 return Err(mismatch());
             }
         }
         Ok(OutputConflict {
             compile_key: peer.compile_key,
             output_sha256: peer.original,
-            path_sha256,
+            path_sha256: hex::encode(Sha256::digest(name.as_bytes())),
             peer: Some(peer.repeated),
         })
     })
@@ -357,8 +399,8 @@ pub async fn write_build_output(
         .wrap_err_with(|| format!("create build output blobs dir {}", blobs_dir.display()))?;
 
     stage_conflict(dir, scanned, plan).await?;
-    if let Some(peer) = &scanned.metadata_repeat {
-        let destination = dir.join("metadata");
+    if let Some(peer) = &scanned.output_repeat {
+        let destination = dir.join(REPEAT_DIR);
         create_dir_all(&destination).await?;
         let source = peer.source.clone();
         let sha = peer.repeated.clone();
@@ -371,7 +413,7 @@ pub async fn write_build_output(
     }
     write(
         dir.join("repeated-input.json"),
-        serde_json::to_vec(&(&scanned.repeat, &scanned.metadata_repeat))?,
+        serde_json::to_vec(&(&scanned.repeat, &scanned.output_repeat))?,
     )
     .await?;
     let mut relocated = Vec::with_capacity(plan.len());
@@ -556,7 +598,7 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         }
     }
 
-    let (repeat, metadata): (Option<RepeatedInput>, Option<MetadataRepeat>) =
+    let (repeat, output): (Option<RepeatedInput>, Option<OutputRepeat>) =
         serde_json::from_slice(&read(dir.join("repeated-input.json")).await?)?;
     verify_conflict(dir, &plan, repeat.as_ref()).await?;
     let consumed_json = read_to_string(dir.join(CONSUMED_FILE))
@@ -576,9 +618,9 @@ pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOut
         ));
     }
 
-    if let Some(peer) = metadata {
+    if let Some(peer) = output {
         output_conflict = Some(Box::new(
-            verified_metadata(dir, &plan, &rustc_full_version, peer).await?,
+            verified_output(dir, &plan, &rustc_full_version, peer).await?,
         ));
     }
     Ok(BuildOutput {
@@ -633,7 +675,7 @@ mod tests {
 
     const EMPTY_SCAN: ScanReport = ScanReport {
         repeat: None,
-        metadata_repeat: None,
+        output_repeat: None,
         programs: crate::dep_scan::ProgramClaims {
             completed: Vec::new(),
             compiled: Vec::new(),
@@ -1030,7 +1072,7 @@ mod tests {
         let stage = tempfile::tempdir().unwrap();
         let mut scan = crate::dep_scan::ScanReport {
             repeat: None,
-            metadata_repeat: None,
+            output_repeat: None,
             programs: crate::dep_scan::ProgramClaims::default(),
             restorable_captures: plan.len(),
             artifacts: Vec::new(),
@@ -1109,6 +1151,164 @@ mod tests {
         assert!(proof(&plan).is_err());
     }
 
+    async fn compile_program(
+        root: &std::path::Path,
+        dir: &str,
+        metadata: &str,
+        generator: Option<&std::path::Path>,
+    ) -> PathBuf {
+        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+        let out = root.join(dir);
+        std::fs::create_dir(&out).unwrap();
+        let mut cmd = async_process::Command::new("rustc");
+        let (name, source) = generator.map_or(("generate", "lib.rs"), |path| {
+            cmd.arg("--extern")
+                .arg(format!("generate={}", path.display()));
+            ("demo", "program.rs")
+        });
+        let image = out.join(format!("{DLL_PREFIX}{name}-{metadata}{DLL_SUFFIX}"));
+        let result = cmd
+            .args(["--crate-type=proc-macro", "--crate-name", name])
+            .arg(format!("-Cmetadata={metadata}"))
+            .arg("-o")
+            .arg(&image)
+            .arg(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/metadata-replay")
+                    .join(source),
+            )
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        image
+    }
+
+    fn planned_program(
+        first: &std::path::Path,
+        version: &str,
+        host: &str,
+        key: &str,
+    ) -> (BuildTaskPayload, PlannedArtifact) {
+        use stow_types::public_cache::UnitSide;
+        let mut task = task();
+        task.host_side = true;
+        task.target = TargetTriple::parse(host).unwrap();
+        task.rustc_version = stow_types::identity::parse_rustc_full_version(version)
+            .unwrap()
+            .0;
+        task.task_id = task
+            .task_node_identity()
+            .task_id(&stow_types::identity::DependencyIdentity::leaf().unwrap());
+        let mut row = planned(first.to_owned(), &std::fs::read(first).unwrap());
+        row.compile_key = key.repeat(4);
+        row.kind = ArtifactKind::ProcMacro;
+        row.crate_types = vec![RustCrateType::ProcMacro];
+        row.unit_shape.side = UnitSide::Host;
+        row.rustc_version = task.rustc_version.clone();
+        row.target = task.target.clone();
+        let file = &mut row.outputs[0].bundle_file;
+        file.media_type = stow_types::bundle::STOW_PROC_MACRO_MEDIA_TYPE.into();
+        file.file_name = first.file_name().unwrap().to_str().unwrap().to_owned();
+        (task, row)
+    }
+
+    #[tokio::test]
+    async fn publisher_checks_both_macro_images_and_their_registrar() {
+        use crate::dep_scan::OutputRepeat;
+        use stow_types::public_cache::UnitSide;
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        let key = "0123456789abcdef";
+        let (generator, tool) = futures_util::join!(
+            compile_program(root, "generator", key, None),
+            async_process::Command::new("rustc").arg("-vV").output(),
+        );
+        let tool = String::from_utf8(tool.unwrap().stdout).unwrap();
+        let version = tool.lines().next().unwrap();
+        let host = tool
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .unwrap();
+        let compile = |dir, id| compile_program(root, dir, id, Some(&generator));
+        let (first, second, foreign) = futures_util::join!(
+            compile("check", key),
+            compile("build", key),
+            compile("foreign", "fedcba9876543210"),
+        );
+        let (task, row) = planned_program(&first, version, host, key);
+        let plan = [row];
+        let stage = |path: &std::path::Path| ScanReport {
+            output_repeat: Some(OutputRepeat {
+                compile_key: plan[0].compile_key.clone(),
+                invocation: plan[0].unit_shape.invocation,
+                original: plan[0].outputs[0].bundle_file.sha256.clone(),
+                repeated: hex::encode(Sha256::digest(std::fs::read(path).unwrap())),
+                source: path.to_owned(),
+            }),
+            ..EMPTY_SCAN
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let scan = stage(&second);
+        write_build_output(dir.path(), &task, &scan, &plan, version)
+            .await
+            .unwrap();
+        let output = read_build_output(dir.path()).await.unwrap();
+        let proof = output
+            .output_evidence(&task, version, &[])
+            .unwrap()
+            .unwrap();
+        assert!(proof.applies(&task.task_id, |_| true).unwrap());
+        assert_eq!(
+            proof.compile_keys(),
+            [plan[0].compile_key.clone(), plan[0].compile_key.clone()]
+        );
+        assert!(proof.file_sha256()[0] < proof.file_sha256()[1]);
+        let mut other = task.clone();
+        other.host_side = false;
+        assert!(output.output_evidence(&other, version, &[]).is_err());
+        let mut wrong = plan.clone();
+        wrong[0].unit_shape.side = UnitSide::Target;
+        let peer = || stage(&second).output_repeat.unwrap();
+        assert!(
+            super::verified_output(dir.path(), &wrong, version, peer())
+                .await
+                .is_err()
+        );
+        assert!(
+            super::verified_output(dir.path(), &plan, "rustc 0.0.0", peer())
+                .await
+                .is_err()
+        );
+        let mut duplicate = plan.to_vec();
+        duplicate.push(plan[0].clone());
+        assert!(
+            super::verified_output(dir.path(), &duplicate, version, peer())
+                .await
+                .is_err()
+        );
+        let fake = root.join("fake");
+        let trailer = root.join("trailer");
+        std::fs::write(&fake, version).unwrap();
+        let mut altered = std::fs::read(&first).unwrap();
+        altered.push(0);
+        std::fs::write(&trailer, altered).unwrap();
+        for path in [&first, &foreign, &fake, &trailer] {
+            let bad = tempfile::tempdir().unwrap();
+            write_build_output(bad.path(), &task, &stage(path), &plan, version)
+                .await
+                .unwrap();
+            assert!(
+                read_build_output(bad.path()).await.is_err(),
+                "{}",
+                path.display()
+            );
+        }
+        let repeated = dir.path().join(super::REPEAT_DIR).join(&peer().repeated);
+        std::fs::copy(foreign, repeated).unwrap();
+        assert!(read_build_output(dir.path()).await.is_err());
+    }
+
     async fn compile_metadata(input: &std::path::Path, value: &str) -> (PathBuf, Vec<u8>) {
         let path = input.parent().unwrap().join(value).join("libdemo.rmeta");
         std::fs::create_dir(path.parent().unwrap()).unwrap();
@@ -1127,7 +1327,7 @@ mod tests {
 
     #[tokio::test]
     async fn publisher_requires_a_distinct_metadata_pair_bound_to_its_compiler_and_plan() {
-        use crate::dep_scan::MetadataRepeat;
+        use crate::dep_scan::OutputRepeat;
         use stow_types::bundle::STOW_RMETA_MEDIA_TYPE;
         let source = tempfile::tempdir().unwrap();
         let input = source.path().join("demo.rs");
@@ -1151,7 +1351,7 @@ mod tests {
         let file = &mut row.outputs[0].bundle_file;
         file.file_name = "libdemo.rmeta".into();
         file.media_type = STOW_RMETA_MEDIA_TYPE.into();
-        let repeat = MetadataRepeat {
+        let repeat = OutputRepeat {
             compile_key: row.compile_key.clone(),
             invocation: row.unit_shape.invocation,
             original: file.sha256.clone(),
@@ -1160,7 +1360,7 @@ mod tests {
         };
         let plan = [row];
         let mut scan = ScanReport {
-            metadata_repeat: Some(repeat),
+            output_repeat: Some(repeat),
             ..EMPTY_SCAN
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1185,26 +1385,26 @@ mod tests {
         };
         file_sha256.reverse();
         assert!(reversed.validate(&task.task_id).is_err());
-        let mut peer = scan.metadata_repeat.take().unwrap();
-        let evidence = dir.path().join("metadata").join(&peer.repeated);
-        let copy = |p: &MetadataRepeat| {
-            serde_json::from_slice::<MetadataRepeat>(&serde_json::to_vec(p).unwrap()).unwrap()
+        let mut peer = scan.output_repeat.take().unwrap();
+        let evidence = dir.path().join(super::REPEAT_DIR).join(&peer.repeated);
+        let copy = |p: &OutputRepeat| {
+            serde_json::from_slice::<OutputRepeat>(&serde_json::to_vec(p).unwrap()).unwrap()
         };
         assert!(
-            super::verified_metadata(dir.path(), &plan, "wrong compiler", copy(&peer))
+            super::verified_output(dir.path(), &plan, "wrong compiler", copy(&peer))
                 .await
                 .is_err()
         );
         let mut wrong = copy(&peer);
         wrong.repeated.clone_from(&wrong.original);
         assert!(
-            super::verified_metadata(dir.path(), &plan, version, wrong)
+            super::verified_output(dir.path(), &plan, version, wrong)
                 .await
                 .is_err()
         );
         peer.compile_key = "f".repeat(64);
         assert!(
-            super::verified_metadata(dir.path(), &plan, version, peer)
+            super::verified_output(dir.path(), &plan, version, peer)
                 .await
                 .is_err()
         );
@@ -1277,7 +1477,7 @@ mod tests {
         let output_dir = tempfile::tempdir().unwrap();
         let report = ScanReport {
             repeat: None,
-            metadata_repeat: None,
+            output_repeat: None,
             programs: crate::dep_scan::ProgramClaims {
                 completed: Vec::new(),
                 compiled: Vec::new(),
