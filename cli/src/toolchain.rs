@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Read as _;
+use std::io::Seek as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -135,46 +135,52 @@ impl FileStatKey {
 
     #[cfg(unix)]
     fn settled_from_path_at(path: &Path, now: SystemTime) -> std::io::Result<Option<Self>> {
+        Ok(Self::settled_from_metadata_at(
+            path,
+            &std::fs::metadata(path)?,
+            now,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn settled_from_metadata_at(
+        path: &Path,
+        meta: &std::fs::Metadata,
+        now: SystemTime,
+    ) -> Option<Self> {
         use std::os::unix::fs::MetadataExt as _;
 
-        let meta = std::fs::metadata(path)?;
         if !meta.is_file() {
-            return Ok(None);
+            return None;
         }
         let mtime_nsec = meta.mtime_nsec();
         let ctime_nsec = meta.ctime_nsec();
         if !(0..1_000_000_000).contains(&mtime_nsec) || !(0..1_000_000_000).contains(&ctime_nsec) {
-            return Ok(None);
+            return None;
         }
         let mtime_nanos = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(mtime_nsec);
         let ctime_nanos = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(ctime_nsec);
-        let Some(now_nanos) = system_time_to_unix_nanos(now) else {
-            return Ok(None);
-        };
+        let now_nanos = system_time_to_unix_nanos(now)?;
         if !is_unix_nanos_settled(mtime_nanos, now_nanos)
             || !is_unix_nanos_settled(ctime_nanos, now_nanos)
         {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Self {
+        Some(Self {
             path: path.to_path_buf(),
             dev: meta.dev(),
             ino: meta.ino(),
             ctime_nanos,
             mtime_nanos,
             len: meta.len(),
-        }))
+        })
     }
 
     #[cfg(windows)]
     fn settled_from_path_at(path: &Path, now: SystemTime) -> std::io::Result<Option<Self>> {
         use std::os::windows::fs::OpenOptionsExt as _;
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO,
             FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         };
 
         let meta = std::fs::metadata(path)?;
@@ -186,6 +192,30 @@ impl FileStatKey {
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .open(path)?;
+        Self::settled_from_file_at(path, &file, now)
+    }
+
+    #[cfg(unix)]
+    fn settled_from_file_at(
+        path: &Path,
+        file: &std::fs::File,
+        now: SystemTime,
+    ) -> std::io::Result<Option<Self>> {
+        Ok(Self::settled_from_metadata_at(path, &file.metadata()?, now))
+    }
+
+    #[cfg(windows)]
+    fn settled_from_file_at(
+        path: &Path,
+        file: &std::fs::File,
+        now: SystemTime,
+    ) -> std::io::Result<Option<Self>> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO, FileBasicInfo,
+            GetFileInformationByHandle, GetFileInformationByHandleEx,
+        };
         let handle: HANDLE = file.as_raw_handle();
 
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -251,6 +281,15 @@ impl FileStatKey {
     }
 
     #[cfg(not(any(unix, windows)))]
+    fn settled_from_file_at(
+        _path: &Path,
+        _file: &std::fs::File,
+        _now: SystemTime,
+    ) -> std::io::Result<Option<Self>> {
+        Ok(None)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn settled_from_path_at(path: &Path, _now: SystemTime) -> std::io::Result<Option<Self>> {
         let _ = std::fs::metadata(path)?;
         // Unknown platforms lack verified file-identity and change-time
@@ -296,13 +335,57 @@ impl ToolchainFileHashCache {
             ));
         }
         let key = FileStatKey::settled_from_path_at(&canonical, now)?;
-        self.hash_canonical_with_key(&canonical, key)
+        self.hash_with_key(key, || blake3_file_uncached(&canonical))
     }
 
-    fn hash_canonical_with_key(
+    /// A linker may treat a text operand as a script or read the external
+    /// members of a thin archive regardless of its name. Check the file
+    /// even when another use of it has already populated the digest memo.
+    pub(crate) fn hash_link_input(&self, path: &Path) -> stow_types::error::Result<[u8; 32]> {
+        self.hash_link_input_at(path, SystemTime::now())
+    }
+
+    fn hash_link_input_at(
         &self,
-        canonical: &Path,
+        path: &Path,
+        now: SystemTime,
+    ) -> stow_types::error::Result<[u8; 32]> {
+        use object::read::ReadRef as _;
+
+        let canonical = path.canonicalize()?;
+        if let Some(directory) = path.parent()
+            && !canonical.starts_with(directory.canonicalize()?)
+        {
+            return Err(stow_types::stow_error!(
+                "linker input escapes its directory"
+            ));
+        }
+        // Opening a FIFO for inspection could block the daemon.
+        if !canonical.symlink_metadata()?.is_file() {
+            return Err(stow_types::stow_error!("expected a regular linker input"));
+        }
+        let mut file = stow_types::native_capture::open_regular_nofollow(&canonical)?;
+        let key = FileStatKey::settled_from_file_at(&canonical, &file, now)?;
+        let reader = object::read::ReadCache::new(&mut file);
+        if object::FileKind::parse(&reader)? == object::FileKind::Archive {
+            let header = reader
+                .read_bytes_at(0, object::archive::THIN_MAGIC.len() as u64)
+                .map_err(|()| stow_types::stow_error!("could not read archive header"))?;
+            if header == object::archive::THIN_MAGIC {
+                return Err(stow_types::stow_error!("thin archive has external members"));
+            }
+        }
+        self.hash_with_key(key, || {
+            file.rewind()?;
+            hash_reader(file)
+        })
+        .map_err(Into::into)
+    }
+
+    fn hash_with_key(
+        &self,
         key: Option<FileStatKey>,
+        compute: impl FnOnce() -> std::io::Result<[u8; 32]>,
     ) -> std::io::Result<[u8; 32]> {
         if let Some(ref key) = key
             && let Some(cached) = self
@@ -314,7 +397,7 @@ impl ToolchainFileHashCache {
         {
             return Ok(cached);
         }
-        let digest = blake3_file_uncached(canonical)?;
+        let digest = compute()?;
         if let Some(key) = key {
             let mut guard = self
                 .hashes
@@ -330,16 +413,12 @@ impl ToolchainFileHashCache {
 }
 
 pub fn blake3_file_uncached(path: &Path) -> std::io::Result<[u8; 32]> {
-    let mut file = std::fs::File::open(path)?;
+    hash_reader(std::fs::File::open(path)?)
+}
+
+fn hash_reader(file: std::fs::File) -> std::io::Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
+    hasher.update_reader(file)?;
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -1395,6 +1474,18 @@ mod tests {
             now_nanos + 5_000_000_000,
             now_nanos
         ));
+    }
+
+    #[test]
+    fn direct_link_input_validation_precedes_digest_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        std::fs::write(&input, "INPUT ( external.o )").unwrap();
+        let cache = super::ToolchainFileHashCache::default();
+        let now = std::time::SystemTime::now() + super::SETTLED_MTIME_MARGIN;
+        cache.hash_file_at(&input, now).unwrap();
+        assert_eq!(cache.hashes.lock().unwrap().len(), 1);
+        assert!(cache.hash_link_input_at(&input, now).is_err());
     }
 
     #[test]

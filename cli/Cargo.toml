@@ -64,6 +64,7 @@ pathdiff = "0.2"
 sha2 = "0.11"
 base64 = "0.23"
 blake3.workspace = true
+object = { version = "0.41.1", default-features = false, features = ["read", "std"] }
 hex.workspace = true
 tar = "0.4"
 flate2.workspace = true
