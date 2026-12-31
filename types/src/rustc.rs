@@ -788,7 +788,12 @@ impl ParsedRustcArgs {
                 _ => continue,
             };
             for arg in args {
-                for operand in arg.strip_prefix("-Wl,").unwrap_or(arg).split(',') {
+                // The compiler driver splits a forwarded -Wl list. A comma
+                // in a direct object path is part of the filename.
+                let (operands, forwarded) = arg
+                    .strip_prefix("-Wl,")
+                    .map_or((arg, false), |list| (list, true));
+                for operand in operands.split(|c| forwarded && c == ',') {
                     if operand.starts_with('@')
                         || operand.starts_with("-T")
                         || [
@@ -3266,13 +3271,24 @@ libfoo.d: src/lib.rs\n\
             "--out-dir=out",
             "-Clink-arg=object",
             "-Clink-arg=libfoo.so.2",
-            "-Clink-arg=-Wl,more.o",
+            "-Clink-arg=-Wl,more.o,other.o",
+            "-Clink-arg=one,two.o",
+            "-Clink-args=three,four.o five.o",
         ]))
         .unwrap();
         let inputs = parsed.link_input_files().unwrap();
         assert_eq!(
             inputs,
-            ["object", "libfoo.so.2", "more.o"].map(std::path::PathBuf::from)
+            [
+                "object",
+                "libfoo.so.2",
+                "more.o",
+                "other.o",
+                "one,two.o",
+                "three,four.o",
+                "five.o"
+            ]
+            .map(std::path::PathBuf::from)
         );
         for option in [
             "link-arg=@objects",

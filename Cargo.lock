@@ -6625,9 +6625,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.41.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.1",
@@ -9749,7 +9749,7 @@ dependencies = [
  "http",
  "libc",
  "normpath",
- "object 0.41.0",
+ "object 0.41.1",
  "reflink-copy",
  "rustls",
  "semver",
@@ -9806,6 +9806,7 @@ dependencies = [
  "libc",
  "litrs",
  "mimalloc",
+ "object 0.41.1",
  "oci-client 0.18.0",
  "oci-spec 0.10.0",
  "olpc-cjson",
@@ -10038,7 +10039,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "litrs",
- "object 0.41.0",
+ "object 0.41.1",
  "pdb2",
  "petgraph",
  "proc-macro2",
