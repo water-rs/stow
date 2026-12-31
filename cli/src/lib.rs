@@ -4106,10 +4106,7 @@ async fn hash_bundled_static_libs(
             let path = if input.is_absolute() {input} else {
                 cwd.as_ref().ok_or("missing working directory for linker input")?.join(input)
             };
-            if path.extension().is_some_and(|ext|ext=="a" || ext=="lib") {
-                stow_types::native_capture::reject_thin_archive(&path).map_err(|e| e.to_string())?;
-            }
-            let digest=file_hashes.hash_file(&path).map_err(|e|format!("hash linker input {}: {e}",path.display()))?;
+            let digest=file_hashes.hash_link_input(&path).map_err(|e|format!("hash linker input {}: {e}",path.display()))?;
             results.push((format!("link-input:{}",path.display()),digest));
         }
         for (name,path) in archives {
@@ -18838,6 +18835,116 @@ mod tests {
             matches!(outcome_moved, super::Outcome::Compile(_)),
             "embedded env!(\"OUT_DIR\") crate must miss when OUT_DIR moves"
         );
+    }
+
+    async fn direct_link_digest(
+        memo: &crate::toolchain::ToolchainFileHashCache,
+        dir: &std::path::Path,
+        target: &str,
+        option: &str,
+    ) -> Result<blake3::Hash, String> {
+        let argv = [
+            "--crate-name=direct",
+            "--crate-type=cdylib",
+            "--emit=link",
+            option,
+        ]
+        .map(OsString::from);
+        let parsed = ParsedRustcArgs::parse(&argv).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        super::hash_bundled_static_libs(
+            &mut hasher,
+            &parsed,
+            target,
+            memo,
+            &crate::daemon::wrapper::InvocationEnv::in_dir(dir),
+        )
+        .await?;
+        Ok(hasher.finalize())
+    }
+
+    #[tokio::test]
+    async fn direct_link_inputs_validate_contents_regardless_of_name() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let hashes = crate::toolchain::ToolchainFileHashCache::default();
+        let input = dir.join("unit");
+        let tc = crate::toolchain::BuildToolchain::for_tests().await;
+        let target = tc.host_target();
+        let digest = |option| direct_link_digest(&hashes, dir, target, option);
+        let compile = |source: &str| {
+            std::fs::write(dir.join("unit.rs"), source).unwrap();
+            let result = std::process::Command::new(
+                std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc")),
+            )
+            .current_dir(dir)
+            .args([
+                "--crate-type=rlib",
+                "--emit=obj=unit,link=library",
+                "unit.rs",
+            ])
+            .output()
+            .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        compile("pub fn value() -> u32 { 1 }");
+        let first = digest("-Clink-arg=unit").await.unwrap();
+        assert_eq!(first, digest("-Clink-args=-Wl,unit").await.unwrap());
+        assert_eq!(
+            hashes.hash_link_input(&input).unwrap(),
+            hashes.hash_file(&input).unwrap()
+        );
+        std::fs::copy(&input, dir.join("one,two")).unwrap();
+        digest("-Clink-arg=one,two").await.unwrap();
+        #[cfg(unix)]
+        check_link_aliases(&hashes, dir, &input);
+        compile("pub fn value() -> u32 { 2 }");
+        assert_ne!(first, digest("-Clink-arg=unit").await.unwrap());
+        digest("-Clink-arg=library").await.unwrap();
+
+        // Keep the real archive's member table but select thin archive semantics.
+        let mut archive = std::fs::read(dir.join("library")).unwrap();
+        let magic = &mut archive[..object::archive::MAGIC.len()];
+        assert_eq!(magic, object::archive::MAGIC);
+        magic.copy_from_slice(&object::archive::THIN_MAGIC);
+        for name in ["unit", "input.LIB", "input.a", "other.o"] {
+            let path = dir.join(name);
+            std::fs::write(&path, &archive).unwrap();
+            let error = direct_link_digest(&hashes, dir, target, &format!("-Clink-arg={name}"))
+                .await
+                .unwrap_err();
+            assert!(error.contains("thin archive"), "{error}");
+        }
+        std::fs::write(&input, "INPUT ( some-external-object.o )").unwrap();
+        assert!(digest("-Clink-arg=unit").await.is_err());
+        assert!(digest("-Clink-arg=-Wl,unit").await.is_err());
+    }
+
+    #[cfg(unix)]
+    fn check_link_aliases(
+        hashes: &crate::toolchain::ToolchainFileHashCache,
+        dir: &std::path::Path,
+        object: &std::path::Path,
+    ) {
+        use std::os::unix::fs::symlink;
+        let inside = dir.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let input = inside.join("input");
+        let file = inside.join("native");
+        std::fs::copy(object, &file).unwrap();
+        symlink("native", &input).unwrap();
+        let lookup = || hashes.hash_link_input(&input);
+        assert_eq!(lookup().unwrap(), hashes.hash_file(object).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        symlink(object, &file).unwrap();
+        assert!(lookup().unwrap_err().to_string().contains("escapes"));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "GROUP ( indirect.o )").unwrap();
+        assert!(lookup().is_err());
     }
 
     /// Issue #1880: `-l static=foo` / `-l static:+bundle=foo` / `+verbatim` /
