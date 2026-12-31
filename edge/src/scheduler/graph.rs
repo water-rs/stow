@@ -10161,7 +10161,7 @@ pub(super) mod tests {
         }
     }
 
-    pub fn rebuild_fixture(count: usize) -> Graph {
+    pub fn rebuild_tree(count: usize) -> SubmissionTree {
         let nodes = (0..count)
             .map(|i| {
                 let mut node = sub(&format!("leaf{i}"));
@@ -10170,10 +10170,12 @@ pub(super) mod tests {
                 node
             })
             .collect();
+        forest(SubmissionSource::CacheMiss, nodes)
+    }
+
+    pub fn rebuild_fixture(count: usize) -> Graph {
         let mut graph = Graph::default();
-        graph
-            .merge(&forest(SubmissionSource::CacheMiss, nodes), 0)
-            .unwrap();
+        graph.merge(&rebuild_tree(count), 0).unwrap();
         graph
     }
 
@@ -10695,7 +10697,7 @@ pub(super) mod tests {
         (graph, claim_settings(45, 16), 3_600_000)
     }
 
-    fn rate_event(max: Option<u32>) -> SchedulerEvent {
+    pub fn rate_event(max: Option<u32>) -> SchedulerEvent {
         SchedulerEvent::DispatchRate {
             setting: Box::new(stow_types::api::DispatchRateSetting {
                 max_runs_per_minute: max,

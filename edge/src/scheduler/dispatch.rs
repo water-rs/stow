@@ -123,6 +123,6 @@ impl CiTransport for CfTransport {
 #[cfg(any(test, target_arch = "wasm32"))]
 mod window;
 #[cfg(target_arch = "wasm32")]
-pub(super) use window::dispatch_claims;
+pub(super) use window::DispatchWindow;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(super) use window::retain_ci_limit;
