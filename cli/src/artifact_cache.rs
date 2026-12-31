@@ -4139,7 +4139,7 @@ fn write_local_build_entry_blocking(
     let mut size_bytes = 0u64;
     for output in outputs {
         let dest = files_dir.join(&output.file_name);
-        reflink_copy::reflink_or_copy(&output.source, &dest).wrap_err_with(|| {
+        crate::inject::clone_or_copy_new(&output.source, &dest).wrap_err_with(|| {
             format!(
                 "materialize {} into local cache entry",
                 output.source.display()

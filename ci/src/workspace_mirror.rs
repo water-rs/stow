@@ -196,18 +196,10 @@ fn populate_workspace(source_root: &Path, mirror_root: &Path) -> stow_types::err
         }
 
         if entry.file_type().is_file() {
-            reflink_copy::reflink_or_copy(path, &destination).wrap_err_with(|| {
+            stow_cli::build_consume::clone_or_copy_new(path, &destination).wrap_err_with(|| {
                 format!(
                     "copy workspace file {} into stable mirror {}",
                     path.display(),
-                    destination.display()
-                )
-            })?;
-            let metadata = std::fs::metadata(path)
-                .wrap_err_with(|| format!("read workspace metadata {}", path.display()))?;
-            std::fs::set_permissions(&destination, metadata.permissions()).wrap_err_with(|| {
-                format!(
-                    "set stable workspace permissions on {}",
                     destination.display()
                 )
             })?;

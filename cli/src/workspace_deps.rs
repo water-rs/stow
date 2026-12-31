@@ -747,7 +747,7 @@ pub async fn resolve_exact_dependency_graph_stoppable(
                 std::env::consts::EXE_SUFFIX
             ));
             let exe = std::env::current_exe()?;
-            gate.write_executable(|| reflink_copy::reflink_or_copy(exe, &path))?;
+            gate.write_executable(|| crate::inject::clone_or_copy_new(&exe, &path))?;
             std::io::Result::Ok((dir, path))
         })
         .await

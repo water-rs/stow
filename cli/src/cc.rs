@@ -4181,14 +4181,9 @@ enum Placement {
 /// and a filesystem that cannot clone gets a byte copy of the same
 /// descriptor.
 fn clone_or_copy_file(source: &std::fs::File, destination: &Path) -> std::io::Result<Placement> {
-    if reflink_copy::reflink_file_to_path(source, destination).is_ok() {
+    if crate::inject::clone_open_file(source, destination)?.is_none() {
         return Ok(Placement::Cloned);
     }
-    let mut destination_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    std::io::copy(&mut &*source, &mut destination_file)?;
     tracing::debug!(
         destination = %destination.display(),
         "filesystem cannot clone; copied C/C++ object bytes"
