@@ -871,7 +871,7 @@ impl<O: Origin> Session<O> {
 
     async fn plan_with_probe(
         self: &Arc<Self>,
-        invocation: VerifiedInvocation,
+        mut invocation: VerifiedInvocation,
         invocation_env: InvocationEnv,
         probed_dep_info: Option<crate::ProbedDepInfo>,
     ) -> Decision<Box<PostCompile>> {
@@ -936,13 +936,14 @@ impl<O: Origin> Session<O> {
         let wrap_build_script_exe = matches!(driver, InvocationDriver::Rustc)
             .then(|| self.eligible_build_script_exe(&parsed, &invocation_env))
             .flatten();
+        invocation.lookup.probed_dep_info = probed_dep_info;
         match Box::pin(decide_rustc_invocation(
             parsed,
             driver,
             &self.env_cache,
             &self.ctx,
             &invocation_env,
-            probed_dep_info,
+            &mut invocation.lookup,
         ))
         .await
         {

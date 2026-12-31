@@ -16,23 +16,56 @@ class HitSourcesTests(unittest.TestCase):
             env = {"STOW_DAEMON_DIR": directory}
             log = Path(directory) / "daemon.log"
             position = measure["daemon_log_position"]
-            counts = measure["hit_sources"]
+            events = measure["lookup_events"]
             cold = position(env)
             log.write_bytes(
                 b"INFO stow_cli: served rustc invocation from downloaded stow artifact cache crate_name=libc\n"
                 b"INFO stow_cli::prefetch: downloaded=7\n"
             )
-            self.assertEqual(counts(cold, 1), {"downloaded": 1, "local": 0, "local semantic": 0})
+            self.assertEqual(events(cold, 1), ({"downloaded": 1, "local": 0, "local semantic": 0}, []))
             warm = position(env)
             with log.open("ab") as output:
                 output.write(b"INFO stow_cli: served rustc invocation from local stow artifact cache crate_name=libc\n")
             log.rename(log.with_name("daemon.log.1"))
             log.write_bytes(b"INFO stow_cli: served rustc invocation from local semantic stow artifact cache crate_name=syn\n")
-            self.assertEqual(counts(warm, 2), {"downloaded": 0, "local": 1, "local semantic": 1})
-            self.assertEqual(sum(counts(position(env), 0).values()), 0)
+            self.assertEqual(events(warm, 2), ({"downloaded": 0, "local": 1, "local semantic": 1}, []))
+            self.assertEqual(sum(events(position(env), 0)[0].values()), 0)
             with self.assertRaisesRegex(SystemExit, "incomplete daemon"):
-                counts(warm, 3)
+                events(warm, 3)
             self.assertIsNone(position({}))
+
+    def test_download_deadlines_keep_repeated_waits_separate_from_hits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"STOW_DAEMON_DIR": directory}
+            log = Path(directory) / "daemon.log"
+            position = measure["daemon_log_position"]
+            events = measure["lookup_events"]
+            cold = position(env)
+            log.write_bytes(
+                b"INFO stow_cli: exact bundle download exceeded unit compile-cost deadline; compiling locally "
+                b"crate_name=demo c_metadata=fa1c compile_millis=80 deadline_ms=500\n"
+                b"INFO stow_cli: in-flight prefetch exceeded unit compile-cost deadline; compiling locally "
+                b'crate_name="demo" c_metadata=fa1c compile_millis=80 deadline_ms=500\n'
+            )
+            counts, waits = events(cold, 0)
+            self.assertEqual(sum(counts.values()), 0)
+            self.assertEqual([wait["source"] for wait in waits], ["exact bundle download", "in-flight prefetch"])
+            self.assertEqual(waits[0], {
+                "crate_name": "demo", "source": "exact bundle download", "c_metadata": "fa1c",
+                "compile_millis": 80, "deadline_ms": 500,
+            })
+            self.assertEqual(waits[1], dict(waits[0], source="in-flight prefetch"))
+            warm = position(env)
+            log.rename(log.with_name("daemon.log.1"))
+            log.write_bytes(
+                b"INFO stow_cli: semantic bundle download exceeded unit compile-cost deadline; compiling locally "
+                b"crate_name=demo c_metadata=fa1c compile_millis=80 deadline_ms=500\n"
+            )
+            self.assertEqual(events(warm, 0)[1], [dict(waits[0], source="semantic bundle download")])
+            with log.open("ab") as output:
+                output.write(b"INFO stow_cli: malformed event exceeded unit compile-cost deadline\n")
+            with self.assertRaisesRegex(SystemExit, "unrecognized download deadline"):
+                events(warm, 0)
 
 
 class CacheServiceTests(unittest.TestCase):
