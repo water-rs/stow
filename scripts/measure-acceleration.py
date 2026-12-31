@@ -92,10 +92,11 @@ def daemon_log_position(env):
     return path, path.stat() if path.exists() else None
 
 
-def hit_sources(position, served):
-    """Count served units, not speculative downloads, outside the timed build."""
+def lookup_events(position, served):
+    """Read only hit sources and download deadlines for this sample, after timing."""
     path, before = position
     counts = {"local": 0, "local semantic": 0, "downloaded": 0}
+    deadlines = []
     for segment in (path.with_name("daemon.log.1"), path):
         if not segment.exists():
             continue
@@ -112,9 +113,25 @@ def hit_sources(position, served):
                 match = re.search(rb"stow_cli: served rustc invocation from (.+?) stow artifact cache ", line)
                 if match:
                     counts[match[1].decode("ascii")] += 1
+                elif b"exceeded unit compile-cost deadline" in line:
+                    event = re.search(
+                        rb"stow_cli: (exact bundle download|semantic bundle download|in-flight prefetch) "
+                        rb"exceeded unit compile-cost deadline; compiling locally "
+                        rb'crate_name="?([\w-]+)"? c_metadata=([a-f0-9]+) compile_millis=(\d+) deadline_ms=(\d+)$',
+                        line,
+                    )
+                    if not event:
+                        die(f"unrecognized download deadline in {segment}")
+                    deadlines.append({
+                        "source": event[1].decode("ascii"),
+                        "crate_name": event[2].decode("ascii"),
+                        "c_metadata": event[3].decode("ascii"),
+                        "compile_millis": int(event[4]),
+                        "deadline_ms": int(event[5]),
+                    })
     if before is not None or sum(counts.values()) != served:
         die(f"incomplete daemon hit accounting for {path}: {counts}, expected {served}")
-    return counts
+    return counts, deadlines
 
 
 def enter_cgroup():
@@ -446,7 +463,7 @@ class Lab:
             "fuse_mounted": fuse_mounted,
         }
         if log_position is not None and served and exit_code == 0:
-            row["hit_sources"] = hit_sources(log_position, row["served"])
+            row["hit_sources"], row["download_deadlines"] = lookup_events(log_position, row["served"])
         self.samples.write(json.dumps(row) + "\n")
         self.samples.flush()
         self.rows.append(row)

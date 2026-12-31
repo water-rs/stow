@@ -195,6 +195,7 @@ impl RefusalPolicy {
 pub struct VerifiedInvocation {
     driver: InvocationDriver,
     args: Vec<OsString>,
+    pub(super) lookup: crate::RustcLookup,
 }
 
 impl VerifiedInvocation {
@@ -284,7 +285,11 @@ impl VerifiedInvocation {
                 format!("the check did not finish: {error}"),
             )
         })??;
-        Ok(Self { driver, args })
+        Ok(Self {
+            driver,
+            args,
+            lookup: crate::RustcLookup::default(),
+        })
     }
 
     /// Complete command arguments including the workspace driver prefix.

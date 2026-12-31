@@ -1974,7 +1974,7 @@ async fn decide_public_unit(
     env: WrapperEnvironment<'_>,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
-    probed_dep_info: &mut Option<ProbedDepInfo>,
+    lookup: &mut RustcLookup,
 ) -> Outcome {
     // The policy wait only exists for a public lookup — a
     // local-only unit was diverted before it (stow#788).
@@ -1984,7 +1984,7 @@ async fn decide_public_unit(
         // still populate the local tier. Collect the same evidence as a miss.
         let discovered = if env.requires_expansion && env.env_base.config.cache.local_crates_io {
             match env
-                .local_fingerprint(parsed, invocation_env, probed_dep_info)
+                .local_fingerprint(parsed, invocation_env, &mut lookup.probed_dep_info)
                 .await
             {
                 Ok(inputs) => inputs.and_then(|(_, inputs)| inputs.cloned()),
@@ -2019,7 +2019,7 @@ async fn decide_public_unit(
         ctx,
         exact_public_cache_allowed,
         invocation_env,
-        probed_dep_info,
+        lookup,
     )
     .await
 }
@@ -2110,7 +2110,7 @@ async fn decide_prepared_unit(
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
-    probed_dep_info: &mut Option<ProbedDepInfo>,
+    lookup: &mut RustcLookup,
 ) -> Outcome {
     match prepared {
         UnitPreparation::DirectFastMiss { env_base, target } => {
@@ -2131,7 +2131,7 @@ async fn decide_prepared_unit(
             decide_local_only(parsed, driver, class, prep, env_cache, ctx, invocation_env).await
         }
         UnitPreparation::Public(env) => {
-            decide_public_unit(parsed, driver, env, ctx, invocation_env, probed_dep_info).await
+            decide_public_unit(parsed, driver, env, ctx, invocation_env, lookup).await
         }
         UnitPreparation::NeedProbe(probe) => Outcome::NeedDepInfoProbe(probe),
     }
@@ -2146,7 +2146,7 @@ async fn decide_rustc_invocation(
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
-    mut probed_dep_info: Option<ProbedDepInfo>,
+    lookup: &mut RustcLookup,
 ) -> Outcome {
     if ctx.cache.is_off()
         || matches!(
@@ -2165,7 +2165,7 @@ async fn decide_rustc_invocation(
         env_cache,
         ctx,
         invocation_env,
-        &mut probed_dep_info,
+        &mut lookup.probed_dep_info,
     )
     .await
     {
@@ -2215,7 +2215,7 @@ async fn decide_rustc_invocation(
         env_cache,
         ctx,
         invocation_env,
-        &mut probed_dep_info,
+        &mut lookup.probed_dep_info,
     )
     .await
     else {
@@ -2229,7 +2229,7 @@ async fn decide_rustc_invocation(
         env_cache,
         ctx,
         invocation_env,
-        &mut probed_dep_info,
+        lookup,
     )
     .await
 }
@@ -2452,19 +2452,17 @@ async fn serve_or_compile(
     ctx: &BuildContext,
     exact_public_cache_allowed: bool,
     invocation_env: &daemon::wrapper::InvocationEnv,
-    probed_dep_info: &mut Option<ProbedDepInfo>,
+    lookup: &mut RustcLookup,
 ) -> Outcome {
     // The stages only note what they saw; the one outcome the invocation
     // contributes is recorded here, where the chain ends (stow#696).
-    let mut tally = LookupTally::default();
     let (served, refused) = match Box::pin(lookup_chain(
         parsed,
         env,
         ctx,
         exact_public_cache_allowed,
         invocation_env,
-        probed_dep_info,
-        &mut tally,
+        lookup,
     ))
     .await
     {
@@ -2478,7 +2476,7 @@ async fn serve_or_compile(
         parsed,
         &env.target,
         &env.rustc_version,
-        UnitOutcome::of(served.is_some(), tally, refused),
+        UnitOutcome::of(served.is_some(), std::mem::take(&mut lookup.tally), refused),
         true,
     )
     .await;
@@ -2607,9 +2605,13 @@ async fn lookup_chain(
     ctx: &BuildContext,
     exact_public_cache_allowed: bool,
     invocation_env: &daemon::wrapper::InvocationEnv,
-    probed_dep_info: &mut Option<ProbedDepInfo>,
-    tally: &mut LookupTally,
+    lookup: &mut RustcLookup,
 ) -> RemoteServe {
+    let RustcLookup {
+        probed_dep_info,
+        tally,
+        completed_remote,
+    } = lookup;
     let closure = ClosureMemo::session(env.env_cache, &ctx.serve_map_ready, Some(env.unit));
     let request = FetchRequest {
         target: &env.target,
@@ -2631,7 +2633,7 @@ async fn lookup_chain(
         {
             return outcome;
         }
-        return RemoteServe::Miss;
+        return completed_remote.take().unwrap_or(RemoteServe::Miss);
     }
     if env.env_base.config.cache.remote
         && env
@@ -2657,7 +2659,7 @@ async fn lookup_chain(
         {
             return outcome;
         }
-        return RemoteServe::Bypass;
+        return completed_remote.take().unwrap_or(RemoteServe::Bypass);
     }
     if let Some(output) = try_serve_local_public_crates_io_tier(
         parsed,
@@ -2677,8 +2679,11 @@ async fn lookup_chain(
     // `crates-io/` first so transitional `local-crates-io/` entries are
     // superseded; otherwise serve `local-crates-io/` immediately (L1, then
     // optional remote bucket L2).
-    let remote_publishes_unit =
-        remote_slice_covers_unit(env, parsed, ctx, &request, exact_public_cache_allowed).await;
+    // A probe can interrupt either local lookup. Only the one following a
+    // completed remote attempt has spent its wait. Recheck local public
+    // entries above in case a verified download arrived during the probe.
+    let remote_publishes_unit = completed_remote.is_some()
+        || remote_slice_covers_unit(env, parsed, ctx, &request, exact_public_cache_allowed).await;
     if !remote_publishes_unit
         && env.env_base.config.cache.local_crates_io
         && let Some(outcome) = try_local_crates_io_as_remote_serve(
@@ -2695,16 +2700,21 @@ async fn lookup_chain(
         return outcome;
     }
 
-    let remote_outcome = try_remote_serves(
-        env,
-        parsed,
-        &request,
-        ctx,
-        exact_public_cache_allowed,
-        invocation_env,
-        tally,
-    )
-    .await;
+    let remote_outcome = match completed_remote.take() {
+        Some(outcome) => outcome,
+        None => {
+            try_remote_serves(
+                env,
+                parsed,
+                &request,
+                ctx,
+                exact_public_cache_allowed,
+                invocation_env,
+                tally,
+            )
+            .await
+        }
+    };
     if matches!(remote_outcome, RemoteServe::Served(_))
         || !remote_publishes_unit
         || !env.env_base.config.cache.local_crates_io
@@ -2727,6 +2737,9 @@ async fn lookup_chain(
     )
     .await
     {
+        if matches!(outcome, RemoteServe::NeedProbe(_)) {
+            *completed_remote = Some(remote_outcome);
+        }
         return outcome;
     }
     remote_outcome
@@ -5375,13 +5388,21 @@ enum InflightWaitOutcome {
     Failed,
 }
 
-async fn sleep_optional_deadline(deadline: Option<std::time::Duration>) -> std::time::Duration {
-    match deadline {
-        Some(duration) => {
-            tokio::time::sleep(duration).await;
-            duration
-        }
-        None => std::future::pending().await,
+/// The wait starts when the invocation first claims or joins the download.
+/// If the owner disappears, a replacement inherits the same deadline.
+#[derive(Clone, Copy)]
+struct DownloadWait {
+    start: tokio::time::Instant,
+    allowance: Option<std::time::Duration>,
+}
+
+impl DownloadWait {
+    async fn expired(self) -> std::time::Duration {
+        let Some(allowance) = self.allowance else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(self.start + allowance).await;
+        allowance
     }
 }
 
@@ -5390,10 +5411,8 @@ async fn sleep_optional_deadline(deadline: Option<std::time::Duration>) -> std::
 async fn await_inflight_prefetch_bounded(
     env: &WrapperEnvironment<'_>,
     mut rx: tokio::sync::watch::Receiver<prefetch::InflightState>,
-    compile_millis: u64,
+    wait: DownloadWait,
 ) -> InflightWaitOutcome {
-    let deadline =
-        fetch::download_wait_deadline(compile_millis, env.env_base.config.request_timeout);
     tokio::select! {
         result = rx.wait_for(|state| *state != prefetch::InflightState::InFlight) => {
             match result {
@@ -5403,7 +5422,7 @@ async fn await_inflight_prefetch_bounded(
                 _ => InflightWaitOutcome::Failed,
             }
         }
-        fired = sleep_optional_deadline(deadline) => InflightWaitOutcome::Deadline(fired),
+        fired = wait.expired() => InflightWaitOutcome::Deadline(fired),
         () = env.env_cache.circuit.opened(&env.env_base.config) => InflightWaitOutcome::CircuitOpen,
     }
 }
@@ -5419,7 +5438,7 @@ async fn download_with_compile_cost_deadline(
     env: &WrapperEnvironment<'_>,
     row: &stow_types::index::ArtifactIndexRow,
     crate_name: &str,
-    guard: prefetch::InflightGuard,
+    slot: OwnedDownload,
 ) -> Result<(fetch::ArtifactBundle, prefetch::InflightGuard), fetch::FetchError> {
     let config = env.env_base.config.clone();
     let circuit = env.env_cache.circuit.clone();
@@ -5427,7 +5446,7 @@ async fn download_with_compile_cost_deadline(
     let rustc_version = env.rustc_version.clone();
     let row = row.clone();
     let crate_name = crate_name.to_owned();
-    let deadline = fetch::download_wait_deadline(row.compile_millis, config.request_timeout);
+    let OwnedDownload { guard, wait } = slot;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
@@ -5457,7 +5476,7 @@ async fn download_with_compile_cost_deadline(
                 "bundle download task terminated unexpectedly".to_owned(),
             )),
         },
-        fired = sleep_optional_deadline(deadline) => Err(fetch::FetchError::CompileCostDeadline(fired)),
+        fired = wait.expired() => Err(fetch::FetchError::CompileCostDeadline(fired)),
         () = env.env_cache.circuit.opened(&env.env_base.config) => {
             Err(fetch::FetchError::CircuitOpen)
         }
@@ -5509,8 +5528,13 @@ async fn finish_background_bundle_store(
     }
 }
 
+struct OwnedDownload {
+    guard: prefetch::InflightGuard,
+    wait: DownloadWait,
+}
+
 enum InflightClaim {
-    Owner(prefetch::InflightGuard),
+    Owner(OwnedDownload),
     CoalescedStored,
     Yield(RemoteServe),
 }
@@ -5527,15 +5551,23 @@ async fn claim_inflight_slot(
         row.c_metadata.as_str(),
         &row.bundle_digest,
     );
+    let wait = DownloadWait {
+        start: tokio::time::Instant::now(),
+        allowance: fetch::download_wait_deadline(
+            row.compile_millis,
+            env.env_base.config.request_timeout,
+        ),
+    };
+    let own = |guard| InflightClaim::Owner(OwnedDownload { guard, wait });
     match env
         .env_base
         .config
         .inflight_prefetches
         .try_begin(inflight_key.clone())
     {
-        prefetch::InflightSlot::Owner(guard) => InflightClaim::Owner(guard),
+        prefetch::InflightSlot::Owner(guard) => own(guard),
         prefetch::InflightSlot::Wait(rx) => {
-            match await_inflight_prefetch_bounded(env, rx, row.compile_millis).await {
+            match await_inflight_prefetch_bounded(env, rx, wait).await {
                 InflightWaitOutcome::Stored => InflightClaim::CoalescedStored,
                 InflightWaitOutcome::Deadline(deadline) => {
                     tracing::info!(
@@ -5554,7 +5586,7 @@ async fn claim_inflight_slot(
                     .inflight_prefetches
                     .try_begin(inflight_key)
                 {
-                    prefetch::InflightSlot::Owner(guard) => InflightClaim::Owner(guard),
+                    prefetch::InflightSlot::Owner(guard) => own(guard),
                     prefetch::InflightSlot::Wait(_) => InflightClaim::Yield(on_circuit_open),
                 },
             }
@@ -5613,8 +5645,8 @@ async fn try_remote_exact_serve(
         return RemoteServe::Refused;
     }
 
-    let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Miss).await {
-        InflightClaim::Owner(guard) => guard,
+    let slot = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Miss).await {
+        InflightClaim::Owner(slot) => slot,
         InflightClaim::CoalescedStored => {
             return try_serve_local_cached_bundle_in_tiers(
                 &env.env_base.config,
@@ -5636,7 +5668,7 @@ async fn try_remote_exact_serve(
 
     let package_name =
         expected_bundle_crate_name(parsed).unwrap_or_else(|| parsed.crate_name.clone());
-    let outcome = download_with_compile_cost_deadline(env, row, &package_name, guard).await;
+    let outcome = download_with_compile_cost_deadline(env, row, &package_name, slot).await;
     match outcome {
         Ok((bundle, guard)) => {
             try_serve_downloaded_bundle(env, parsed, request, &bundle, slice, invocation_env, tally)
@@ -5803,8 +5835,8 @@ async fn download_and_serve_semantic_row(
     invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
 ) -> RemoteServe {
-    let guard = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Bypass).await {
-        InflightClaim::Owner(guard) => guard,
+    let slot = match claim_inflight_slot(env, &parsed.crate_name, row, RemoteServe::Bypass).await {
+        InflightClaim::Owner(slot) => slot,
         InflightClaim::CoalescedStored => {
             return try_serve_local_semantic_cached_bundle_in_tiers(
                 &env.env_base.config,
@@ -5825,7 +5857,7 @@ async fn download_and_serve_semantic_row(
     };
 
     let outcome =
-        download_with_compile_cost_deadline(env, row, row.crate_name.as_str(), guard).await;
+        download_with_compile_cost_deadline(env, row, row.crate_name.as_str(), slot).await;
     match outcome {
         Ok((bundle, guard)) => try_serve_semantic_downloaded_bundle(
             env,
@@ -5894,6 +5926,15 @@ async fn download_and_serve_semantic_row(
             RemoteServe::Bypass
         }
     }
+}
+
+/// Owned by the daemon for the lifetime of one verified invocation, including
+/// the round trip to the wrapper for compiler evidence.
+#[derive(Debug, Default)]
+struct RustcLookup {
+    probed_dep_info: Option<ProbedDepInfo>,
+    tally: LookupTally,
+    completed_remote: Option<RemoteServe>,
 }
 
 /// What the lookup chain saw for one rustc invocation. The stages only
@@ -14855,6 +14896,289 @@ mod tests {
         );
     }
 
+    struct ProbeLookup {
+        config: crate::config::StowConfig,
+        cache: super::WrapperEnvCache,
+        context: super::BuildContext,
+        parsed: ParsedRustcArgs,
+        bundle: crate::fetch::ArtifactBundle,
+        row: stow_types::index::ArtifactIndexRow,
+    }
+
+    impl ProbeLookup {
+        async fn new(
+            dir: &tempfile::TempDir,
+            edge: &crate::test_edge::StubEdge,
+            min_glibc: Option<stow_types::glibc::GlibcVersion>,
+        ) -> Self {
+            let mut config = env_base_test_config(dir);
+            edge.configure(&mut config);
+            config.artifact_cache_max_bytes = u64::MAX;
+            config.request_timeout = std::time::Duration::from_secs(10);
+            // A second attempt must be observable even after a failed fetch.
+            config.circuit_trip_threshold = 2;
+            let out = dir.path().join("deps");
+            std::fs::create_dir_all(&out).unwrap();
+            let metadata = "0123456789abcdef";
+            let parsed = demo_registry_parsed(&out, "demo", "1.0.0", metadata, &[]);
+            let bundle = demo_bundle_for(&parsed, metadata);
+            let mut index =
+                index_for_test_bundle(&bundle, stow_types::public_cache::UnitSide::Target);
+            index.rows[0].compile_millis = 50;
+            index.rows[0].min_glibc = min_glibc;
+            let cfg = &bundle.manifest.config;
+            let target = cfg.target.as_str();
+            let version = cfg.rustc_version.as_str();
+            crate::index::write_cached_test_slice(&config, target, version, &index)
+                .await
+                .unwrap();
+            let cache = serve_cache(target, version).await;
+            let context = serve_ctx(&std::sync::Arc::new(
+                crate::facade::ServeMapSignal::settled(),
+            ));
+            Self {
+                config,
+                cache,
+                context,
+                parsed,
+                bundle,
+                row: index.rows.remove(0),
+            }
+        }
+
+        fn key(&self) -> crate::prefetch::InflightPrefetchKey {
+            let cfg = &self.bundle.manifest.config;
+            crate::prefetch::InflightPrefetchKey::new(
+                cfg.target.as_str(),
+                cfg.rustc_version.as_str(),
+                cfg.c_metadata.as_str(),
+                &self.bundle.bundle_digest,
+            )
+        }
+
+        async fn plan(&self, lookup: &mut super::RustcLookup, exact: bool) -> super::Outcome {
+            let key = self.key();
+            let mut env = serve_env(
+                &self.config,
+                &self.cache,
+                &key.target,
+                &key.rustc_version,
+                &key.c_metadata,
+            )
+            .await;
+            env.source = super::UnitSource::CratesIo {
+                package: "demo".into(),
+                version: "1.0.0".into(),
+            };
+            env.requires_expansion = true;
+            env.host_glibc = Some("2.17".parse().unwrap());
+            super::serve_or_compile(
+                &self.parsed,
+                crate::toolchain::InvocationDriver::Rustc,
+                &env,
+                &self.context,
+                exact,
+                &crate::daemon::wrapper::InvocationEnv::default(),
+                lookup,
+            )
+            .await
+        }
+
+        async fn probe(&self, exact: bool) -> super::RustcLookup {
+            let mut lookup = super::RustcLookup::default();
+            assert!(matches!(
+                self.plan(&mut lookup, exact).await,
+                super::Outcome::NeedDepInfoProbe(_)
+            ));
+            assert_eq!(self.stats().await, crate::stats::StatsSummary::default());
+            // Failed compiler evidence rules out the local fingerprint. It cannot
+            // authorize a serve or tell the daemon if a public lookup took place.
+            lookup.probed_dep_info = Some(super::ProbedDepInfo::Failed("probe failed".into()));
+            lookup
+        }
+
+        async fn stats(&self) -> crate::stats::StatsSummary {
+            crate::stats::read_summary(&self.config).await.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn taking_over_a_cancelled_prefetch_keeps_the_original_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let edge = crate::test_edge::serve(Vec::new());
+        let fixture = ProbeLookup::new(&dir, &edge, None).await;
+        let key = fixture.key();
+        let env = serve_env(
+            &fixture.config,
+            &fixture.cache,
+            &key.target,
+            &key.rustc_version,
+            &key.c_metadata,
+        )
+        .await;
+        let crate::prefetch::InflightSlot::Owner(owner) =
+            fixture.config.inflight_prefetches.try_begin(key)
+        else {
+            panic!("prefetch should own the first slot");
+        };
+        let allowance = crate::fetch::download_wait_deadline(
+            fixture.row.compile_millis,
+            fixture.config.request_timeout,
+        )
+        .unwrap();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let mut claim = std::pin::pin!(super::claim_inflight_slot(
+            &env,
+            &fixture.parsed.crate_name,
+            &fixture.row,
+            super::RemoteServe::Miss,
+        ));
+        assert!(futures_util::poll!(&mut claim).is_pending());
+        tokio::time::advance(allowance / 2).await;
+        drop(owner);
+        let super::InflightClaim::Owner(slot) = claim.await else {
+            panic!("failed prefetch should hand over the slot");
+        };
+        assert_eq!(slot.wait.start, start);
+        assert_eq!(slot.wait.expired().await, allowance);
+        assert!(start.elapsed() < allowance + allowance / 2);
+    }
+
+    #[tokio::test]
+    async fn probe_after_download_deadline_does_not_restart_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let edge = crate::test_edge::serve_with(move |_, attempt| {
+            if attempt == 0 {
+                gate.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+            crate::test_edge::Reply::new("404 Not Found", Vec::new())
+        });
+        let fixture = ProbeLookup::new(&dir, &edge, None).await;
+        let mut lookup = fixture.probe(true).await;
+        let mut pending = fixture
+            .config
+            .inflight_prefetches
+            .subscribe(&fixture.key())
+            .unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(fixture.config.request_timeout, pending.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*pending.borrow(), crate::prefetch::InflightState::Failed);
+        assert!(matches!(
+            fixture.plan(&mut lookup, true).await,
+            super::Outcome::Compile(_)
+        ));
+        assert_eq!(edge.requests().len(), 1);
+        assert_eq!(
+            fixture.stats().await,
+            crate::stats::StatsSummary {
+                rust_misses: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_after_prefetch_deadline_rechecks_local_public_entries_without_retrying() {
+        for arrived in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let edge = crate::test_edge::serve(Vec::new());
+            let fixture = ProbeLookup::new(&dir, &edge, None).await;
+            let key = fixture.key();
+            let crate::prefetch::InflightSlot::Owner(guard) =
+                fixture.config.inflight_prefetches.try_begin(key.clone())
+            else {
+                panic!("expected the first prefetch slot");
+            };
+            let mut lookup = fixture.probe(true).await;
+            if arrived {
+                let request = crate::fetch::FetchRequest {
+                    target: &key.target,
+                    rustc_version: &key.rustc_version,
+                    c_metadata: &key.c_metadata,
+                };
+                crate::verify::store_downloaded_bundle_with_trust_marker(
+                    &fixture.config,
+                    &request,
+                    &fixture.bundle,
+                )
+                .await
+                .unwrap();
+                guard.mark_stored();
+            } else {
+                drop(guard);
+            }
+            let outcome = fixture.plan(&mut lookup, true).await;
+            assert_eq!(matches!(outcome, super::Outcome::Served(_)), arrived);
+            assert_eq!(matches!(outcome, super::Outcome::Compile(_)), !arrived);
+            assert_eq!(
+                dir.path()
+                    .join("deps/libdemo-0123456789abcdef.rmeta")
+                    .is_file(),
+                arrived
+            );
+            assert_eq!(edge.requests(), [] as [std::string::String; 0]);
+            assert_eq!(
+                fixture.stats().await,
+                crate::stats::StatsSummary {
+                    rust_hits: u64::from(arrived),
+                    rust_misses: u64::from(!arrived),
+                    ..Default::default()
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_before_or_after_a_fetch_failure_records_one_error_and_one_attempt() {
+        for exact in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let edge = crate::test_edge::serve_with(|_, _| {
+                crate::test_edge::Reply::new("200 OK", b"wrong digest".to_vec())
+            });
+            let fixture = ProbeLookup::new(&dir, &edge, None).await;
+            let mut lookup = fixture.probe(exact).await;
+            assert_eq!(edge.requests().len(), usize::from(exact));
+            assert!(matches!(
+                fixture.plan(&mut lookup, true).await,
+                super::Outcome::Compile(_)
+            ));
+            assert_eq!(edge.requests().len(), 1);
+            assert_eq!(
+                fixture.stats().await,
+                crate::stats::StatsSummary {
+                    rust_errors: 1,
+                    ..Default::default()
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_preserves_a_public_refusal_without_recording_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let edge = crate::test_edge::serve(Vec::new());
+        let fixture = ProbeLookup::new(&dir, &edge, Some("2.28".parse().unwrap())).await;
+        let mut lookup = fixture.probe(true).await;
+        assert!(matches!(
+            fixture.plan(&mut lookup, false).await,
+            super::Outcome::Compile(_)
+        ));
+        assert_eq!(edge.requests(), [] as [std::string::String; 0]);
+        assert_eq!(
+            fixture.stats().await,
+            crate::stats::StatsSummary {
+                rust_glibc_refusals: 1,
+                ..Default::default()
+            }
+        );
+    }
+
     fn unnamed_profile_test_config(cache_dir: std::path::PathBuf) -> crate::config::StowConfig {
         crate::config::StowConfig {
             cache: crate::config::CacheLayers {
@@ -15028,7 +15352,7 @@ mod tests {
             &env_cache,
             &ctx1,
             &inv_env,
-            None,
+            &mut super::RustcLookup::default(),
         )
         .await;
         let super::Outcome::Compile(post) = outcome1 else {
@@ -15065,7 +15389,7 @@ mod tests {
             &env_cache2,
             &ctx2,
             &inv_env,
-            None,
+            &mut super::RustcLookup::default(),
         )
         .await;
         assert!(
@@ -15650,18 +15974,9 @@ mod tests {
         let mut matching_env =
             serve_env(&config, &matching_cache, target, rustc_version, c_metadata).await;
         matching_env.source = source.clone();
-        let mut tally = super::LookupTally::default();
-        let mut probed = None;
-        let matched = super::lookup_chain(
-            &parsed,
-            &matching_env,
-            &ctx,
-            true,
-            &inv_env,
-            &mut probed,
-            &mut tally,
-        )
-        .await;
+        let mut lookup = super::RustcLookup::default();
+        let matched =
+            super::lookup_chain(&parsed, &matching_env, &ctx, true, &inv_env, &mut lookup).await;
         assert!(
             matches!(matched, super::RemoteServe::Served(_)),
             "got {matched:?}"
@@ -15682,16 +15997,13 @@ mod tests {
         let mut distro_env =
             serve_env(&config, &distro_cache, target, rustc_version, c_metadata).await;
         distro_env.source = source;
-        let mut distro_tally = super::LookupTally::default();
-        let mut distro_probed = None;
         let refused = super::lookup_chain(
             &parsed,
             &distro_env,
             &ctx,
             true,
             &inv_env,
-            &mut distro_probed,
-            &mut distro_tally,
+            &mut super::RustcLookup::default(),
         )
         .await;
         assert!(
@@ -15713,16 +16025,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let removed = super::lookup_chain(
-            &parsed,
-            &matching_env,
-            &ctx,
-            true,
-            &inv_env,
-            &mut probed,
-            &mut tally,
-        )
-        .await;
+        let removed =
+            super::lookup_chain(&parsed, &matching_env, &ctx, true, &inv_env, &mut lookup).await;
         assert!(
             matches!(removed, super::RemoteServe::Miss),
             "got {removed:?}"
@@ -17485,7 +17789,7 @@ mod tests {
             &env_cache,
             ctx,
             inv_env,
-            None,
+            &mut super::RustcLookup::default(),
         ))
         .await
     }
@@ -17516,7 +17820,7 @@ mod tests {
             &cache_day1,
             ctx,
             inv_env,
-            None,
+            &mut super::RustcLookup::default(),
         ))
         .await;
         let super::Outcome::Compile(mut post1) = outcome1 else {
@@ -17613,7 +17917,7 @@ mod tests {
             &cache_day1,
             &ctx,
             &inv_env,
-            None,
+            &mut super::RustcLookup::default(),
         ))
         .await;
         let super::Outcome::Served(served) = outcome_hit else {
@@ -18269,7 +18573,7 @@ mod tests {
             &env_cache1,
             &ctx,
             &make_inv_env(),
-            None,
+            &mut super::RustcLookup::default(),
         )
         .await;
         let super::Outcome::Compile(post1) = outcome1 else {
@@ -18304,7 +18608,7 @@ mod tests {
             &env_cache2,
             &ctx,
             &make_inv_env(),
-            None,
+            &mut super::RustcLookup::default(),
         )
         .await;
         assert!(
@@ -18334,7 +18638,7 @@ mod tests {
             &env_cache3,
             &ctx,
             &make_inv_env(),
-            None,
+            &mut super::RustcLookup::default(),
         )
         .await;
         let super::Outcome::Compile(post3) = outcome3 else {
@@ -18481,7 +18785,7 @@ mod tests {
                 &env_cache,
                 &self.ctx,
                 &inv_env,
-                None,
+                &mut super::RustcLookup::default(),
             )
             .await;
             (argv, env_cache, outcome)
