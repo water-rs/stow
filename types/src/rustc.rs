@@ -770,8 +770,8 @@ impl ParsedRustcArgs {
         }
     }
 
-    /// Direct file operands of the linker. Scripts and response files
-    /// may name further inputs whose resolution is linker-specific.
+    /// Direct file operands of the linker. An argument selecting a file
+    /// through a search path cannot be verified by hashing its spelling.
     ///
     /// # Errors
     /// Returns an error for indirect inputs whose complete contents cannot
@@ -788,39 +788,27 @@ impl ParsedRustcArgs {
                 _ => continue,
             };
             for arg in args {
+                // The driver selects the pinned tool. A forwarded argument
+                // with the same spelling would be consumed by the linker.
+                if MOLD_LINK_ARG.strip_prefix("link-arg=") == Some(arg) {
+                    continue;
+                }
                 // The compiler driver splits a forwarded -Wl list. A comma
                 // in a direct object path is part of the filename.
                 let (operands, forwarded) = arg
                     .strip_prefix("-Wl,")
                     .map_or((arg, false), |list| (list, true));
                 for operand in operands.split(|c| forwarded && c == ',') {
-                    if operand.starts_with('@')
-                        || operand.starts_with("-T")
-                        || [
-                            "--script",
-                            "--version-script",
-                            "--dynamic-list",
-                            "--retain-symbols-file",
-                            "--just-symbols",
-                            "--symbol-ordering-file",
-                            "--dependency-file",
-                            "--default-script",
-                            "-Wl,@",
-                            "-order_file",
-                            "-sectcreate",
-                            "-unexported_symbols_list",
-                            "-filelist",
-                            "-exported_symbols_list",
-                            "/DEF:",
-                            "/WHOLEARCHIVE:",
-                        ]
-                        .iter()
-                        .any(|prefix| operand.starts_with(prefix))
+                    // Only skip switches known to have no file operand.
+                    // Linkers can accept a search path, library, plugin or
+                    // script attached to an option, including inside -Wl.
+                    if matches!(operand, "--as-needed" | "--no-as-needed") {
+                        continue;
+                    }
+                    if operand.starts_with(['@', '-'])
+                        || operand.strip_prefix('/').is_some_and(|s| s.contains(':'))
                     {
                         return Err(format!("indirect linker input {operand}"));
-                    }
-                    if operand.starts_with('-') {
-                        continue;
                     }
                     let path = std::path::Path::new(operand);
                     if matches!(
@@ -852,10 +840,9 @@ impl ParsedRustcArgs {
     /// arbitrary text: `-L/opt/custom/lib` changes which library is linked,
     /// `-Wl,-rpath=` changes what is found at run time, `-lfoo` links in
     /// something else entirely, and `link-self-contained` swaps the bundled
-    /// runtime for the system one. Two such units are different artifacts,
-    /// so they take different keys — serving one for the other would hand
-    /// over a different program, and refusing to cache either would cost
-    /// the cache every proc-macro in a build that chose its own linker.
+    /// runtime for the system one. Preserve these options in the identity.
+    /// Reuse additionally requires verifying the selected inputs with
+    /// [`Self::link_input_files`].
     #[must_use]
     pub fn link_options_reaching_the_linker(&self) -> Vec<String> {
         if self.invokes_the_linker() {
@@ -3301,12 +3288,7 @@ libfoo.d: src/lib.rs\n\
     }
 
     #[test]
-    fn link_options_key_a_unit_that_links_instead_of_disqualifying_it() {
-        // An rlib is never linked, so these options cannot change it and
-        // never reach its key. A proc-macro or dylib IS linked, and
-        // `-C link-arg` carries arbitrary text — a different `-L`, `-rpath`
-        // or `-l` produces a different `.so`. That makes it a different
-        // artifact, which is a different key, not a refusal.
+    fn linker_searches_keep_their_identity_but_require_local_compilation() {
         for crate_type in ["proc-macro", "dylib"] {
             let parsed = ParsedRustcArgs::parse(&args(&[
                 "--crate-name",
@@ -3334,15 +3316,64 @@ libfoo.d: src/lib.rs\n\
                 Vec::<String>::new(),
                 "{crate_type} was misfiled as custom codegen"
             );
+            assert!(keyed(&parsed));
+            assert!(parsed.link_input_files().is_err());
             assert!(
-                keyed(&parsed),
-                "{crate_type} with a link option was refused instead of keyed"
-            );
-            assert!(
-                keyed(&parsed),
-                "{crate_type} with a link option was refused by the local cache"
+                !parsed
+                    .unit_class(Ok(test_source()), false, "x86_64-unknown-linux-gnu")
+                    .remote_missable()
             );
         }
+    }
+
+    #[test]
+    fn forwarded_options_cannot_hide_linker_selected_inputs() {
+        for option in [
+            "-Clink-args=-Llibs -lselected",
+            "-Clink-arg=-lselected",
+            "-Clink-arg=-Wl,-Llibs,-lselected",
+            "-Clink-arg=-Wl,--library-path=libs,--library=selected",
+            "-Clink-arg=-Wl,--as-needed,-l:libselected.a",
+            "-Clink-arg=-Wl,-plugin=compiler.so",
+            "-Clink-args=-Xlinker -Llibs",
+            "-Clink-arg=-Fframeworks",
+            "-Clink-arg=/defaultlib:selected.lib",
+            "-Clink-arg=-LIBPATH:libs",
+        ] {
+            let parse = |kind| {
+                ParsedRustcArgs::parse(&args(&[
+                    "--crate-name=demo",
+                    kind,
+                    "--emit=link",
+                    "--out-dir=out",
+                    option,
+                ]))
+                .unwrap()
+            };
+            assert!(
+                parse("--crate-type=cdylib").link_input_files().is_err(),
+                "{option}"
+            );
+            assert!(
+                parse("--crate-type=rlib")
+                    .link_input_files()
+                    .unwrap()
+                    .is_empty(),
+                "{option}"
+            );
+        }
+        let pinned = ParsedRustcArgs::parse(&args(&[
+            "--crate-name=demo",
+            "--crate-type=proc-macro",
+            "--emit=link",
+            "--out-dir=out",
+            "-Clink-args=-fuse-ld=mold -Wl,--as-needed",
+        ]))
+        .unwrap();
+        assert_eq!(
+            pinned.link_input_files().unwrap(),
+            [] as [std::path::PathBuf; 0]
+        );
     }
 
     #[test]
