@@ -2570,40 +2570,97 @@ fn verbatim_static_archive_replacement_and_removal_invalidate_local_cache() {
     check_static_archive(true);
 }
 
-#[allow(clippy::too_many_lines)]
+fn build_native_archive(native_dir: &Path, verbatim: bool, val: i32) {
+    let native_src = native_dir.join("native.rs");
+    std::fs::write(&native_src, include_str!("fixtures/cache-inputs/native.rs")).unwrap();
+    let mut compiler = std::process::Command::new("rustc");
+    compiler.env("STOW_TEST_NATIVE_VALUE", val.to_string());
+    if verbatim {
+        compiler.arg("-o").arg(native_dir.join("Catalog"));
+    } else {
+        compiler.arg("--out-dir").arg(native_dir);
+    }
+    let status = compiler
+        .args([
+            "--crate-name",
+            "stow_native",
+            "--crate-type",
+            "staticlib",
+            "--edition=2024",
+            native_src.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile staticlib");
+    assert!(status.success(), "rustc staticlib compilation failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn forwarded_library_search_does_not_restore_a_stale_cdylib() {
+    let scenario = Scenario::new();
+    let native = scenario.project_dir("native");
+    let project = scenario.project_dir("forwarded");
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        include_str!("fixtures/cache-inputs/forwarded.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/lib.rs"),
+        include_str!("fixtures/cache-inputs/forwarded.rs"),
+    )
+    .unwrap();
+    stow_setup_in(&project, scenario.cargo_home.path());
+    let flags = format!(
+        "-Clink-arg=-L{}\x1f-Clink-arg=-lstow_native",
+        native.display()
+    );
+    for value in [21, 38] {
+        build_native_archive(&native, false, value);
+        let (output, target) = scenario.build(
+            &project,
+            &["build", "--offline"],
+            &[("CARGO_ENCODED_RUSTFLAGS", &flags)],
+        );
+        let log = stderr_of(&output);
+        assert!(!logged(&log, SERVED_LOCALLY, "forwarded"), "{log}");
+        let lib_dir = target.join("debug");
+        let consumer = target.join("consumer");
+        let mut compiler = std::process::Command::new("rustc");
+        if cfg!(target_os = "linux") {
+            compiler.args(["-C", stow_types::rustc::MOLD_LINK_ARG]);
+        }
+        let status = compiler
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/cache-inputs/consumer.rs"),
+            )
+            .arg("-L")
+            .arg(&lib_dir)
+            .arg("-o")
+            .arg(&consumer)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let loader_path = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let status = std::process::Command::new(consumer)
+            .env(loader_path, &lib_dir)
+            .arg(value.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success(), "expected the newly linked value {value}");
+    }
+}
+
 fn check_static_archive(verbatim: bool) {
     let scenario = Scenario::new();
     let native_dir = scenario.project_dir("native_libs");
-    let native_src = native_dir.join("native.rs");
-
-    let build_native_archive = |val: i32| {
-        std::fs::write(
-            &native_src,
-            format!(
-                "#[unsafe(no_mangle)]\npub extern \"C\" fn stow_native_num() -> i32 {{ {val} }}\n"
-            ),
-        )
-        .unwrap();
-        let mut compiler = std::process::Command::new("rustc");
-        if verbatim {
-            compiler.arg("-o").arg(native_dir.join("Catalog"));
-        } else {
-            compiler.arg("--out-dir").arg(&native_dir);
-        }
-        let status = compiler
-            .args([
-                "--crate-name",
-                "stow_native",
-                "--crate-type",
-                "staticlib",
-                "--edition=2024",
-                native_src.to_str().unwrap(),
-            ])
-            .status()
-            .expect("compile staticlib");
-        assert!(status.success(), "rustc staticlib compilation failed");
-    };
-    build_native_archive(111);
+    build_native_archive(&native_dir, verbatim, 111);
 
     let project = scenario.project_dir("static_bundle_ws");
     std::fs::create_dir_all(project.join("bundled_dep/src")).unwrap();
@@ -2655,7 +2712,7 @@ fn check_static_archive(verbatim: bool) {
     assert_eq!(run_built_bin(&target2, "debug", "app"), "111");
 
     // Replace the static archive bytes with a new return value -> MUST MISS!
-    build_native_archive(222);
+    build_native_archive(&native_dir, verbatim, 222);
     let (run3, target3) = scenario.build(&project, &["build", "--offline"], &env);
     assert!(
         !logged(&stderr_of(&run3), SERVED_LOCALLY, "bundled_dep"),

@@ -799,25 +799,54 @@ fn replace_output<F>(
     Ok(file)
 }
 
-/// The destination is a candidate name from tempfile. A failed clone
-/// must never turn a name collision into a truncating copy.
+/// Clone a file to a new name, preserving its permissions. Returns the
+/// byte count when a filesystem requires a copy instead.
+///
+/// # Errors
+/// Fails if the destination is occupied or the file cannot be copied.
 pub fn clone_or_copy_new(
     source: &std::path::Path,
     staged: &std::path::Path,
 ) -> std::io::Result<Option<u64>> {
-    match reflink_copy::reflink(source, staged) {
-        Ok(()) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => copy_new(source, staged).map(Some),
-    }
+    clone_open_file(&std::fs::File::open(source)?, staged)
 }
 
-fn copy_new(source: &std::path::Path, staged: &std::path::Path) -> std::io::Result<u64> {
-    let mut input = std::fs::File::open(source)?;
+pub fn clone_open_file(
+    source: &std::fs::File,
+    staged: &std::path::Path,
+) -> std::io::Result<Option<u64>> {
+    // fclonefileat creates its own destination atomically. Windows and
+    // Linux can clone into an open file instead.
+    #[cfg(target_vendor = "apple")]
+    match reflink_copy::reflink_file_to_path(source, staged) {
+        Ok(()) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+        Err(_) => {}
+    }
+    stage_open_file(source, staged, reflink_copy::reflink_file)
+}
+
+fn stage_open_file(
+    mut input: &std::fs::File,
+    staged: &std::path::Path,
+    clone: impl FnOnce(&std::fs::File, &std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<Option<u64>> {
+    use std::io::Seek as _;
+
+    // A path-based failed clone can leave the name delete-pending on
+    // Windows. Keep the exclusive creation through the whole operation.
     let mut output = std::fs::File::create_new(staged)?;
     // make_in takes ownership only after its callback succeeds.
     let mut cleanup = tempfile::TempPath::try_from_path(staged)?;
-    let copied = std::io::copy(&mut input, &mut output)?;
+    let copied = if clone(input, &output).is_ok() {
+        None
+    } else {
+        // The failed operation may already have extended the file.
+        output.set_len(0)?;
+        output.rewind()?;
+        input.rewind()?;
+        Some(std::io::copy(&mut input, &mut output)?)
+    };
     output.set_permissions(input.metadata()?.permissions())?;
     cleanup.disable_cleanup(true);
     Ok(copied)
@@ -1071,6 +1100,27 @@ pub mod tests {
     use crate::artifact_cache::CachedArtifactBundle;
     use crate::rustc_args::ParsedRustcArgs;
 
+    fn failed_clone(source: &Path, staged: &Path) -> std::io::Result<Option<u64>> {
+        use std::io::{Seek as _, Write as _};
+        let mut observer = None;
+        let copied = super::stage_open_file(
+            &std::fs::File::open(source)?,
+            staged,
+            |mut input, mut output| {
+                // A failed clone is free to change the length and cursor. The
+                // copy must repair the same file, even with another open handle.
+                observer = Some(std::fs::File::open(staged)?);
+                input.seek(std::io::SeekFrom::End(0))?;
+                output.write_all(b"partial clone longer than the completed input")?;
+                Err(std::io::ErrorKind::Unsupported.into())
+            },
+        )?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut observer.unwrap(), &mut bytes)?;
+        assert_eq!(bytes, std::fs::read(source)?);
+        Ok(copied)
+    }
+
     #[test]
     fn staging_never_overwrites_an_occupied_candidate() {
         let dir = tempfile::tempdir().unwrap();
@@ -1080,13 +1130,13 @@ pub mod tests {
         std::fs::write(&occupied, b"first").unwrap();
         for error in [
             super::clone_or_copy_new(&source, &occupied).unwrap_err(),
-            super::copy_new(&source, &occupied).unwrap_err(),
+            failed_clone(&source, &occupied).unwrap_err(),
         ] {
             assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         }
         assert_eq!(std::fs::read(&occupied).unwrap(), b"first");
         let fresh = dir.path().join("fresh");
-        assert_eq!(super::copy_new(&source, &fresh).unwrap(), 6);
+        assert_eq!(failed_clone(&source, &fresh).unwrap(), Some(6));
         assert_eq!(std::fs::read(&fresh).unwrap(), b"second");
     }
 
@@ -1097,12 +1147,12 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staged = dir.path().join("staged");
         // A directory opens for reading but cannot supply file contents.
-        assert!(super::copy_new(dir.path(), &staged).is_err());
+        assert!(failed_clone(dir.path(), &staged).is_err());
         assert!(!staged.exists());
         let executable = dir.path().join("executable");
         std::fs::write(&executable, b"build script").unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o751)).unwrap();
-        super::copy_new(&executable, &staged).unwrap();
+        failed_clone(&executable, &staged).unwrap();
         assert_eq!(
             staged.metadata().unwrap().permissions(),
             executable.metadata().unwrap().permissions()

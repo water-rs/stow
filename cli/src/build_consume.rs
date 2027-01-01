@@ -19,6 +19,7 @@ use crate::state_db::StateDb;
 
 pub use crate::daemon::wrapper::ServedOutput as ArtifactNotifications;
 pub use crate::index::IndexSlice;
+pub use crate::inject::clone_or_copy_new;
 
 /// The `--json=…artifacts…` notification lines a served unit owes cargo.
 ///
@@ -478,13 +479,13 @@ pub fn relocatable_env_paths(dep_info: &str, out_dir: &Path, cwd: Option<&Path>)
         let Ok(source) = std::fs::read_to_string(path) else {
             return false;
         };
-        if !source.contains('!') {
+        if !source.contains(['!', '#']) {
             continue;
         }
         let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
             return false;
         };
-        if !check_path_uses(tokens, &mut paths) {
+        if !check_path_uses(tokens, &mut paths, false) {
             return false;
         }
     }
@@ -494,7 +495,9 @@ pub fn relocatable_env_paths(dep_info: &str, out_dir: &Path, cwd: Option<&Path>)
 fn check_path_uses(
     tokens: proc_macro2::TokenStream,
     paths: &mut std::collections::BTreeMap<String, bool>,
+    macro_tokens: bool,
 ) -> bool {
+    use proc_macro2::Delimiter;
     use proc_macro2::TokenTree::{Group, Ident, Literal, Punct};
     let tokens: Vec<_> = tokens.into_iter().collect();
     for (i, token) in tokens.iter().enumerate() {
@@ -503,7 +506,8 @@ fn check_path_uses(
                 return false;
             }
             Group(group) => {
-                if let [.., Ident(name), Punct(bang)] = &tokens[..i]
+                let prefix = &tokens[..i];
+                if let [.., Ident(name), Punct(bang)] = prefix
                     && bang.as_char() == '!'
                     && (*name == "include" || *name == "include_bytes" || *name == "include_str")
                     && let Some(key) = include_env_name(group.stream())
@@ -512,14 +516,27 @@ fn check_path_uses(
                     *used = true;
                     continue;
                 }
-                if let [.., Ident(name), Punct(bang)] = &tokens[..i]
+                if let [.., Ident(name), Punct(bang)] = prefix
                     && bang.as_char() == '!'
                     && (*name == "env" || *name == "option_env")
                     && !known_env_name_or_disjoint_prefix(group.stream(), paths)
                 {
                     return false;
                 }
-                if !check_path_uses(group.stream(), paths) {
+                // A call like std::env::var("OUT_DIR") passes the name as
+                // data. Within a macro, even call-shaped tokens can instead
+                // be matched and forwarded to env! by the expansion.
+                let quoted = macro_tokens
+                    || matches!(prefix, [.., Punct(p)] if matches!(p.as_char(), '!' | '#' | '$'))
+                    || matches!(prefix, [.., Punct(bang), Ident(_)] if bang.as_char() == '!');
+                if !quoted
+                    && group.delimiter() == Delimiter::Parenthesis
+                    && matches!(prefix, [.., Ident(_)])
+                    && single_literal_argument(group.stream())
+                {
+                    continue;
+                }
+                if !check_path_uses(group.stream(), paths, quoted) {
                     return false;
                 }
             }
@@ -527,6 +544,19 @@ fn check_path_uses(
         }
     }
     true
+}
+
+fn single_literal_argument(args: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree::{Literal, Punct};
+    let mut args = args.into_iter();
+    let Some(Literal(_)) = args.next() else {
+        return false;
+    };
+    match args.next() {
+        None => true,
+        Some(Punct(comma)) => comma.as_char() == ',' && args.next().is_none(),
+        _ => false,
+    }
 }
 
 // A macro can compute an unrelated name, e.g. a Cargo binary lookup.
