@@ -213,6 +213,28 @@ pub struct LocalBuildArtifact {
 }
 
 impl LocalBuildArtifact {
+    pub(crate) fn retain_original_archive(
+        &mut self,
+        archive: &std::sync::Arc<crate::inject::debug_files::FreshArchive>,
+    ) -> stow_types::error::Result<()> {
+        let output = self
+            .outputs
+            .iter_mut()
+            .find(|o| o.media_type == archive.media_type && o.source == archive.source)
+            .ok_or_else(|| {
+                stow_types::stow_error!("missing projected archive {}", archive.source.display())
+            })?;
+        if output.sha256 != archive.installed {
+            return Err(stow_types::stow_error!(
+                "archive changed after debug projection: {}",
+                archive.source.display()
+            ));
+        }
+        output.sha256.clone_from(&archive.digest);
+        output.projection = Some(archive.clone());
+        Ok(())
+    }
+
     /// The instance digest of this compile — the same
     /// [`outputs_instance_digest`] a cache entry's recorded outputs answer
     /// with, so a dependent's binding compares like for like.
@@ -3039,8 +3061,12 @@ pub async fn record_materialized_local_build_outputs(
                 )
             })?;
         let alias = output.source.with_file_name(spec.file_name);
-        paths.push((output.source.clone(), output.sha256.as_str()));
-        paths.push((alias, output.sha256.as_str()));
+        let digest = output
+            .projection
+            .as_ref()
+            .map_or(output.sha256.as_str(), |archive| archive.installed.as_str());
+        paths.push((output.source.clone(), digest));
+        paths.push((alias, digest));
     }
     record_materialized_outputs(
         &connection,
@@ -3798,6 +3824,7 @@ fn write_bundle_entry_blocking(
 /// One rustc output file captured into a local cache entry.
 #[derive(Debug, Clone)]
 pub struct LocalBuildOutput {
+    projection: Option<std::sync::Arc<crate::inject::debug_files::FreshArchive>>,
     /// Where the passthrough build wrote the artifact.
     pub(crate) source: PathBuf,
     /// The file name inside the entry's `files/` dir — the stable-name form
@@ -3849,6 +3876,7 @@ pub fn local_build_output_specs(
     let mut outputs = Vec::new();
     if parsed.emits_link() && parsed.produces_rlib() {
         outputs.push(LocalBuildOutput {
+            projection: None,
             source: parsed.output_rlib_path().ok_or_else(|| {
                 stow_types::stow_error!(
                     "rlib output path unavailable for crate {}",
@@ -3868,6 +3896,7 @@ pub fn local_build_output_specs(
     }
     if parsed.emit.contains("metadata") {
         outputs.push(LocalBuildOutput {
+            projection: None,
             source: parsed.output_rmeta_path().ok_or_else(|| {
                 stow_types::stow_error!(
                     "rmeta output path unavailable for crate {}",
@@ -3916,6 +3945,7 @@ pub fn local_build_output_specs(
                 })?,
         )?;
         outputs.push(LocalBuildOutput {
+            projection: None,
             source,
             file_name,
             media_type: match crate::parsed_artifact_kind(parsed)? {
@@ -3965,6 +3995,7 @@ fn cdylib_output_spec(
             })?,
     )?;
     Ok(LocalBuildOutput {
+        projection: None,
         source,
         file_name,
         media_type: STOW_CDYLIB_MEDIA_TYPE,
@@ -3999,6 +4030,7 @@ fn staticlib_output_spec(
             })?,
     )?;
     Ok(LocalBuildOutput {
+        projection: None,
         source,
         file_name,
         media_type: STOW_STATICLIB_MEDIA_TYPE,
@@ -4083,12 +4115,17 @@ fn write_local_build_entry_blocking(
     let mut size_bytes = 0u64;
     for output in outputs {
         let dest = files_dir.join(&output.file_name);
-        crate::inject::clone_or_copy_new(&output.source, &dest).wrap_err_with(|| {
-            format!(
-                "materialize {} into local cache entry",
-                output.source.display()
-            )
-        })?;
+        if let Some(archive) = &output.projection {
+            use std::io::Write as _;
+            std::fs::File::create_new(&dest)?.write_all(&archive.original)?;
+        } else {
+            crate::inject::clone_or_copy_new(&output.source, &dest).wrap_err_with(|| {
+                format!(
+                    "materialize {} into local cache entry",
+                    output.source.display()
+                )
+            })?;
+        }
         // The build path can change between compile finish and this copy.
         let len = verify_staged_output(&dest, &output.sha256)?;
         size_bytes = size_bytes.saturating_add(len);
@@ -8663,6 +8700,126 @@ pub mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fresh_unpacked_rlib_records_local_paths_but_stores_the_original() {
+        use crate::inject::debug_files::{
+            fresh,
+            tests::{compile_mixed, host},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("deps");
+        let target = host();
+        compile_mixed(&out);
+        let mut parsed = local_build_parsed("unpacked", "0d8f40d8d8f7201c", out.clone(), &["link"]);
+        parsed.crate_types.push("staticlib".into());
+        parsed.target = Some(target.clone());
+        parsed.debuginfo = Some("1".into());
+        parsed
+            .extra_codegen
+            .push("-C split-debuginfo=unpacked".into());
+        let path = parsed.output_rlib_path().unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let stable = "0123456789abcdef";
+        let expected = local_build_artifact(&parsed, stable).instance();
+        let [capture, native]: [_; 2] = fresh(&parsed, &target).await.unwrap().try_into().unwrap();
+        assert_eq!(
+            native.source,
+            parsed.output_staticlib_path(&target).unwrap().unwrap()
+        );
+        assert_ne!(native.digest, native.installed);
+        let installed = std::fs::read(&path).unwrap();
+        assert_ne!(original, installed);
+        assert_eq!(original, capture.original);
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(&installed)),
+            capture.installed
+        );
+        let mut build = local_build_artifact(&parsed, stable);
+        build.target.clone_from(&target);
+        build.retain_original_archive(&capture).unwrap();
+        build.retain_original_archive(&native).unwrap();
+        assert_eq!(build.instance(), expected);
+
+        let config = test_config(root.path());
+        let _lease = prepare_local_cache(&config, &build.rustc_version)
+            .await
+            .unwrap();
+        let stored = super::store_local_build_outputs(&config, &parsed, &build, &target)
+            .await
+            .unwrap()
+            .unwrap();
+        let entry = config
+            .tier_version_dir(CacheTier::LocalCratesIo, &build.rustc_version)
+            .join(super::validated_entry_relative_dir(&target, stored.entry_key.as_str()).unwrap());
+        let suffix = build.alias_extra_filename();
+        crate::inject::materialize_local_build_stable_aliases(
+            &parsed,
+            &build.identity,
+            &suffix,
+            &target,
+            &config.exec_write_gate,
+        )
+        .await
+        .unwrap();
+        super::record_materialized_local_build_outputs(&config, &parsed, &build, &target)
+            .await
+            .unwrap();
+        let pool = config.state_db_pool().await.unwrap();
+        for (archive, ext) in [(&capture, "rlib"), (&native, "a")] {
+            let cached = build
+                .outputs
+                .iter()
+                .find(|o| o.source == archive.source)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(entry.join("files").join(&cached.file_name)).unwrap(),
+                archive.original
+            );
+            for file in [
+                archive.source.clone(),
+                out.join(format!("libunpacked{suffix}.{ext}")),
+            ] {
+                assert_eq!(
+                    hex::encode(sha2::Sha256::digest(std::fs::read(&file).unwrap())),
+                    archive.installed
+                );
+                let row: (String, String) = sqlx::query_as(
+                    "SELECT instance, file_id FROM materialized_outputs WHERE output_path = ?",
+                )
+                .bind(file.to_str().unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(row, (expected.clone(), archive.installed.clone()));
+            }
+        }
+        std::fs::write(&path, original).unwrap();
+        assert!(
+            local_build_artifact(&parsed, stable)
+                .retain_original_archive(&capture)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_incremental_or_binary_compile_needs_no_archive() {
+        use crate::inject::debug_files::{fresh, tests::host};
+        let target = host();
+        let mut parsed =
+            local_build_parsed("unpacked", "0d8f40d8d8f7201c", "deps".into(), &["link"]);
+        parsed.debuginfo = Some("1".into());
+        parsed
+            .extra_codegen
+            .push("-C split-debuginfo=unpacked".into());
+        parsed.extra_codegen.push("-C incremental=build".into());
+        assert!(fresh(&parsed, &target).await.unwrap().is_empty());
+        parsed.extra_codegen.pop();
+        parsed.crate_types = vec!["bin".into()];
+        assert!(fresh(&parsed, &target).await.unwrap().is_empty());
+    }
+
     #[test]
     fn store_local_build_outputs_stores_and_serves_entry() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -8831,6 +8988,7 @@ pub mod tests {
         std::fs::write(&source, b"local-rlib-bytes").expect("write build output");
 
         let outputs = vec![super::LocalBuildOutput {
+            projection: None,
             source: source.clone(),
             file_name: "libdemo-def.rlib".to_owned(),
             media_type: super::STOW_RLIB_MEDIA_TYPE,

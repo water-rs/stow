@@ -11,6 +11,12 @@ use crate::session_env::SessionEnv;
 
 pub use stow_types::rustc::ParsedRustcArgs;
 
+pub fn is_16_lower_hex(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 pub const STOW_PUBLIC_CACHE_RUSTC_VERSION_ENV: &str = "STOW_PUBLIC_CACHE_RUSTC_VERSION";
 pub const STOW_PUBLIC_CACHE_TARGET_ENV: &str = "STOW_PUBLIC_CACHE_TARGET";
 

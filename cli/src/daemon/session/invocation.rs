@@ -292,6 +292,19 @@ impl VerifiedInvocation {
         })
     }
 
+    /// An unpacked image or incremental object has no portable archive
+    /// whose DWARF we can rebase. Leave its paths to rustc. Only remove
+    /// mappings the daemon added, preserving the user's flags and the
+    /// closure search paths even when they use the same spelling.
+    pub(super) fn keep_local_paths(&mut self, original: usize) {
+        let added = self.args.split_off(original);
+        self.args.extend(
+            added
+                .into_iter()
+                .filter(|arg| !arg.as_encoded_bytes().starts_with(b"--remap-path-prefix=")),
+        );
+    }
+
     /// Complete command arguments including the workspace driver prefix.
     pub(super) fn args(&self) -> &[OsString] {
         &self.args

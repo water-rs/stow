@@ -24,6 +24,12 @@ fn fixture(root: &Path, version: u8, provenance: ArtifactProvenance) -> CachedAr
         ));
     }
     compile(&build, 1, &flags);
+    let bundle = cached_rlib(root, &build, provenance);
+    fs::remove_dir_all(build).unwrap();
+    bundle
+}
+
+fn cached_rlib(root: &Path, build: &Path, provenance: ArtifactProvenance) -> CachedArtifactBundle {
     let mut bundle = semantic_test_bundle(root.join("cache"), root, LIB);
     let bytes = fs::read(build.join(LIB)).unwrap();
     bundle.compile_key = "0d8f40d8d8f7201c".repeat(4);
@@ -38,7 +44,6 @@ fn fixture(root: &Path, version: u8, provenance: ArtifactProvenance) -> CachedAr
     let path = bundle.output_source_path(&bundle.outputs[0]);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
-    fs::remove_dir_all(build).unwrap();
     bundle
 }
 
@@ -182,6 +187,152 @@ async fn closure_aliases_share_a_relocated_copy_and_repair_changed_sidecars() {
             fs::write(sidecar, b"changed").unwrap();
         }
     }
+}
+
+fn mixed_bundle(root: &Path) -> CachedArtifactBundle {
+    use stow_types::bundle::STOW_STATICLIB_MEDIA_TYPE;
+    let build = root.join("native");
+    super::super::tests::compile_mixed(&build);
+    let mut bundle = cached_rlib(root, &build, ArtifactProvenance::Remote);
+    let name = LIB.replace(".rlib", ".a");
+    let original = fs::read(build.join(&name)).unwrap();
+    let digest = hex::encode(Sha256::digest(&original));
+    let file = stow_types::bundle::ArtifactBundleFile {
+        file_name: name,
+        media_type: STOW_STATICLIB_MEDIA_TYPE.to_owned(),
+        sha256: digest,
+    };
+    let source = bundle.output_source_path(&file);
+    fs::write(&source, &original).unwrap();
+    bundle.outputs.push(file);
+    bundle
+        .crate_types
+        .push(stow_types::artifact::RustCrateType::Staticlib);
+    fs::remove_dir_all(&build).unwrap();
+    bundle
+}
+
+fn verify_static(out: &Path, bytes: &[u8], original: &[u8]) {
+    verify(out, bytes, original);
+    let files = super::static_units(bytes).unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files, super::static_units(original).unwrap());
+    let archive = ArchiveFile::parse(bytes).unwrap();
+    for (name, data) in files {
+        let path = out.join(name);
+        assert_eq!(fs::read(&path).unwrap(), data);
+        let object = name.replace(".rcgu.dwo", ".rcgu.o");
+        let member = archive
+            .members()
+            .map(Result::unwrap)
+            .find(|m| m.name() == object.as_bytes())
+            .unwrap();
+        let file = object::File::parse(member.data(bytes).unwrap()).unwrap();
+        let (_, offset) = super::unit(&file, false).unwrap();
+        let strings = file.section_by_name(".debug_str").unwrap().data().unwrap();
+        assert_eq!(
+            std::ffi::CStr::from_bytes_with_nul(&strings[offset..])
+                .unwrap()
+                .to_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn split_dwarf_in_a_mixed_static_library_uses_private_verified_companions() {
+    let root = tempfile::tempdir().unwrap();
+    let bundle = mixed_bundle(root.path());
+    let file = &bundle.outputs[1];
+    let digest = &file.sha256;
+    let source = bundle.output_source_path(file);
+    let original = fs::read(&source).unwrap();
+    let out = root.path().join("deps");
+    let mut parsed = semantic_test_parsed_args(&out);
+    parsed.crate_name.clone_from(&bundle.crate_name);
+    parsed.crate_types.push("staticlib".to_owned());
+    parsed.target = Some(bundle.target.clone());
+    parsed.extra_filename = "-1122334455667788".to_owned();
+    parsed.debuginfo = Some("1".to_owned());
+    parsed
+        .extra_codegen
+        .push("-C split-debuginfo=unpacked".to_owned());
+    parsed.emit = bundle.emit.iter().cloned().collect();
+    let native = parsed
+        .output_staticlib_path(&bundle.target)
+        .unwrap()
+        .unwrap();
+    inject::write_artifacts(&parsed, &bundle, &bundle.target)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&native).unwrap(), original);
+    let private = out.join(format!(".stow-dwo-{digest}"));
+    assert!(!private.exists());
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &private).unwrap();
+    let gate = crate::wrapper_shim::ExecWriteGate::default();
+    let serve = || {
+        inject::write_artifacts_with_tracked_files_gated(
+            &parsed,
+            &bundle,
+            &bundle.target,
+            None,
+            &gate,
+        )
+    };
+    assert!(serve().await.is_err());
+    assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+    fs::remove_file(&private).unwrap();
+    let receipt = serve().await.unwrap();
+    assert_eq!(receipt.paths.len(), 4);
+    for (path, installed) in receipt.paths {
+        if path.extension().unwrap() == "a" {
+            let bytes = fs::read(path).unwrap();
+            assert_ne!(*digest, installed);
+            assert_eq!(installed, hex::encode(Sha256::digest(&bytes)));
+            verify_static(&private, &bytes, &original);
+        }
+    }
+    let alias = root
+        .path()
+        .join("debug/build/consumer/0123456789abcdef/out");
+    let copies = inject::closure::ClosureCopies::default();
+    let receipt = inject::materialize_original_outputs_gated(&alias, &bundle, Some(&copies), &gate)
+        .await
+        .unwrap();
+    let copy = receipt
+        .paths
+        .iter()
+        .find(|(p, _)| p.extension().unwrap() == "a")
+        .unwrap()
+        .0
+        .canonicalize()
+        .unwrap();
+    verify_static(
+        &copy.parent().unwrap().join(private.file_name().unwrap()),
+        &fs::read(copy).unwrap(),
+        &original,
+    );
+    assert_eq!(fs::read(source).unwrap(), original);
+
+    let (_, _, name) = split_pair(&original);
+    let pos = original
+        .windows(name.len())
+        .position(|s| s == name.as_bytes())
+        .unwrap();
+    let last = pos + name.len() - 1;
+    let mut invalid = original;
+    // Hide one .dwo from the archive directory while retaining the other
+    // pair and both skeletons. A plain .rcgu.o need not have a companion.
+    invalid[last] = b'x';
+    let error = super::static_units(&invalid).unwrap_err();
+    assert!(error.to_string().contains("missing static debug unit for"));
+    invalid[last] = b'o';
+    invalid[pos] ^= 1;
+    assert!(super::static_units(&invalid).is_err());
+    invalid[pos] = b'/';
+    assert!(super::static_units(&invalid).is_err());
 }
 
 #[test]

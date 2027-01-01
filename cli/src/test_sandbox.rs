@@ -25,6 +25,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
+use crate::rustc_args::is_16_lower_hex;
 use clap::ValueEnum;
 #[cfg(windows)]
 use heel::SecurityConfig;
@@ -243,12 +244,6 @@ fn looks_like_cargo_test_binary(exe: &Path) -> bool {
 fn is_hashed_cargo_artifact_stem(stem: &str) -> bool {
     stem.rsplit_once('-')
         .is_some_and(|(_, hash)| is_16_lower_hex(hash))
-}
-
-fn is_16_lower_hex(s: &str) -> bool {
-    s.len() == 16
-        && s.bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Execute `stow test-runner <executable> [args...]` (invoked via

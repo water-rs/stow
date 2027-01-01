@@ -1,6 +1,6 @@
 #[cfg(unix)]
 pub mod closure;
-mod debug_files;
+pub mod debug_files;
 
 use std::collections::BTreeSet;
 use stow_types::bundle::ArtifactBundleFile;
@@ -9,6 +9,26 @@ use stow_types::public_cache::{StableUnitIdentity, stable_c_metadata_for_compile
 
 use crate::artifact_cache::CachedArtifactBundle;
 use crate::rustc_args::ParsedRustcArgs;
+
+fn create_plain_directory(
+    directory: &std::path::Path,
+    purpose: &str,
+) -> stow_types::error::Result<()> {
+    match std::fs::create_dir(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !std::fs::symlink_metadata(directory)?.is_dir() {
+                return Err(stow_types::stow_error!(
+                    "invalid {purpose} directory {}",
+                    directory.display()
+                ));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    Ok(())
+}
 
 // A semantic hit can carry a linked library for a metadata-only request.
 // Select the same files for Cargo, stable aliases and the dependency catalog.
@@ -138,8 +158,11 @@ async fn write_outputs(
         if stable != destinations[0] {
             destinations.push(stable);
         }
-        let projected = if file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
-            && parsed.can_restore_debug_files(host)
+        let projected = if parsed.can_restore_debug_files(host)
+            && (file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
+                || (consumer
+                    && bundle.target.contains("-linux-")
+                    && file.media_type == stow_types::bundle::STOW_STATICLIB_MEDIA_TYPE))
         {
             debug_files::restore(parsed, bundle, file, &destinations, consumer).await?
         } else {

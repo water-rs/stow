@@ -894,7 +894,11 @@ impl<O: Origin> Session<O> {
             return Decision::Compile(Box::new(PostCompile::raw()));
         }
         let target = crate::compile_target(&parsed, &self.env_cache, &invocation_env);
-        if matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_)) {
+        if matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_))
+            || (crate::inject::debug_files::linux_unpacked(&parsed, target)
+                && parsed.can_restore_debug_files(target)
+                && !crate::inject::debug_files::projectable(&parsed, target))
+        {
             record_local_build_mark(&parsed, target, self.ctx.local_marks.as_deref());
             return Decision::Compile(Box::new(PostCompile::raw()));
         }
@@ -921,6 +925,7 @@ impl<O: Origin> Session<O> {
                 owes_miss: true,
                 local_store_mode: crate::LocalStoreMode::KeepExisting,
                 discovered: None,
+                fresh_archives: Vec::new(),
             }));
         }
         // Every lookup the decision makes reads the `--extern`
@@ -1018,15 +1023,23 @@ impl<O: Origin> Handler for Session<O> {
         pending.discovered = None;
     }
 
-    async fn before_compile_receipt(self: &Arc<Self>, pending: &Self::Pending, success: bool) {
-        if !success {
-            return;
+    async fn before_compile_receipt(
+        self: &Arc<Self>,
+        pending: &mut Self::Pending,
+        success: bool,
+    ) -> std::result::Result<(), String> {
+        if success && let Some(parsed) = pending.parsed.as_ref() {
+            self.wrap_build_script_if_eligible(parsed, &pending.env)
+                .await;
+            // Cargo may start the final link as soon as the wrapper exits.
+            pending.fresh_archives =
+                crate::inject::debug_files::fresh(parsed, self.env_cache.toolchain.host_target())
+                    .await
+                    .map_err(|e| {
+                        format!("restore fresh debug output for {}: {e}", parsed.crate_name)
+                    })?;
         }
-        let Some(parsed) = pending.parsed.as_ref() else {
-            return;
-        };
-        self.wrap_build_script_if_eligible(parsed, &pending.env)
-            .await;
+        Ok(())
     }
 
     fn output_roots(self: &Arc<Self>) -> Option<&crate::daemon::session::invocation::OutputRoots> {
@@ -1523,6 +1536,85 @@ mod tests {
             .map(OsString::from),
         );
         unit
+    }
+
+    #[tokio::test]
+    async fn only_portable_unpacked_rlibs_get_the_compiler_output_mapping() {
+        use crate::daemon::wrapper::{Answer, Plan, Request};
+
+        let sessions = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut built = facts(root.path(), None).await;
+        let flag = "--cfg=from_session";
+        built.build.rustc_extra_args.push(flag.into());
+        let session = Session::open(
+            SessionId::mint(),
+            built,
+            &CacheDirHandles::default(),
+            sessions.path(),
+        )
+        .await
+        .unwrap();
+        let out = Path::new("deps");
+        let env = InvocationEnv::in_dir(root.path());
+        for (kind, incremental, named) in [
+            ("lib", false, true),
+            ("lib", false, false),
+            ("lib", true, true),
+            ("bin", false, true),
+        ] {
+            let mut args = uncovered_unit_hashed(out, "0123456789abcdef");
+            if !named {
+                let i = args
+                    .iter()
+                    .position(|a| a == "extra-filename=-0123456789abcdef")
+                    .unwrap();
+                args.drain(i - 1..=i);
+            }
+            let target = args.iter_mut().find(|arg| *arg == HOST_TARGET).unwrap();
+            *target = "x86_64-unknown-linux-gnu".into();
+            let ty = args.iter_mut().find(|arg| *arg == "lib").unwrap();
+            *ty = kind.into();
+            args.extend(
+                [
+                    "-Cdebuginfo=1",
+                    "-Csplit-debuginfo=unpacked",
+                    "--remap-path-prefix=/checkout=/src",
+                ]
+                .map(OsString::from),
+            );
+            if incremental {
+                args.push("-Cincremental=incremental".into());
+            }
+            let request = Plan::new(
+                session.env_cache.toolchain.rustc().as_os_str(),
+                &args,
+                env.clone(),
+            );
+            let answer = handler::answer_and_book(
+                &session,
+                session.in_flight(),
+                session.reports(),
+                &mut None,
+                Request::Plan(request),
+            )
+            .await;
+            let Answer::Compile(command) = answer else {
+                panic!("expected a fresh compile, got {answer:?}");
+            };
+            let actual = command.args().unwrap();
+            assert!(actual.starts_with(&args));
+            assert!(actual.contains(&OsString::from(flag)));
+            let parsed = classify_invocation(&actual, Some(root.path()), &env).unwrap();
+            assert_eq!(parsed.out_dir, Some(root.path().join(out)));
+            let portable = kind == "lib" && !incremental && named;
+            assert_eq!(
+                actual.contains(&stow_types::rustc::compiler_output_remap(out)),
+                portable
+            );
+            assert_eq!(!parsed.virtual_path_remaps.is_empty(), portable);
+        }
+        session.end().await.unwrap();
     }
 
     /// A session with no cache policy still records the crates it
