@@ -605,7 +605,7 @@ async fn serve_consumed_artifact(
         .await?;
         send_message(Message::Conflict(Box::new(conflict))).await?;
         return Err(stow_types::stow_error!(
-            "unshareable dependency {}: generated input differs",
+            "unshareable dependency {}: build-script file differs",
             original_parsed.crate_name
         ));
     }

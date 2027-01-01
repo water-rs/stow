@@ -1,4 +1,4 @@
-//! A consumer cannot use a signed library whose generated inputs differ.
+//! A consumer cannot use a signed library whose script inputs differ.
 //! Collect the conflicting file twice, in fresh build directories. Only
 //! the publisher can bind these files to a signed, pinned dependency.
 
@@ -7,7 +7,7 @@ use std::fs::File;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use stow_cli::build_consume::{ConsumeConfig, GeneratedDifference};
+use stow_cli::build_consume::{BuildScriptMismatch, ConsumeConfig};
 use stow_types::api::BuildTaskPayload;
 use stow_types::artifact::{ArtifactKind, OutDirFile};
 use stow_types::build_failure::CompilationInputs;
@@ -29,6 +29,44 @@ const REPLAY: &str = "replayed";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Difference {
+    identity: String,
+    signed: String,
+    observed: String,
+}
+
+impl Difference {
+    fn select(
+        input: &BuildScriptMismatch<'_>,
+        out: Option<&Path>,
+        name: &str,
+    ) -> Result<(Self, crate::stage::WitnessSource)> {
+        let [signed, observed] = input
+            .signed
+            .zip(input.observed.inputs.as_ref())
+            .and_then(|(left, right)| validate::witness(left, right))
+            .ok_or_else(|| {
+                stow_error!(
+                    "unshareable dependency {name}: build-script input {}[{}] differs",
+                    input.field,
+                    input.index
+                )
+            })?;
+        let source = crate::stage::WitnessSource::locate(observed, out, &input.observed.archives)
+            .ok_or_else(|| stow_error!("missing source for dependency conflict"))?;
+        Ok((
+            Self {
+                identity: signed.identity(),
+                signed: signed.digest().to_owned(),
+                observed: observed.digest().to_owned(),
+            },
+            source,
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Capture {
     target: String,
     kind: ArtifactKind,
@@ -37,7 +75,7 @@ pub struct Capture {
     version: String,
     c_metadata: String,
     emit: Vec<String>,
-    difference: GeneratedDifference,
+    difference: Difference,
 }
 
 impl Capture {
@@ -46,20 +84,15 @@ impl Capture {
         rewritten: &ParsedRustcArgs,
         unit: &StableUnitIdentity,
         target: &str,
-        difference: GeneratedDifference,
+        input: BuildScriptMismatch<'_>,
         capture: &Path,
     ) -> Result<Self> {
-        let out_dir = parsed
-            .build_script_out_dir
-            .clone()
-            .ok_or_else(|| stow_error!("generated conflict without OUT_DIR"))?;
-        let source = difference.generated.clone();
-        let dest = capture.join(&unit.compile_key);
-        smol::unblock(move || -> Result<()> {
-            copy_from_handle(&mut open_generated(&out_dir, &source)?, &dest)?;
-            Ok(())
-        })
-        .await?;
+        let (difference, source) = Difference::select(
+            &input,
+            parsed.build_script_out_dir.as_deref(),
+            &parsed.crate_name,
+        )?;
+        source.copy_to(capture.join(&unit.compile_key)).await?;
         Ok(Self {
             target: target.to_owned(),
             kind: stow_types::public_cache::parsed_artifact_kind(parsed)?,
@@ -121,7 +154,7 @@ impl Witness {
                     &dir,
                     &OutDirFile {
                         relative_path: key.clone(),
-                        sha256: capture.difference.generated.sha256.clone(),
+                        sha256: capture.difference.observed.clone(),
                     },
                 )?;
                 if files.insert(key, (capture, digest, file)).is_some() {
@@ -194,9 +227,9 @@ fn read(dir: &Path) -> Result<Option<Report>> {
     }
     let report: Report =
         serde_json::from_reader(std::io::BufReader::new(open_regular_nofollow(&path)?))?;
-    let generated = &report.capture.difference.generated;
+    let digest = &report.capture.difference.observed;
     for path in [ORIGINAL, REPLAY] {
-        open_verified_nofollow(&dir.join(path), &generated.sha256)?;
+        open_verified_nofollow(&dir.join(path), digest)?;
     }
     Ok(Some(report))
 }
@@ -241,20 +274,17 @@ impl Report {
         compiler: &str,
         input: &stow_types::bundle::ArtifactBlobConfig,
     ) -> Result<GeneratedConflict> {
-        let GeneratedDifference { signed, generated } = self.capture.difference;
+        let difference = self.capture.difference;
+        let signed = validate::signed_input(input.native.as_ref(), &difference.identity)?;
         if self.inputs.task != *task
             || self.compiler != compiler
             || input.compile_key != self.capture.compile_key
             || input.target.as_str() != self.capture.target
-            || signed.relative_path != generated.relative_path
-            || signed.sha256 == generated.sha256
-            || !input
-                .native
-                .as_ref()
-                .is_some_and(|n| n.out_dir_files.contains(&signed))
+            || signed.digest() != difference.signed
+            || signed.digest() == difference.observed
         {
             return Err(stow_error!(
-                "unverified generated input for signed dependency"
+                "unverified build-script input for signed dependency"
             ));
         }
         GeneratedConflict::from_observation(
@@ -262,10 +292,10 @@ impl Report {
             compiler,
             self.invocation,
             validate::bindings(std::slice::from_ref(input)),
-            Some(validate::Witness::Generated(&signed).identity()),
+            Some(signed.identity()),
             Observation::Dependency {
                 bundle_digest: self.bundle_digest,
-                file_sha256: [signed.sha256, generated.sha256],
+                file_sha256: [difference.signed, difference.observed],
             },
         )
     }
@@ -340,9 +370,10 @@ pub mod tests {
             c_metadata: row.c_metadata.to_string(),
             kind: row.artifact_kind,
             emit: row.emit,
-            difference: GeneratedDifference {
-                signed: file(b"original"),
-                generated: file(b"current"),
+            difference: Difference {
+                identity: validate::Witness::Generated(&file(b"original")).identity(),
+                signed: file(b"original").sha256,
+                observed: file(b"current").sha256,
             },
         }
     }
@@ -350,8 +381,12 @@ pub mod tests {
     fn witness(content: &[u8]) -> Witness {
         let directory = tempfile::tempdir().unwrap();
         let mut candidate = capture();
-        candidate.difference.generated = file(content);
+        candidate.difference.observed = file(content).sha256;
         fs::write(directory.path().join(&candidate.compile_key), content).unwrap();
+        bind(candidate, directory.path())
+    }
+
+    fn bind(candidate: Capture, directory: &Path) -> Witness {
         let staged = StagedBundles::from([(
             (candidate.target.clone(), candidate.compile_key.clone()),
             itoa_row().bundle_digest,
@@ -362,13 +397,148 @@ pub mod tests {
             COMPILER,
             UnitInvocation::Native,
             &staged,
-            directory.path(),
+            directory,
         ))
         .unwrap()
     }
 
     fn sample_report() -> Report {
         witness(b"current").repeated(witness(b"current")).unwrap().0
+    }
+
+    fn archive(path: &Path, bytes: &[u8]) -> stow_types::native_capture::CompilerInputs {
+        fs::write(path.join("libinput.a"), bytes).unwrap();
+        stow_types::native_capture::capture_inputs("itoa", None, &[path.to_owned()], None).unwrap()
+    }
+
+    fn refusal(
+        signed: &NativeArtifacts,
+        observed: stow_types::native_capture::CompilerInputs,
+    ) -> BuildScriptMismatch<'_> {
+        BuildScriptMismatch {
+            signed: Some(signed),
+            observed: Box::new(observed),
+            field: "archives",
+            index: 0,
+        }
+    }
+
+    #[test]
+    fn generated_conflict_requires_the_same_path_and_a_readable_source() {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("debug/build/itoa-0123456789abcdef");
+        let out = script.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(script.join("output"), b"").unwrap();
+        let path = out.join("configuration.rs");
+        let scan =
+            || stow_types::native_capture::capture_inputs("itoa", Some(&out), &[], None).unwrap();
+        fs::write(&path, b"original").unwrap();
+        let signed = scan().inputs.unwrap();
+        let observed = || BuildScriptMismatch {
+            signed: Some(&signed),
+            observed: Box::new(scan()),
+            field: "generated",
+            index: 0,
+        };
+        let select = || Difference::select(&observed(), Some(&out), "itoa");
+        assert!(select().is_err());
+        fs::write(&path, b"current").unwrap();
+        assert!(Difference::select(&observed(), None, "itoa").is_err());
+        let (difference, source) = select().unwrap();
+        assert_eq!(difference, capture().difference);
+        let dest = root.path().join("captured");
+        smol::block_on(source.copy_to(dest.clone())).unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"current");
+        let moved = out.join("renamed.rs");
+        fs::rename(&path, &moved).unwrap();
+        assert!(select().is_err());
+        fs::remove_file(moved).unwrap();
+        assert!(select().is_err());
+    }
+
+    #[test]
+    fn dependency_archive_must_be_the_file_selected_during_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let signed = archive(dir.path(), b"!<arch>\nsigned").inputs.unwrap();
+        let mut input = refusal(&signed, archive(dir.path(), b"!<arch>\nobserved"));
+        let select = |m: &BuildScriptMismatch<'_>| Difference::select(m, None, "itoa");
+        let (_, source) = select(&input).unwrap();
+        let dest = dir.path().join("captured");
+        fs::write(dir.path().join("libinput.a"), b"!<arch>\nswapped").unwrap();
+        assert!(smol::block_on(source.copy_to(dest.clone())).is_err());
+        assert!(!dest.exists());
+        let location = input.observed.archives.remove("libinput.a").unwrap();
+        assert!(select(&input).is_err());
+        input
+            .observed
+            .archives
+            .insert("different.a".into(), location);
+        input.observed.inputs.as_mut().unwrap().static_libs[0].name = "different.a".into();
+        assert!(select(&input).is_err());
+        input.observed.inputs = None;
+        assert!(select(&input).is_err());
+    }
+
+    #[test]
+    fn replayed_archive_binds_only_to_the_signed_archive_of_the_same_name() {
+        let task = inputs().task;
+        let mut artifact = validate::tests::config(&validate::tests::own_libraries(&task)[0]);
+        artifact.compile_key = capture().compile_key;
+        artifact.target.clone_from(&task.target);
+        let original = tempfile::tempdir().unwrap();
+        let signed = archive(original.path(), b"!<arch>\nsigned").inputs.unwrap();
+        let build = |bytes: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            let input = refusal(&signed, archive(dir.path(), bytes));
+            let (difference, source) = Difference::select(&input, None, "itoa").unwrap();
+            let candidate = Capture {
+                difference,
+                ..capture()
+            };
+            smol::block_on(source.copy_to(dir.path().join(&candidate.compile_key))).unwrap();
+            bind(candidate, dir.path())
+        };
+        let current = b"!<arch>\nobserved";
+        assert!(build(current).repeated(build(b"!<arch>\nchanged")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        smol::block_on(build(current).stage(build(current), dir.path())).unwrap();
+        let check = |config: &stow_types::bundle::ArtifactBlobConfig| {
+            read(dir.path())
+                .unwrap()
+                .unwrap()
+                .proof(&task, COMPILER, config)
+        };
+        let lib = &signed.static_libs[0];
+        artifact.native = Some(signed.clone());
+        let proof = check(&artifact).unwrap();
+        assert_eq!(proof.task_id().unwrap(), task.task_id);
+        assert_eq!(
+            proof.file_sha256(),
+            &[lib.bytes_sha256.clone(), file(current).sha256]
+        );
+        let mut wrong = signed.clone();
+        wrong.static_libs[0].bytes_sha256 = file(b"other").sha256;
+        artifact.native = Some(wrong);
+        assert!(check(&artifact).is_err());
+        let mut wrong = signed.clone();
+        wrong.static_libs[0].name = "different.a".into();
+        artifact.native = Some(wrong);
+        assert!(check(&artifact).is_err());
+        let mut wrong = signed.clone();
+        wrong.static_libs.push(lib.clone());
+        artifact.native = Some(wrong);
+        assert!(check(&artifact).is_err());
+        let mut wrong = signed.clone();
+        wrong.static_libs.clear();
+        wrong.out_dir_files.push(OutDirFile {
+            relative_path: lib.name.clone(),
+            sha256: lib.bytes_sha256.clone(),
+        });
+        artifact.native = Some(wrong);
+        assert!(check(&artifact).is_err());
+        fs::write(dir.path().join(REPLAY), b"tampered").unwrap();
+        assert!(read(dir.path()).is_err());
     }
 
     #[test]

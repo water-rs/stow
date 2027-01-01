@@ -290,6 +290,45 @@ async fn verified_output(
     .await
 }
 
+/// A path captured by the compiler wrapper, before the build job transfers
+/// the bytes. Only the digest and input identity may cross the trust boundary.
+pub enum WitnessSource {
+    Generated(PathBuf, stow_types::artifact::OutDirFile),
+    Archive(PathBuf, String),
+}
+
+impl WitnessSource {
+    pub(crate) fn locate(
+        file: crate::validate::Witness<'_>,
+        out: Option<&Path>,
+        archives: &std::collections::BTreeMap<String, PathBuf>,
+    ) -> Option<Self> {
+        use crate::validate::Witness;
+        Some(match file {
+            Witness::Generated(file) => Self::Generated(out?.to_owned(), file.clone()),
+            Witness::Archive(lib) => {
+                Self::Archive(archives.get(&lib.name)?.clone(), lib.bytes_sha256.clone())
+            }
+        })
+    }
+
+    pub(crate) async fn copy_to(self, dest: PathBuf) -> stow_types::error::Result<()> {
+        smol::unblock(move || {
+            let mut handle = match self {
+                Self::Generated(root, file) => {
+                    stow_types::native_capture::open_generated(&root, &file)?
+                }
+                Self::Archive(path, sha256) => {
+                    stow_types::native_capture::open_verified_nofollow(&path, &sha256)?
+                }
+            };
+            crate::handle_copy::copy_from_handle(&mut handle, &dest)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
 /// Only transfer a contradictory pair. The publisher selects the same pair
 /// from the plan itself and never accepts a path supplied as a verdict.
 async fn stage_conflict(
@@ -311,7 +350,6 @@ async fn stage_conflict(
         .zip(files)
         .enumerate()
         .map(|(index, (capture, file))| {
-            use crate::validate::Witness;
             let (generated_dir, archives) = if let (1, Some(repeat)) = (index, &scanned.repeat) {
                 (&repeat.generated_dir, &repeat.native_archives)
             } else {
@@ -327,37 +365,16 @@ async fn stage_conflict(
                     })?;
                 (&row.generated_dir, &row.native_archives)
             };
-            let missing = || stow_types::stow_error!("missing input for {}", capture.compile_key);
-            let path = match file {
-                Witness::Generated(_) => generated_dir.as_ref(),
-                Witness::Archive(lib) => archives.get(&lib.name),
-            }
-            .ok_or_else(missing)?;
-            let generated = match file {
-                Witness::Generated(file) => Some(file.relative_path.clone()),
-                Witness::Archive(_) => None,
-            };
-            Ok((path.clone(), generated, file.digest().to_owned()))
+            let source = WitnessSource::locate(file, generated_dir.as_deref(), archives)
+                .ok_or_else(|| {
+                    stow_types::stow_error!("missing input for {}", capture.compile_key)
+                })?;
+            Ok(source.copy_to(destination.join(file.digest())))
         })
         .collect::<stow_types::error::Result<Vec<_>>>()?;
-    smol::unblock(move || {
-        for (path, generated, sha256) in sources {
-            let mut handle = if let Some(relative_path) = generated {
-                stow_types::native_capture::open_generated(
-                    &path,
-                    &stow_types::artifact::OutDirFile {
-                        relative_path,
-                        sha256: sha256.clone(),
-                    },
-                )?
-            } else {
-                stow_types::native_capture::open_verified_nofollow(&path, &sha256)?
-            };
-            crate::handle_copy::copy_from_handle(&mut handle, &destination.join(&sha256))?;
-        }
-        Ok(())
-    })
-    .await
+    // One pair of files, both selected before either copy starts.
+    futures_util::future::try_join_all(sources).await?;
+    Ok(())
 }
 
 async fn verify_conflict(
