@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0](https://github.com/water-rs/stow/compare/stow-cli/v0.31.1...stow-cli/v0.32.0) - 2027-01-01
+
+### Fixed
+
+- *(cli)* [**breaking**] verify rejected dependency inputs across isolated builds
+- *(cli)* verify direct linker input contents before cache lookup
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into fix/dependency-2580
+
 ## [0.31.1](https://github.com/water-rs/stow/compare/stow-cli/v0.31.0...stow-cli/v0.31.1) - 2026-12-31
 
 ### Fixed

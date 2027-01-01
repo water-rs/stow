@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0](https://github.com/water-rs/stow/compare/v0.36.1...v0.37.0) - 2027-01-01
+
+### Fixed
+
+- *(edge)* restore withdrawn script replacements held by consumers
+- *(build)* check dependency evidence against the publisher’s Cargo phase
+- *(cli)* [**breaking**] verify rejected dependency inputs across isolated builds
+- *(types)* [**breaking**] expire consumer evidence when a signed dependency changes
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into fix/dependency-2580
+
 ## [0.36.1](https://github.com/water-rs/stow/compare/v0.36.0...v0.36.1) - 2026-12-31
 
 ### Fixed
