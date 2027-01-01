@@ -5,7 +5,7 @@ use object::read::archive::ArchiveFile;
 use object::{Object as _, ObjectSection as _};
 use sha2::{Digest as _, Sha256};
 
-use super::super::tests::{compile, host};
+use super::super::tests::{compile, compile_source, host};
 use crate::artifact_cache::{
     ArtifactProvenance, CachedArtifactBundle, record_materialized_bundle_outputs,
 };
@@ -198,6 +198,63 @@ fn relative_output_paths_are_resolved_once() {
     let bytes = fs::read(path).unwrap();
     assert_eq!(digest, hex::encode(Sha256::digest(&bytes)));
     verify(&std::path::absolute(out).unwrap(), &bytes, &original);
+}
+
+#[test]
+fn unpacked_rlib_can_mix_skeletons_and_units_without_debug_information() {
+    let root = tempfile::tempdir().unwrap();
+    let build = root.path().join("producer");
+    compile_source(
+        &build,
+        16,
+        &[],
+        "pub mod a {pub fn add(a:u32)->u32 {a+1}} pub mod b {pub static N:u32=1;}",
+    );
+    let bytes = fs::read(build.join(LIB)).unwrap();
+    fs::remove_dir_all(build).unwrap();
+    let original = ArchiveFile::parse(bytes.as_slice()).unwrap();
+    let mut skeleton = None;
+    let mut empty = None;
+    for member in original.members() {
+        let member = member.unwrap();
+        if let Some(unit) = member.name().strip_suffix(b".rcgu.o") {
+            let name = format!("{}.rcgu.dwo", std::str::from_utf8(unit).unwrap());
+            let obj = member.data(&bytes[..]).unwrap();
+            let file = object::File::parse(obj).unwrap();
+            if file.has_debug_symbols() {
+                skeleton = Some((obj, name));
+            } else {
+                empty = Some((obj, name));
+            }
+        }
+    }
+    let (obj, name) = skeleton.unwrap();
+    let (plain, other) = empty.unwrap();
+    for provenance in [ArtifactProvenance::Remote, ArtifactProvenance::Local] {
+        let out = tempfile::tempdir_in(root.path()).unwrap();
+        let files = super::super::sidecars(LIB, &bytes, &host(), provenance).unwrap();
+        let debug = files[name.as_str()];
+        let stub = files[other.as_str()];
+        assert!(super::rebase_object(obj, stub, Path::new(&name)).is_err());
+        assert!(super::rebase_object(plain, debug, Path::new(&name)).is_err());
+        assert!(super::rebase_object(stub, stub, Path::new(&other)).is_err());
+        let relocated = super::rebase(&bytes, &files, out.path()).unwrap();
+        let archive = ArchiveFile::parse(relocated.as_slice()).unwrap();
+        let mut changed = Vec::new();
+        for (before, after) in original.members().zip(archive.members()) {
+            let (before, after) = (before.unwrap(), after.unwrap());
+            assert_eq!(before.name(), after.name());
+            let old = before.data(&bytes[..]).unwrap();
+            let new = after.data(&relocated[..]).unwrap();
+            if old != new {
+                changed.push(old);
+                assert!(new.ends_with(
+                    &[out.path().join(&name).as_os_str().as_encoded_bytes(), &[0]].concat()
+                ));
+            }
+        }
+        assert_eq!(changed, [obj]);
+    }
 }
 
 #[test]

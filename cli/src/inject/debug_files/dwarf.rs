@@ -34,10 +34,8 @@ pub(super) fn rebase(bytes: &[u8], files: &BTreeMap<&str, &[u8]>, out: &Path) ->
         let data = if let Some(unit) = name.strip_suffix(".rcgu.o")
             && let Some((&dwo, debug)) = files.get_key_value(format!("{unit}.rcgu.dwo").as_str())
         {
-            Cow::Owned(
-                rebase_object(data, debug, &out.join(dwo))
-                    .wrap_err_with(|| format!("restore split DWARF for {name}"))?,
-            )
+            rebase_object(data, debug, &out.join(dwo))
+                .wrap_err_with(|| format!("restore split DWARF for {name}"))?
         } else {
             Cow::Borrowed(data)
         };
@@ -142,7 +140,7 @@ fn unit(file: &object::File<'_>, split: bool) -> Result<(gimli::DwoId, usize)> {
     Ok((id, offset.0))
 }
 
-fn rebase_object(data: &[u8], debug: &[u8], destination: &Path) -> Result<Vec<u8>> {
+fn rebase_object<'a>(data: &'a [u8], debug: &[u8], destination: &Path) -> Result<Cow<'a, [u8]>> {
     let file = object::File::parse(data)?;
     let sidecar = object::File::parse(debug)?;
     if [&file, &sidecar].into_iter().any(|f| {
@@ -151,6 +149,29 @@ fn rebase_object(data: &[u8], debug: &[u8], destination: &Path) -> Result<Vec<u8
         || file.endianness() != sidecar.endianness()
     {
         return Err(stow_error!("expected matching relocatable ELF objects"));
+    }
+    // LLVM still emits a .dwo for a codegen unit without debug information.
+    // Its only section is the section name table. Never treat a broken
+    // skeleton or a partial companion as an empty pair.
+    let mut sections = sidecar.sections();
+    if let Some(names) = sections.next()
+        && sections.next().is_none()
+        && matches!(
+            names.flags(),
+            object::SectionFlags::Elf {
+                sh_type: elf::SHT_STRTAB,
+                ..
+            }
+        )
+        && file.symbol_table().is_some()
+    {
+        for section in file.sections() {
+            let name = section.name_bytes()?;
+            if name.starts_with(b".debug_") || name.starts_with(b".zdebug_") {
+                return Err(stow_error!("empty companion for a DWARF object"));
+            }
+        }
+        return Ok(Cow::Borrowed(data));
     }
     let (id, offset) = unit(&file, false)?;
     let (debug_id, debug_offset) = unit(&sidecar, true)?;
@@ -217,7 +238,7 @@ fn rebase_object(data: &[u8], debug: &[u8], destination: &Path) -> Result<Vec<u8
     copy.extend_from_slice(&table[..offset]);
     copy.extend_from_slice(path);
     copy.push(0);
-    Ok(copy)
+    Ok(Cow::Owned(copy))
 }
 
 fn section<'a, H: FileHeader<Endian = Endianness>>(
