@@ -26,11 +26,14 @@ use stow_types::identity::{
 };
 use stow_types::index::ArtifactIndexRow;
 use stow_types::node_profile::NodeProfile;
-use stow_types::public_cache::{UnitSide, stable_c_metadata_for_compile_key};
+use stow_types::public_cache::{UnitShape, UnitSide, stable_c_metadata_for_compile_key};
 use stow_types::task_graph::{DigestEntry, TaskNodeIdentity, shared_task_graph};
 use stow_types::versioning::is_semver_compatible_upgrade;
 
 use crate::fetch::SemanticFetchRequest;
+
+mod downloads;
+pub use downloads::Downloads;
 
 /// Upper bound on the client-supplied expanded graph — same limit the
 /// edge enforced, so pathological graphs fail fast locally instead of
@@ -115,6 +118,10 @@ pub struct PrefetchArtifactRow {
     pub c_metadata: CMetadata,
     /// `sha256:…` digest of the bundle blob in the OCI registry.
     pub bundle_digest: String,
+    /// Number of dependency layers below this artifact. Leaves come first.
+    pub depth: usize,
+    /// The graph validated this target artifact as the serving feature superset.
+    pub superset: bool,
 }
 
 /// The local equivalent of the edge's `DependencyGraphAnalysisOutcome`:
@@ -284,6 +291,7 @@ pub fn analyze_dependency_graph(
             })
             .collect(),
         &BTreeSet::new(),
+        &Downloads::both_modes(expanded_entries, target),
     )
 }
 
@@ -300,6 +308,7 @@ pub fn analyze_dependency_graph_with_non_additive(
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<(CrateName, Version), stow_types::non_additive::FeatureEvidence>,
     local_tasks: &BTreeSet<&str>,
+    downloads: &Downloads,
 ) -> stow_types::error::Result<GraphAnalysis> {
     if entries.is_empty() && expanded_entries.is_empty() {
         return Ok(GraphAnalysis::default());
@@ -356,11 +365,12 @@ pub fn analyze_dependency_graph_with_non_additive(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let plan = expanded_scheduler_plan(
-        &exact_graph,
+    let plan = cached_artifacts(
         rows,
         &rows_by_crate,
         &mut canonical_cache,
+        &exact_graph,
+        downloads,
         |row| row_servable_on_host(row, host_glibc),
         local_programs,
         &non_additive_by_key,
@@ -373,55 +383,12 @@ pub fn analyze_dependency_graph_with_non_additive(
     Ok(GraphAnalysis {
         local_units: exact_graph.local_units,
         entries: response_entries,
-        expanded_cached: plan.expanded_cached,
-        expanded_total: plan.expanded_total,
+        expanded_cached: plan.covered.len(),
+        expanded_total: exact_graph.total,
         prefetch_artifacts: plan.prefetch.artifacts,
         verified_units: plan.prefetch.verified_units,
         inexact_keys: plan.inexact_keys,
     })
-}
-
-/// The exact-graph expansion + coverage plan, resolved in memory.
-/// `complete_chain_rows` — the edge's iterative D1 fetch of
-/// chain-referenced rows — is subsumed: the slice already holds every
-/// canonical row the target/rustc pair can serve, so a referenced
-/// `c_metadata` that is absent here is simply absent.
-fn expanded_scheduler_plan<'a>(
-    exact_graph: &ExactExpandedGraph,
-    rows: &'a [ArtifactIndexRow],
-    rows_by_crate: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
-    canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
-    servable: impl Fn(&ArtifactIndexRow) -> bool,
-    local_programs: &[stow_types::records::LocalProcMacro],
-    non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
-) -> stow_types::error::Result<ExpandedSchedulerPlan> {
-    let cached = cached_artifacts(
-        rows,
-        rows_by_crate,
-        canonical_cache,
-        exact_graph,
-        servable,
-        local_programs,
-        non_additive,
-    )?;
-    let expanded_total = exact_graph.total;
-    let expanded_cached = cached.covered.len();
-
-    Ok(ExpandedSchedulerPlan {
-        exact: cached.exact,
-        expanded_cached,
-        expanded_total,
-        prefetch: cached.prefetch,
-        inexact_keys: cached.inexact_keys,
-    })
-}
-
-struct ExpandedSchedulerPlan {
-    exact: ExactArtifactCatalog,
-    expanded_cached: usize,
-    expanded_total: usize,
-    prefetch: PrefetchPlan,
-    inexact_keys: BTreeSet<UnitKey>,
 }
 
 /// Cargo resolves one set of features and one profile per package and side.
@@ -659,6 +626,7 @@ fn cached_artifacts<'a>(
     rows_by_crate: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     graph: &ExactExpandedGraph,
+    downloads: &Downloads,
     servable: impl Fn(&ArtifactIndexRow) -> bool,
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
@@ -704,7 +672,7 @@ fn cached_artifacts<'a>(
         if let Some(key) = requested_program(requests, program)?
             && reachable
                 .chain_by_c_metadata
-                .contains_key(program.c_metadata.as_str())
+                .contains(program.c_metadata.as_str())
         {
             covered.insert(key);
         }
@@ -726,8 +694,7 @@ fn cached_artifacts<'a>(
     // unservable candidate or chain member never joins the fetch set.
     let all_rows_servable = rows.iter().all(&servable);
     let prefetch = if all_rows_servable {
-        let selected_prefetch_rows = select_prefetch_candidates(root_keys, &reachable);
-        reachable.closure_artifacts(&selected_prefetch_rows)
+        downloads.select(&reachable)?
     } else {
         let servable_rows: Vec<&ArtifactIndexRow> =
             rows.iter().filter(|row| servable(row)).collect();
@@ -739,11 +706,7 @@ fn cached_artifacts<'a>(
             local_programs,
             non_additive,
         )?;
-        let selected_prefetch_rows = select_prefetch_candidates(root_keys, &servable_reachable);
-        // Prefetch the full closure of every selected candidate: the CLI's
-        // injection walk loads chain dependencies locally and pays a
-        // per-artifact network round trip for each one not prefetched.
-        servable_reachable.closure_artifacts(&selected_prefetch_rows)
+        downloads.select(&servable_reachable)?
     };
     Ok(CachedArtifacts {
         exact,
@@ -833,7 +796,7 @@ fn dep_identities_for_row(row: &ArtifactIndexRow) -> Vec<DepChainIdentity> {
 
 struct ReachabilityIndex<'a> {
     candidates: Vec<ReachableCandidateRow<'a>>,
-    candidate_index: HashMap<(String, &'a str, bool), usize>,
+    candidate_index: HashMap<(&'a str, UnitShape), usize>,
     candidate_by_c_metadata: HashMap<&'a str, Vec<usize>>,
     rows_by_c_metadata: HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     local_programs: Vec<ChainRow<'a>>,
@@ -841,7 +804,6 @@ struct ReachabilityIndex<'a> {
     canonical_cache: HashMap<*const ArtifactIndexRow, bool>,
     c_metadata_state: HashMap<String, ReachState>,
     reachable_candidates: BTreeSet<usize>,
-    reachable_chain_keys: HashSet<(String, &'a str, bool)>,
     kept_chain: Vec<ChainRow<'a>>,
     reachable_local_programs: BTreeSet<usize>,
 }
@@ -917,11 +879,7 @@ impl<'a> ReachabilityIndex<'a> {
             if !self.is_canonical(row)? {
                 continue;
             }
-            let identity_key = (
-                canonical_crate_name(row.crate_name.as_str()),
-                row.c_metadata.as_str(),
-                row.unit_shape.side == UnitSide::Host,
-            );
+            let identity_key = (row.c_metadata.as_str(), row.unit_shape);
             if self.candidate_index.contains_key(&identity_key) {
                 continue;
             }
@@ -933,13 +891,13 @@ impl<'a> ReachabilityIndex<'a> {
                 .collect();
             if self.deps_reachable(&deps)? {
                 any_reachable = true;
-                if self.reachable_chain_keys.insert(identity_key) {
-                    self.kept_chain.push(ChainRow {
-                        row: Some(row),
-                        c_metadata: row.c_metadata.as_str().to_owned(),
-                        dependency_identities: dep_identities_for_row(row),
-                    });
-                }
+                // Each metadata group is visited once. Keep all its reachable
+                // outputs until the caller can apply the invocation preference.
+                self.kept_chain.push(ChainRow {
+                    row: Some(row),
+                    c_metadata: row.c_metadata.as_str().to_owned(),
+                    dependency_identities: dep_identities_for_row(row),
+                });
             }
         }
 
@@ -984,7 +942,7 @@ impl<'a> ReachabilityIndex<'a> {
             .collect();
 
         let mut candidates = Vec::<ReachableCandidateRow<'a>>::new();
-        let mut candidate_index = HashMap::<(String, &'a str, bool), usize>::new();
+        let mut candidate_index = HashMap::<(&'a str, UnitShape), usize>::new();
         let mut candidate_by_c_metadata = HashMap::<&'a str, Vec<usize>>::new();
         let mut rows_by_c_metadata =
             HashMap::<&'a str, Vec<&'a ArtifactIndexRow>>::with_capacity(rows.len());
@@ -1021,23 +979,21 @@ impl<'a> ReachabilityIndex<'a> {
                 continue;
             }
             let dependency_identities = dep_identities_for_row(row);
-            let identity_key = (
-                canonical_crate_name(row.crate_name.as_str()),
-                row.c_metadata.as_str(),
-                unit.1,
-            );
+            let identity_key = (row.c_metadata.as_str(), row.unit_shape);
             if let Some(existing_index) = candidate_index.get(&identity_key).copied() {
-                if !deduplicate_cached_candidate(
-                    &candidates[existing_index],
-                    &unit,
-                    row,
-                    &dependency_identities,
-                ) {
+                let existing = &mut candidates[existing_index];
+                if existing.key != unit
+                    || existing.row.compile_key != row.compile_key
+                    || existing.dependency_identities != dependency_identities
+                {
                     return Err(stow_types::stow_error!(
                         "conflicting cached artifact identity {} {}",
-                        identity_key.0,
-                        identity_key.1
+                        row.crate_name,
+                        row.c_metadata
                     ));
+                }
+                if row.output_preference() > existing.row.output_preference() {
+                    existing.row = row;
                 }
                 continue;
             }
@@ -1067,7 +1023,6 @@ impl<'a> ReachabilityIndex<'a> {
             canonical_cache: std::mem::take(canonical_cache),
             c_metadata_state: HashMap::new(),
             reachable_candidates: BTreeSet::new(),
-            reachable_chain_keys: HashSet::new(),
             kept_chain: Vec::new(),
             reachable_local_programs: BTreeSet::new(),
         })
@@ -1111,14 +1066,12 @@ impl<'a> ReachabilityIndex<'a> {
             }
         }
 
-        let candidate_by_c_metadata = by_c_metadata(&kept_candidates, |candidate| {
-            candidate.row.c_metadata.as_str()
-        });
-        let chain_by_c_metadata =
-            by_c_metadata(&kept_chain, |chain_row| chain_row.c_metadata.as_str());
+        let chain_by_c_metadata = kept_chain
+            .iter()
+            .map(|member| member.c_metadata.clone())
+            .collect();
         ReachableRows {
             candidates: kept_candidates,
-            candidate_by_c_metadata,
             chain_rows: kept_chain,
             chain_by_c_metadata,
         }
@@ -1218,19 +1171,6 @@ fn resolve_reachable_cached_row_refs<'a>(
     Ok(solver.into_reachable_rows())
 }
 
-/// `c_metadata` → the indices of every row carrying it. A slice can hold
-/// two rows under one `c_metadata` (a linked and an unlinked unit shape),
-/// and a dependency edge — which records `c_metadata` alone — is
-/// satisfied by any of them (stow#578, mirroring the consume-side walk in
-/// stow#581).
-fn by_c_metadata<Row>(rows: &[Row], row_of: impl Fn(&Row) -> &str) -> BTreeMap<String, Vec<usize>> {
-    let mut map = BTreeMap::<String, Vec<usize>>::new();
-    for (index, entry) in rows.iter().enumerate() {
-        map.entry(row_of(entry).to_owned()).or_default().push(index);
-    }
-    map
-}
-
 fn cached_row_has_canonical_metadata(row: &ArtifactIndexRow) -> stow_types::error::Result<bool> {
     let stable_c_metadata =
         stable_c_metadata_for_compile_key(&row.compile_key).map_err(|error| {
@@ -1253,18 +1193,6 @@ fn canonicalize_dependency_identities(
             .then(left.c_metadata.cmp(&right.c_metadata))
     });
     dependency_identities
-}
-
-fn deduplicate_cached_candidate(
-    existing: &ReachableCandidateRow<'_>,
-    key: &UnitKey,
-    row: &ArtifactIndexRow,
-    dependency_identities: &[DepChainIdentity],
-) -> bool {
-    if &existing.key != key || existing.dependency_identities != dependency_identities {
-        return false;
-    }
-    row.c_metadata.as_str() == existing.row.c_metadata.as_str()
 }
 
 /// The superset pass (stow#881): for every requested `(pkg, S)` no
@@ -1380,7 +1308,6 @@ fn add_superset_candidates<'a>(
     )?;
 
     let mut pinned = ClosureAgreement::default();
-    let mut added = BTreeSet::new();
     for (key_pair, requested) in pending {
         let Some(pkg_rows) = published.get(&(key_pair.0.crate_name.as_str(), &key_pair.0.version))
         else {
@@ -1428,16 +1355,15 @@ fn add_superset_candidates<'a>(
             if !agrees {
                 continue;
             }
-            let dependency_identities = dep_identities_for_row(row);
-            if added.insert((&row.c_metadata, key_pair)) {
-                pinned.hold(chain.iter().map(|(key, held)| (key, held)));
-                candidates.push(ReachableCandidateRow {
-                    key: key_pair.clone(),
-                    row,
-                    dependency_identities,
-                    superset: true,
-                });
-            }
+            // A shared metadata slot can have multiple invocation spellings.
+            // Select its output only after matching Cargo's actual unit.
+            pinned.hold(chain.iter().map(|(key, held)| (key, held)));
+            candidates.push(ReachableCandidateRow {
+                key: key_pair.clone(),
+                row,
+                dependency_identities: dep_identities_for_row(row),
+                superset: true,
+            });
         }
     }
     Ok(())
@@ -1549,108 +1475,14 @@ struct ChainRow<'a> {
 #[derive(Debug)]
 struct ReachableRows<'a> {
     candidates: Vec<ReachableCandidateRow<'a>>,
-    candidate_by_c_metadata: BTreeMap<String, Vec<usize>>,
     chain_rows: Vec<ChainRow<'a>>,
-    chain_by_c_metadata: BTreeMap<String, Vec<usize>>,
+    chain_by_c_metadata: BTreeSet<String>,
 }
 
 #[derive(Default)]
 struct PrefetchPlan {
     artifacts: Vec<PrefetchArtifactRow>,
     verified_units: usize,
-}
-
-impl ReachableRows<'_> {
-    /// Every artifact row in the transitive closure of the selected
-    /// candidate indices — the exact set the driver must fetch to inject
-    /// those candidates without per-artifact index lookups.
-    fn closure_artifacts(&self, selected: &BTreeSet<usize>) -> PrefetchPlan {
-        let mut visited_candidates = BTreeSet::<usize>::new();
-        let mut visited_chain = BTreeSet::<usize>::new();
-        let mut artifacts = BTreeMap::<(String, String, &str), &ArtifactIndexRow>::new();
-        let mut stack: Vec<(bool, usize)> = selected.iter().map(|&index| (false, index)).collect();
-        while let Some((is_chain, index)) = stack.pop() {
-            let (row, identities) = if is_chain {
-                if !visited_chain.insert(index) {
-                    continue;
-                }
-                let chain_row = &self.chain_rows[index];
-                (chain_row.row, &chain_row.dependency_identities)
-            } else {
-                if !visited_candidates.insert(index) {
-                    continue;
-                }
-                let candidate = &self.candidates[index];
-                (Some(candidate.row), &candidate.dependency_identities)
-            };
-            if let Some(row) = row {
-                artifacts.insert(
-                    (
-                        canonical_crate_name(row.crate_name.as_str()),
-                        row.c_metadata.as_str().to_owned(),
-                        row.bundle_digest.as_str(),
-                    ),
-                    row,
-                );
-            }
-            for identity in identities {
-                // The edge records `c_metadata` alone — every row carrying
-                // it (a slice may hold linked and unlinked unit shapes
-                // under one `c_metadata`) is a member of the closure.
-                for &dependency_index in self
-                    .candidate_by_c_metadata
-                    .get(identity.c_metadata.as_str())
-                    .into_iter()
-                    .flatten()
-                {
-                    stack.push((false, dependency_index));
-                }
-                for &dependency_index in self
-                    .chain_by_c_metadata
-                    .get(identity.c_metadata.as_str())
-                    .into_iter()
-                    .flatten()
-                {
-                    stack.push((true, dependency_index));
-                }
-            }
-        }
-        // Check and link can need separate downloads for a single unit.
-        // A chain-only artifact may not even belong to the requested graph.
-        let verified_units = visited_candidates
-            .into_iter()
-            .map(|index| &self.candidates[index].key)
-            .collect::<BTreeSet<_>>()
-            .len();
-        let artifacts = artifacts
-            .into_values()
-            .map(|row| PrefetchArtifactRow {
-                crate_name: row.crate_name.clone(),
-                c_metadata: row.c_metadata.clone(),
-                bundle_digest: row.bundle_digest.clone(),
-            })
-            .collect();
-        PrefetchPlan {
-            artifacts,
-            verified_units,
-        }
-    }
-}
-
-fn select_prefetch_candidates(
-    root_keys: &BTreeSet<UnitKey>,
-    reachable: &ReachableRows<'_>,
-) -> BTreeSet<usize> {
-    // Keep both check and link outputs. A superset can satisfy a child
-    // whose new metadata is absent from its parent's recorded chain.
-    reachable
-        .candidates
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, candidate)| {
-            (candidate.superset || root_keys.contains(&candidate.key)).then_some(idx)
-        })
-        .collect()
 }
 
 fn canonical_crate_name(crate_name: impl AsRef<str>) -> String {
@@ -1793,26 +1625,16 @@ pub fn find_exact_artifact<'a>(
 /// the serve path's refusal check, widened to feature supersets only for
 /// `c_metadata`s whose whole downstream chain the build's graph analysis
 /// already proved is published in the slice (`stow#881`).
-pub fn semantic_identity_match(
-    row: &ArtifactIndexRow,
-    request: &SemanticFetchRequest,
-    allowed_superset_c_metadatas: Option<&BTreeSet<String>>,
-) -> bool {
+pub fn semantic_identity_match(row: &ArtifactIndexRow, request: &SemanticFetchRequest) -> bool {
     let Ok(version) = Version::parse(&request.version) else {
         return false;
     };
-    let parsed_features = if allowed_superset_c_metadatas.is_some() {
-        serde_json::from_str::<Vec<String>>(&request.features_json).ok()
-    } else {
+    let parsed_features = if request.allowed_supersets.is_empty() {
         None
+    } else {
+        serde_json::from_str::<Vec<String>>(&request.features_json).ok()
     };
-    semantic_identity_match_preparsed(
-        row,
-        request,
-        &version,
-        parsed_features.as_deref(),
-        allowed_superset_c_metadatas,
-    )
+    semantic_identity_match_preparsed(row, request, &version, parsed_features.as_deref())
 }
 
 fn semantic_identity_match_preparsed(
@@ -1820,7 +1642,6 @@ fn semantic_identity_match_preparsed(
     request: &SemanticFetchRequest,
     requested_version: &Version,
     requested_features: Option<&[String]>,
-    allowed_superset_c_metadatas: Option<&BTreeSet<String>>,
 ) -> bool {
     if row.crate_name.as_str() != request.crate_name
         || row.version.as_semver() != requested_version
@@ -1839,7 +1660,9 @@ fn semantic_identity_match_preparsed(
     if row.features_json.raw() == request.features_json {
         return true;
     }
-    if allowed_superset_c_metadatas.is_some_and(|set| set.contains(row.c_metadata.as_str())) {
+    if row.unit_shape.side == UnitSide::Target
+        && request.allowed_supersets.contains(row.c_metadata.as_str())
+    {
         return requested_features.is_some_and(|requested| {
             stow_types::feature_sets::contains_additively(
                 row.features_json.features(),
@@ -1854,7 +1677,7 @@ fn semantic_identity_match_preparsed(
 /// The wrapper's semantic lookup, resolved locally: the index row whose
 /// exact version and identity match `request` (differing only in Cargo's
 /// local `-C metadata` or a wider covering `--emit` set), also admitting
-/// graph-validated feature-superset `c_metadata`s (`allowed_superset_c_metadatas`)
+/// graph-validated feature-superset `c_metadata`s from `request.allowed_supersets`
 /// when background prefetch has not landed them locally yet or hit its
 /// `CacheBudget` deadline (`stow#881`, `stow#1631`). Exact feature matches
 /// always outrank supersets; supersets rank by smallest containing feature set,
@@ -1872,7 +1695,6 @@ fn semantic_identity_match_preparsed(
 pub fn find_semantic_artifact<'a>(
     rows: impl IntoIterator<Item = &'a ArtifactIndexRow>,
     request: &SemanticFetchRequest,
-    allowed_superset_c_metadatas: Option<&BTreeSet<String>>,
     host_glibc: Option<GlibcVersion>,
 ) -> stow_types::error::Result<Option<&'a ArtifactIndexRow>> {
     validate_emit_sorted(&request.emit)?;
@@ -1882,10 +1704,10 @@ pub fn find_semantic_artifact<'a>(
             request.version
         )
     })?;
-    let requested_features = if allowed_superset_c_metadatas.is_some() {
-        serde_json::from_str::<Vec<String>>(&request.features_json).ok()
-    } else {
+    let requested_features = if request.allowed_supersets.is_empty() {
         None
+    } else {
+        serde_json::from_str::<Vec<String>>(&request.features_json).ok()
     };
 
     let mut candidates = rows
@@ -1896,7 +1718,6 @@ pub fn find_semantic_artifact<'a>(
                 request,
                 &requested_version,
                 requested_features.as_deref(),
-                allowed_superset_c_metadatas,
             ) && row_servable_on_host(row, host_glibc)
                 && emit_covers_request(&row.emit, &request.emit)
         })
@@ -2348,7 +2169,7 @@ mod tests {
             .iter()
             .map(|row| row.crate_name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["consumer", "leaf"]);
+        assert_eq!(names, ["leaf", "consumer"]);
     }
 
     #[test]
@@ -2419,23 +2240,17 @@ mod tests {
         assert!(names.contains(&("new_debug_unreachable", "01f363aa41893bdd")));
     }
 
-    /// Two rows may carry one `c_metadata` (linked and unlinked unit
-    /// shapes of the same artifact): the dep edge that names it is
-    /// satisfied by either, and the closure fetches both.
     #[test]
-    fn an_edge_reaches_every_row_sharing_its_c_metadata() {
-        let consumer_key = key("consumer", "1.0.0");
-        let key_pairs = BTreeSet::from([(consumer_key, "[]".to_owned())]);
-        let shape = |kind| stow_types::public_cache::UnitShape {
-            side: stow_types::public_cache::UnitSide::Target,
-            invocation: stow_types::public_cache::UnitInvocation::Target,
-            kind,
-        };
-        let mut linked = row("dep-linked", "1.0.0", "72e2ded9fa67e0a1", &[], &[]);
-        linked.unit_shape = shape(stow_types::public_cache::UnitKind::Linked);
-        let mut unlinked = row("dep-unlinked", "1.0.0", "72e2ded9fa67e0a1", &[], &[]);
-        unlinked.unit_shape = shape(stow_types::public_cache::UnitKind::Unlinked);
-        let rows = vec![
+    fn chain_downloads_use_one_stable_output_per_slot_and_start_with_leaves() {
+        let requests = leaf_requests(&BTreeSet::from([(
+            key("consumer", "1.0.0"),
+            "[]".to_owned(),
+        )]));
+        let first = row("dep", "1.0.0", "72e2ded9fa67e0a1", &[], &[]);
+        let mut second = first.clone();
+        second.bundle_digest = format!("sha256:{}", "a".repeat(64));
+        let expected = second.bundle_digest.clone();
+        let mut rows = [
             row(
                 "consumer",
                 "1.0.0",
@@ -2443,23 +2258,92 @@ mod tests {
                 &[],
                 &[("dep", "72e2ded9fa67e0a1")],
             ),
-            linked,
-            unlinked,
+            first,
+            second,
         ];
+        for _ in 0..2 {
+            let reachable = resolve_reachable_cached_rows(&requests, &rows, &[]).unwrap();
+            let plan = reachable.closure_artifacts(&BTreeSet::from([0]));
+            assert_eq!(plan.artifacts.len(), 2);
+            assert_eq!(plan.artifacts[0].bundle_digest, expected);
+            assert_eq!(plan.artifacts[0].depth, 0);
+            assert!(plan.artifacts.iter().all(|artifact| !artifact.superset));
+            assert_eq!(plan.artifacts[1].crate_name.as_str(), "consumer");
+            assert_eq!(plan.artifacts[1].depth, 1);
+            rows.reverse();
+        }
+    }
 
-        let reachable =
-            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
+    #[test]
+    fn downloads_follow_cargo_mode_and_spelling_before_breaking_ties() {
+        use stow_types::public_cache::{ExplicitSpelling, UnitInvocation, UnitKind};
+        let native = row("dep", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        let mut target = native.clone();
+        target.unit_shape.invocation = UnitInvocation::Target;
+        target.bundle_digest = format!("sha256:{}", "b".repeat(64));
+        let mut alternate = target.clone();
+        alternate.bundle_digest = format!("sha256:{}", "9".repeat(64));
+        let mut check = row("dep", "1.0.0", "bbbbbbbbbbbbbbbb", &[], &[]);
+        check.unit_shape.kind = UnitKind::Unlinked;
+        check.emit = vec!["metadata".to_owned()];
+        check.bundle_digest = format!("sha256:{}", "f".repeat(64));
+        let mut entry = leaf_request(&native);
+        entry.explicit_spelling = ExplicitSpelling::KeysApart;
+        let requests = leaf_requests(&BTreeSet::from([(key("dep", "1.0.0"), "[]".to_owned())]));
+        let mut rows = [&native, &target, &alternate, &check].map(Clone::clone);
+        for _ in 0..2 {
+            let reachable = resolve_reachable_cached_rows(&requests, &rows, &[]).unwrap();
+            for (explicit, expected) in [(true, &target), (false, &native), (false, &check)] {
+                let outputs = BTreeMap::from([(
+                    super::unit_key(&entry),
+                    BTreeSet::from([expected.unit_shape.kind]),
+                )]);
+                let downloads =
+                    super::Downloads::new(std::slice::from_ref(&entry), &outputs, TARGET, explicit);
+                let plan = downloads.select(&reachable).unwrap();
+                assert_eq!(plan.verified_units, 1);
+                assert_eq!(plan.artifacts.len(), 1);
+                assert_eq!(plan.artifacts[0].bundle_digest, expected.bundle_digest);
+            }
+            rows.reverse();
+        }
+    }
 
-        assert_eq!(reachable.candidates.len(), 1);
-        assert_eq!(reachable.chain_rows.len(), 2);
-        let closure = reachable.closure_artifacts(&BTreeSet::from([0])).artifacts;
-        assert_eq!(
-            closure
-                .iter()
-                .map(|row| row.crate_name.as_str())
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["consumer", "dep-linked", "dep-unlinked"]),
-            "every row carrying the edge's c_metadata joins the closure"
+    #[test]
+    fn a_shared_slot_only_covers_twins_with_the_selected_instance() {
+        let mut host = row("leaf", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        host.unit_shape.side = UnitSide::Host;
+        host.output_instance = Some("1".repeat(64));
+        let mut target = host.clone();
+        target.unit_shape.side = UnitSide::Target;
+        target.bundle_digest = format!("sha256:{}", "f".repeat(64));
+        let entries = [leaf_request(&target), leaf_request(&host)];
+        for (output, verified) in [("1", 2), ("2", 1)] {
+            host.output_instance = Some(output.repeat(64));
+            let mut rows = [host.clone(), target.clone()];
+            for _ in 0..2 {
+                let result = analyze_root(&rows, &entries);
+                assert_eq!(result.verified_units, verified);
+                assert_eq!(result.prefetch_artifacts.len(), 1);
+                assert_eq!(
+                    result.prefetch_artifacts[0].bundle_digest,
+                    target.bundle_digest
+                );
+                rows.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn a_metadata_prefix_collision_must_not_choose_between_compile_keys() {
+        let requests = leaf_requests(&BTreeSet::from([(key("dep", "1.0.0"), "[]".to_owned())]));
+        let dep = row("dep", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        let mut other = dep.clone();
+        other.compile_key = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".to_owned();
+        let err = resolve_reachable_cached_rows(&requests, &[dep, other], &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicting cached artifact identity")
         );
     }
 
@@ -2752,6 +2636,7 @@ mod tests {
                 &[],
                 &feature_evidence,
                 &BTreeSet::new(),
+                &super::Downloads::both_modes(expanded, TARGET),
             )
             .unwrap()
         };
@@ -2759,11 +2644,20 @@ mod tests {
         assert_eq!(host_only.expanded_cached, 1);
         assert!(host_only.inexact_keys.is_empty());
         assert_eq!(host_only.prefetch_artifacts.len(), 1);
+        assert!(!host_only.prefetch_artifacts[0].superset);
         for expanded in [expanded.clone(), [expanded[1].clone(), expanded[0].clone()]] {
             let both = analyze(&expanded);
             assert_eq!((both.expanded_cached, both.expanded_total), (2, 2));
             assert_eq!(both.verified_units, 2);
             assert_eq!(both.inexact_keys.len(), 1);
+            assert_eq!(
+                both.prefetch_artifacts
+                    .iter()
+                    .filter(|v| v.superset)
+                    .map(|v| v.c_metadata.as_str())
+                    .collect::<Vec<_>>(),
+                ["dddddddddddddddd"]
+            );
             assert_eq!(
                 both.prefetch_artifacts
                     .iter()
@@ -2899,7 +2793,7 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(find_exact_artifact(&rows, meta), Some(&target));
                 assert_eq!(
-                    find_semantic_artifact(&rows, &request, None, None).unwrap(),
+                    find_semantic_artifact(&rows, &request, None).unwrap(),
                     Some(&target)
                 );
                 rows.reverse();
@@ -2938,7 +2832,7 @@ mod tests {
             non_additive_features: BTreeSet::new().into(),
         };
 
-        let found = find_semantic_artifact(&rows, &request, None, None)
+        let found = find_semantic_artifact(&rows, &request, None)
             .expect("lookup")
             .expect("exact version candidate");
         assert_eq!(found.version.as_semver(), &Version::parse("1.4.3").unwrap());
@@ -2947,7 +2841,7 @@ mod tests {
         older_pin.crate_name = "wasm-bindgen-shared".to_owned();
         older_pin.version = "0.2.120".to_owned();
         assert!(
-            find_semantic_artifact(&rows, &older_pin, None, None)
+            find_semantic_artifact(&rows, &older_pin, None)
                 .expect("lookup")
                 .is_none(),
             "newer patch release 0.2.130 must never serve a 0.2.120 invocation"
@@ -2990,7 +2884,7 @@ mod tests {
         };
 
         assert!(
-            find_semantic_artifact(&rows, &request, None, None)
+            find_semantic_artifact(&rows, &request, None)
                 .expect("unseeded lookup")
                 .is_none(),
             "unseeded semantic lookup must not pick an unvalidated feature superset"
@@ -2998,7 +2892,14 @@ mod tests {
 
         let allowed =
             BTreeSet::from(["1111111111111111".to_owned(), "2222222222222222".to_owned()]);
-        let found = find_semantic_artifact(&rows, &request, Some(&allowed), None)
+        let request = SemanticFetchRequest {
+            allowed_supersets: allowed,
+            ..request
+        };
+        let mut host = rows[0].clone();
+        host.unit_shape.side = UnitSide::Host;
+        assert!(!semantic_identity_match(&host, &request));
+        let found = find_semantic_artifact(&rows, &request, None)
             .expect("seeded lookup")
             .expect("smallest validated superset");
         assert_eq!(found.c_metadata.as_str(), "2222222222222222");
@@ -3107,7 +3008,7 @@ mod tests {
             allowed_supersets: std::collections::BTreeSet::new(),
             non_additive_features: BTreeSet::new().into(),
         };
-        let found = find_semantic_artifact(&rows, &request, None, host)
+        let found = find_semantic_artifact(&rows, &request, host)
             .expect("lookup")
             .expect("a servable candidate remains");
         assert_eq!(found.version.as_semver(), &Version::parse("1.4.3").unwrap());
@@ -3120,12 +3021,12 @@ mod tests {
             patch: 0,
         });
         assert!(
-            find_semantic_artifact(&rows, &request, None, strict_host)
+            find_semantic_artifact(&rows, &request, strict_host)
                 .expect("lookup")
                 .is_none()
         );
         assert!(rows.iter().any(|row| {
-            semantic_identity_match(row, &request, None) && !row_servable_on_host(row, strict_host)
+            semantic_identity_match(row, &request) && !row_servable_on_host(row, strict_host)
         }));
     }
 
@@ -3296,10 +3197,9 @@ mod tests {
             analysis.expanded_cached, 1,
             "a tuple published under another dependency context covers nothing"
         );
-        assert!(
-            analysis.prefetch_artifacts.is_empty(),
-            "the wrong-context row never joins the prefetch set"
-        );
+        assert_eq!(analysis.prefetch_artifacts.len(), 1);
+        assert_eq!(analysis.prefetch_artifacts[0].crate_name.as_str(), "dep-b");
+        assert_eq!(analysis.verified_units, 1);
 
         dep_a_row.dependency_task_ids = dep_task_ids;
         let rows = vec![

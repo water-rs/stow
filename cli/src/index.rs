@@ -171,10 +171,12 @@ pub struct UnitPreference {
 }
 
 impl UnitPreference {
-    fn rank(self, row: &ArtifactIndexRow) -> (bool, bool) {
+    /// Use the same ordering for speculative downloads and live lookups.
+    pub(crate) fn rank(self, row: &ArtifactIndexRow) -> impl Ord + '_ {
         (
             self.side == Some(row.unit_shape.side),
             self.invocation == row.unit_shape.invocation,
+            row.output_preference(),
         )
     }
 }
@@ -217,8 +219,7 @@ impl SliceIndex {
         c_metadata: &str,
         unit: UnitPreference,
     ) -> Option<&ArtifactIndexRow> {
-        self.exact_rows(c_metadata)
-            .max_by_key(|row| (unit.rank(row), row.output_preference()))
+        self.exact_rows(c_metadata).max_by_key(|row| unit.rank(row))
     }
 
     pub(crate) fn preferred_instance(&self, row: &ArtifactIndexRow, unit: UnitPreference) -> bool {

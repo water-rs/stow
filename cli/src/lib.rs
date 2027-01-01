@@ -1801,7 +1801,7 @@ pub(crate) struct AnalysisFacts {
     pub(crate) unit_nodes: Option<unit_node::UnitNodeTable>,
     /// The prefetch ledger indexed: canonical crate name to the
     /// `c_metadata` values the driver already fetched.
-    pub(crate) prefetch_candidates: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) prefetch_candidates: BTreeMap<String, PrefetchCandidates>,
 }
 
 impl BuildContext {
@@ -1821,23 +1821,41 @@ impl BuildContext {
     }
 
     /// The prefetch ledger keyed by canonical crate name.
-    pub(crate) fn prefetch_candidates(&self) -> Option<&BTreeMap<String, BTreeSet<String>>> {
+    pub(crate) fn prefetch_candidates(&self) -> Option<&BTreeMap<String, PrefetchCandidates>> {
         self.analysis.get().map(|facts| &facts.prefetch_candidates)
     }
 }
 
-/// The build's prefetch ledger, indexed once for the per-invocation
-/// candidate lookups: canonical crate name to the `c_metadata` values the
-/// driver prefetched.
-pub(crate) fn prefetch_candidate_c_metadatas(
-    rows: impl IntoIterator<Item = (String, String)>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut candidates = BTreeMap::<String, BTreeSet<String>>::new();
-    for (crate_name, c_metadata) in rows {
-        candidates
-            .entry(canonical_crate_name(&crate_name))
-            .or_default()
-            .insert(c_metadata);
+/// A dependency needed for a download is not necessarily an approved
+/// replacement for another unit of the same package.
+#[derive(Debug, Default)]
+pub(crate) struct PrefetchCandidates {
+    artifacts: BTreeSet<String>,
+    target_supersets: BTreeSet<String>,
+}
+
+impl PrefetchCandidates {
+    fn allowed_supersets(&self, side: Option<UnitSide>) -> BTreeSet<String> {
+        if side == Some(UnitSide::Target) {
+            self.target_supersets.clone()
+        } else {
+            BTreeSet::new()
+        }
+    }
+}
+
+pub(crate) fn prefetch_candidates(
+    rows: &[prefetch::PrefetchArtifact],
+) -> BTreeMap<String, PrefetchCandidates> {
+    let mut candidates = BTreeMap::<String, PrefetchCandidates>::new();
+    for row in rows {
+        let package = candidates
+            .entry(canonical_crate_name(&row.crate_name))
+            .or_default();
+        package.artifacts.insert(row.c_metadata.clone());
+        if row.superset {
+            package.target_supersets.insert(row.c_metadata.clone());
+        }
     }
     candidates
 }
@@ -3013,8 +3031,11 @@ impl WrapperEnvironment<'_> {
                 .await
                 {
                     Ok(request) => request.map(|mut request| {
-                        if let Some(allowed)=ctx.prefetch_candidates().and_then(|map|map.get(&canonical_crate_name(&request.crate_name))) {
-                            request.allowed_supersets.clone_from(allowed);
+                        if let Some(candidates) = ctx.prefetch_candidates()
+                            .and_then(|map| map.get(&canonical_crate_name(&request.crate_name))) {
+                            // The graph may have arrived after the initial exact probe.
+                            let side = self.unit.side.or_else(|| unit_preference(ctx, parsed, &self.source, &self.target).side);
+                            request.allowed_supersets = candidates.allowed_supersets(side);
                         }
                         Box::new(request)
                     }),
@@ -5328,14 +5349,10 @@ async fn serves_against_slice(
         .await;
     }
     if let Some(semantic_request) = env.semantic_request(parsed, ctx).await {
-        let allowed_supersets = ctx.prefetch_candidates().and_then(|candidates| {
-            candidates.get(&canonical_crate_name(&semantic_request.crate_name))
-        });
         return match try_remote_semantic_serve(
             env,
             parsed,
             semantic_request,
-            allowed_supersets,
             lookup.slice,
             invocation_env,
             tally,
@@ -5752,7 +5769,6 @@ async fn try_remote_semantic_serve(
     env: &WrapperEnvironment<'_>,
     parsed: &rustc_args::ParsedRustcArgs,
     semantic_request: &fetch::SemanticFetchRequest,
-    allowed_supersets: Option<&std::collections::BTreeSet<String>>,
     slice: &SliceIndex,
     invocation_env: &daemon::wrapper::InvocationEnv,
     tally: &mut LookupTally,
@@ -5774,7 +5790,6 @@ async fn try_remote_semantic_serve(
             .semantic_rows(&semantic_request.crate_name, &requested_version)
             .filter(|row| slice.preferred_instance(row, env.unit)),
         semantic_request,
-        allowed_supersets,
         env.host_glibc,
     ) {
         Ok(row) => row,
@@ -5793,9 +5808,7 @@ async fn try_remote_semantic_serve(
         // excluded by the host or cache policy, rebuilding cannot help.
         let refused = slice
             .semantic_rows(&semantic_request.crate_name, &requested_version)
-            .filter(|row| {
-                resolve::semantic_identity_match(row, semantic_request, allowed_supersets)
-            })
+            .filter(|row| resolve::semantic_identity_match(row, semantic_request))
             .find_map(|row| resolve::row_refusal(row, env.host_glibc));
         return refused.map_or(RemoteServe::Miss, |reason| {
             tracing::info!(
@@ -5807,7 +5820,9 @@ async fn try_remote_semantic_serve(
             RemoteServe::Refused
         });
     };
-    let allow_superset = allowed_supersets.is_some_and(|set| set.contains(row.c_metadata.as_str()));
+    let allow_superset = semantic_request
+        .allowed_supersets
+        .contains(row.c_metadata.as_str());
     download_and_serve_semantic_row(
         env,
         parsed,
@@ -6935,15 +6950,11 @@ async fn remote_slice_covers_unit(
             let Ok(version) = semver::Version::parse(&semantic.version) else {
                 return false;
             };
-            let allowed_supersets = ctx
-                .prefetch_candidates()
-                .and_then(|candidates| candidates.get(&canonical_crate_name(&semantic.crate_name)));
             resolve::find_semantic_artifact(
                 slice
                     .semantic_rows(&semantic.crate_name, &version)
                     .filter(|row| slice.preferred_instance(row, env.unit)),
                 semantic,
-                allowed_supersets,
                 env.host_glibc,
             )
             .ok()
@@ -7035,7 +7046,7 @@ async fn try_serve_local_prefetched_graph_bundle(
         .prefetch_candidates()
         .and_then(|candidates| candidates.get(&canonical_crate_name(&crate_name)))?;
 
-    for c_metadata in candidate_c_metadatas {
+    for c_metadata in &candidate_c_metadatas.artifacts {
         let request = FetchRequest {
             target,
             rustc_version,
@@ -16489,7 +16500,10 @@ mod tests {
         let mut candidates = std::collections::BTreeMap::new();
         candidates.insert(
             "syn".to_owned(),
-            std::collections::BTreeSet::from([syn_meta.to_owned()]),
+            super::PrefetchCandidates {
+                artifacts: std::collections::BTreeSet::from([syn_meta.to_owned()]),
+                ..Default::default()
+            },
         );
         let ctx = super::BuildContext {
             analysis: std::sync::Arc::new(std::sync::OnceLock::from(super::AnalysisFacts {
@@ -16686,7 +16700,10 @@ mod tests {
         let mut tl_candidates = std::collections::BTreeMap::new();
         tl_candidates.insert(
             "target_lexicon".to_owned(),
-            std::collections::BTreeSet::from([tl_meta.to_owned()]),
+            super::PrefetchCandidates {
+                artifacts: std::collections::BTreeSet::from([tl_meta.to_owned()]),
+                ..Default::default()
+            },
         );
         let tl_ctx = super::BuildContext {
             analysis: std::sync::Arc::new(std::sync::OnceLock::from(super::AnalysisFacts {

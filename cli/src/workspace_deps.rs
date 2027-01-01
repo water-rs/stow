@@ -11,7 +11,7 @@ use stow_types::api::{ResolvedDependencyGraphDependency, ResolvedDependencyGraph
 use stow_types::env_name;
 use stow_types::error::Context;
 use stow_types::node_profile::{CargoUnitProfile, CompilerFlag, DeploymentTargets, NodeProfile};
-use stow_types::public_cache::UnitSide;
+use stow_types::public_cache::{UnitKind, UnitSide};
 
 use crate::cargo_cmd::MetadataArgs;
 use crate::session_env::SessionEnv;
@@ -169,7 +169,7 @@ impl ExpandedDependencyGraph {
         &self,
         target: Option<&str>,
     ) -> stow_types::error::Result<crate::unit_node::NodeProfiles> {
-        unit_node_profiles(&self.unit_graph()?, target)
+        unit_node_profiles(&self.unit_graph()?, target, |_, _, _| {})
     }
 
     /// Build the [`crate::unit_node::UnitNodeTable`] for this graph in one
@@ -183,17 +183,44 @@ impl ExpandedDependencyGraph {
         &self,
         target: Option<&str>,
     ) -> stow_types::error::Result<crate::unit_node::UnitNodeTable> {
-        let (profiles, features) = unit_node_profiles_and_features(&self.unit_graph()?, target)?;
-        Ok(
-            crate::unit_node::UnitNodeTable::from_expanded_with_unnamed_features(
-                &self.entries,
-                &profiles,
-                &features,
-                target.is_some(),
-            ),
-        )
+        Ok(self.unit_node_plan(target)?.0)
+    }
+
+    /// Capture what Cargo actually compiles alongside the node table.
+    /// A check still links host dependencies and procedural macros.
+    pub(crate) fn unit_node_plan(
+        &self,
+        target: Option<&str>,
+    ) -> stow_types::error::Result<(crate::unit_node::UnitNodeTable, UnitOutputs)> {
+        let mut features = BTreeMap::new();
+        let mut outputs = UnitOutputs::new();
+        let profiles = unit_node_profiles(&self.unit_graph()?, target, |key, unit, kind| {
+            let mut enabled = unit
+                .features
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            enabled.sort();
+            enabled.dedup();
+            features.insert(key.clone(), enabled);
+            let (crate_name, version, host) = key;
+            let package = crate::resolve::PackageKey {
+                crate_name: crate_name.clone(),
+                version: version.clone(),
+            };
+            outputs.entry((package, *host)).or_default().insert(kind);
+        })?;
+        let nodes = crate::unit_node::UnitNodeTable::from_expanded_with_unnamed_features(
+            &self.entries,
+            &profiles,
+            &features,
+            target.is_some(),
+        );
+        Ok((nodes, outputs))
     }
 }
+
+pub type UnitOutputs = BTreeMap<crate::resolve::UnitKey, BTreeSet<UnitKind>>;
 
 /// A manifest cargo read, recorded with its blake3 so a later cache
 /// load can check it has not changed.
@@ -1272,7 +1299,13 @@ fn unstable_feature_gate(
 const LIB_KINDS: &[&str] = &["lib", "rlib", "dylib", "proc-macro", "staticlib", "cdylib"];
 
 /// Real-compilation modes — `cargo check` names its lib units `check`.
-const COMPILE_MODES: &[&str] = &["build", "check"];
+fn compile_mode(mode: &str) -> Option<UnitKind> {
+    match mode {
+        "build" => Some(UnitKind::Linked),
+        "check" => Some(UnitKind::Unlinked),
+        _ => None,
+    }
+}
 
 /// The `pkg_id` prefix every crates.io unit carries — alternative-registry
 /// packages must not become nodes.
@@ -1325,7 +1358,7 @@ impl UnitTarget<'_> {
         } else if self.kind == ["custom-build"] {
             TaskUnitKind::BuildScript
         } else if self.kind.iter().any(|kind| LIB_KINDS.contains(kind))
-            && COMPILE_MODES.contains(&mode)
+            && compile_mode(mode).is_some()
         {
             TaskUnitKind::Lib
         } else {
@@ -1445,7 +1478,7 @@ struct UnitInfo<'a> {
     /// `Some` for every crates.io lib in a real-compilation mode, named
     /// profile or not — the units a compile can resolve to, and so the
     /// ones a node lookup must know the side of.
-    library: Option<(stow_types::identity::CrateName, Version)>,
+    library: Option<((stow_types::identity::CrateName, Version), UnitKind)>,
     /// The named profile of a node unit, `Some` exactly when `parsed` is.
     profile: Option<stow_types::node_profile::NodeProfile>,
 }
@@ -1479,7 +1512,7 @@ fn demote_unminted(
             let info = &mut infos[*origin as usize];
             if mints.contains(&unit.key) {
                 info.profile = Some(unit.profile.clone());
-                info.parsed = info.library.clone();
+                info.parsed = info.library.as_ref().map(|(package, _)| package.clone());
             } else {
                 info.parsed = None;
                 info.profile = None;
@@ -1495,22 +1528,23 @@ fn unit_infos<'a>(graph: &UnitGraph<'a>) -> stow_types::error::Result<Vec<UnitIn
         .iter()
         .map(|unit| {
             let (name, version, crates_io) = parse_pkg_id(unit.pkg_id);
-            let node = crates_io
-                && unit.target.kind.iter().any(|kind| LIB_KINDS.contains(kind))
-                && COMPILE_MODES.contains(&unit.mode);
-            let library = node
-                .then(|| {
+            let library = compile_mode(unit.mode)
+                .filter(|_| {
+                    crates_io && unit.target.kind.iter().any(|kind| LIB_KINDS.contains(kind))
+                })
+                .map(|kind| {
                     let bad = |error: &dyn std::fmt::Display| {
                         stow_types::stow_error!(
                             "cargo --unit-graph pkg_id `{}`: {error}",
                             unit.pkg_id
                         )
                     };
-                    Ok::<_, stow_types::error::Error>((
+                    let package = (
                         stow_types::identity::CrateName::parse(name)
                             .map_err(|error| bad(&error))?,
                         Version::parse(version).map_err(|error| bad(&error))?,
-                    ))
+                    );
+                    Ok::<_, stow_types::error::Error>((package, kind))
                 })
                 .transpose()?;
             Ok(UnitInfo {
@@ -1600,22 +1634,13 @@ fn unit_sides(graph: &UnitGraph<'_>, target: Option<&str>) -> stow_types::error:
 fn unit_node_profiles(
     graph: &UnitGraph<'_>,
     target: Option<&str>,
+    mut visit: impl FnMut(&(stow_types::identity::CrateName, Version, bool), &Unit<'_>, UnitKind),
 ) -> stow_types::error::Result<crate::unit_node::NodeProfiles> {
-    Ok(unit_node_profiles_and_features(graph, target)?.0)
-}
-
-type NodeFeatureSets = BTreeMap<(stow_types::identity::CrateName, Version, bool), Vec<String>>;
-
-fn unit_node_profiles_and_features(
-    graph: &UnitGraph<'_>,
-    target: Option<&str>,
-) -> stow_types::error::Result<(crate::unit_node::NodeProfiles, NodeFeatureSets)> {
     let infos = unit_infos(graph)?;
     let sides = unit_sides(graph, target)?;
     let mut profiles = crate::unit_node::NodeProfiles::new();
-    let mut features = NodeFeatureSets::new();
     for (index, (unit, info)) in graph.units.iter().zip(infos.iter()).enumerate() {
-        let Some((crate_name, version)) = info.library.clone() else {
+        let Some(((crate_name, version), kind)) = &info.library else {
             continue;
         };
         for side in [HOST, TARGET] {
@@ -1629,15 +1654,11 @@ fn unit_node_profiles_and_features(
             }
             let key = (crate_name.clone(), version.clone(), side == HOST);
             let profile = unit.profile.normalized(unit.pkg_id)?;
-            profiles.insert(key.clone(), profile);
-            let mut unit_features: Vec<String> =
-                unit.features.iter().map(|f| (*f).to_owned()).collect();
-            unit_features.sort();
-            unit_features.dedup();
-            features.insert(key, unit_features);
+            visit(&key, unit, *kind);
+            profiles.insert(key, profile);
         }
     }
-    Ok((profiles, features))
+    Ok(profiles)
 }
 
 /// Cargo probes for a native target twin before hashing resolved dependencies
@@ -4376,6 +4397,28 @@ mod unit_graph_tests {
     }
 
     /// Defect 1: `node.features` was one set unified across both sides.
+    #[test]
+    fn check_links_the_host_library_and_checks_its_target_twin() {
+        use stow_types::public_cache::UnitKind;
+        let root = fixture();
+        for (action, target_kind) in [("check", UnitKind::Unlinked), ("build", UnitKind::Linked)] {
+            let graph = resolve(root.path(), action, &[]);
+            let (_, outputs) = graph.unit_node_plan(None).expect("unit plan");
+            let twins = outputs
+                .into_iter()
+                .filter(|((pkg, _), _)| pkg.crate_name.as_str() == "feat-a")
+                .map(|((_, host), kinds)| (host, kinds))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                twins,
+                BTreeMap::from([
+                    (false, BTreeSet::from([target_kind])),
+                    (true, BTreeSet::from([UnitKind::Linked])),
+                ])
+            );
+        }
+    }
+
     /// `feat-a` is a target dependency with no features and a build-dep
     /// chain dependency with its defaults — cargo compiles the two sides
     /// separately, so the graph must carry both sets.

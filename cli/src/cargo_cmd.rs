@@ -2023,7 +2023,7 @@ fn prediction_cache_key(
     project: &ProjectFacts,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"stow-prediction-cache-v4:");
+    hasher.update(b"stow-prediction-cache-v5:");
     hasher.update(expanded_cache_key.as_bytes());
     hasher.update(&[0]);
     hasher.update(&graph_inserted_at.to_le_bytes());
@@ -2258,6 +2258,33 @@ fn signed_local_tasks<'a>(
         .collect()
 }
 
+fn lockfile_serve_packages(
+    project: &ProjectFacts,
+    slice: Option<&index::IndexSlice>,
+    host_slice: Option<&index::IndexSlice>,
+    local_units: &[(String, String, String)],
+) -> stow_types::error::Result<BTreeSet<(String, semver::Version)>> {
+    // The lockfile's registry packages exist only to name this build's
+    // units for the serve map, and a unit graph names them better — so
+    // the file is read, ahead of the map build, only when there is no
+    // graph and the map has units to name: the local listing's units
+    // (stow#617) or a slice's index rows (stow#805). A build whose
+    // lockfile cargo has not written yet, and one with nothing to
+    // admit, never opens the file (stow#608).
+    let slices_carry_rows = [slice, host_slice]
+        .into_iter()
+        .flatten()
+        .any(|slice| !slice.index.rows.is_empty());
+    if !local_units.is_empty() || slices_carry_rows {
+        Ok(
+            workspace_deps::lockfile_registry_packages(&project.workspace_root)?
+                .unwrap_or_default(),
+        )
+    } else {
+        Ok(BTreeSet::new())
+    }
+}
+
 /// [`analyze_workspace_prediction_from`]'s synchronous half: the lockfile
 /// read, the serve map's set algebra, the dependency-graph resolve and
 /// the bookkeeping over its answer.
@@ -2274,21 +2301,9 @@ fn predict_from_inputs(
     } = inputs;
     let expanded_in = expanded
         .as_ref()
-        .map_or_else(Vec::new, |expanded| expanded.entries.clone());
-    // The lockfile's registry packages exist only to name this build's
-    // units for the serve map, and a unit graph names them better — so
-    // the file is read, ahead of the map build, only when there is no
-    // graph and the map has units to name: the local listing's units
-    // (stow#617) or a slice's index rows (stow#805). A build whose
-    // lockfile cargo has not written yet, and one with nothing to
-    // admit, never opens the file (stow#608).
-    let slices_carry_rows = [&slice, &host_slice]
-        .into_iter()
-        .flatten()
-        .any(|slice| !slice.index.rows.is_empty());
-    let lockfile_packages = if expanded.is_none() && (!local_units.is_empty() || slices_carry_rows)
-    {
-        workspace_deps::lockfile_registry_packages(&project.workspace_root)?.unwrap_or_default()
+        .map_or(&[][..], |expanded| expanded.entries.as_slice());
+    let lockfile_packages = if expanded.is_none() {
+        lockfile_serve_packages(project, slice.as_ref(), host_slice.as_ref(), local_units)?
     } else {
         BTreeSet::new()
     };
@@ -2297,12 +2312,13 @@ fn predict_from_inputs(
         .flatten()
         .flat_map(|slice| slice.index.local_programs.iter().cloned())
         .collect::<Vec<_>>();
-    let mut unit_nodes = expanded
-        .as_ref()
-        .map(|expanded| {
-            expanded.unit_node_table(project.target_given.then_some(project.target.as_str()))
-        })
-        .transpose()?;
+    let (mut unit_nodes, outputs) = if let Some(graph) = &expanded {
+        let (nodes, outputs) =
+            graph.unit_node_plan(project.target_given.then_some(project.target.as_str()))?;
+        (Some(nodes), outputs)
+    } else {
+        (None, workspace_deps::UnitOutputs::new())
+    };
     let rows: &[stow_types::index::ArtifactIndexRow] = slice
         .as_ref()
         .map_or(&[], |slice| slice.index.rows.as_slice());
@@ -2311,14 +2327,14 @@ fn predict_from_inputs(
             project,
             rows,
             host_slice.as_ref(),
-            &expanded_in,
+            expanded_in,
             unit_nodes.as_ref(),
             local_units,
             &lockfile_packages,
         )
     });
     map.pending = slice_pending;
-    let Some(expanded) = expanded else {
+    let Some(expanded) = &expanded else {
         // No expanded graph on disk — a cold cache cannot have one — so
         // the lite pass cannot rank semantic upgrades; it answers with
         // the serve map alone, which needs no expanded entries, and the
@@ -2339,13 +2355,14 @@ fn predict_from_inputs(
     let analysis = resolve::analyze_dependency_graph_with_non_additive(
         rows,
         &entries,
-        &expanded_in,
+        expanded_in,
         &project.target,
         &project.rustc_version,
         resolve::host_glibc(),
         &local_programs,
         &non_additive,
         &signed_local_tasks(slice.as_ref(), host_slice.as_ref()),
+        &resolve::Downloads::new(expanded_in, &outputs, &project.target, project.target_given),
     )?;
     if let Some(table) = &mut unit_nodes {
         table.apply_evidence(&analysis.local_units);
@@ -2354,7 +2371,7 @@ fn predict_from_inputs(
     // node the analysis marked superset-served plus every direct-dep
     // entry above it (the edge re-derives the enqueue set; the
     // scheduler merge dedups the already-published interior).
-    let inexact_entries = inexact_report_entries(&entries, &expanded_in, &analysis.inexact_keys);
+    let inexact_entries = inexact_report_entries(&entries, expanded_in, &analysis.inexact_keys);
     let mut analysis_by_key = index_analysis_entries(analysis.entries)?;
     let (current_cached, missing_current, mut candidates) =
         apply_dependency_analyses(dependencies, &mut analysis_by_key)?;
@@ -3405,13 +3422,13 @@ fn rank_upgrade_candidates(
 }
 
 /// The prefetch-artifact and cache-policy lists the prediction carries,
-/// built from the resolver's prefetch rows, each sorted and deduplicated.
+/// preserving the resolver's dependency order for downloads.
 fn prediction_fetch_lists(
     target: &str,
     rustc_version: &str,
     prefetch_artifacts: Vec<resolve::PrefetchArtifactRow>,
 ) -> (Vec<PrefetchArtifact>, Vec<CachePolicyEntry>) {
-    let mut artifacts = prefetch_artifacts
+    let artifacts = prefetch_artifacts
         .iter()
         .map(|artifact| PrefetchArtifact {
             crate_name: artifact.crate_name.as_str().to_owned(),
@@ -3419,17 +3436,10 @@ fn prediction_fetch_lists(
             bundle_digest: artifact.bundle_digest.clone(),
             target: target.to_owned(),
             rustc_version: rustc_version.to_owned(),
-            depth: 0,
+            depth: artifact.depth,
+            superset: artifact.superset,
         })
         .collect::<Vec<_>>();
-    artifacts.sort_by(|left, right| {
-        left.crate_name
-            .cmp(&right.crate_name)
-            .then(left.c_metadata.cmp(&right.c_metadata))
-    });
-    artifacts.dedup_by(|left, right| {
-        left.crate_name == right.crate_name && left.c_metadata == right.c_metadata
-    });
     let mut cache_policy_entries = prefetch_artifacts
         .into_iter()
         .map(|artifact| CachePolicyEntry {
@@ -3447,7 +3457,7 @@ fn prediction_fetch_lists(
     (artifacts, cache_policy_entries)
 }
 
-const PINNED_RESOLVER_STAMP_VERSION: u32 = 7;
+const PINNED_RESOLVER_STAMP_VERSION: u32 = 8;
 const MAX_PINNED_STAMPS_PER_WORKSPACE: usize = 16;
 
 /// Number of closure-verified, host-servable units proven by `analysis`.
@@ -7066,12 +7076,7 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
                 .as_ref()
                 .is_some_and(|table| !table.nodes.is_empty()),
             unit_nodes: analysis.unit_nodes.clone(),
-            prefetch_candidates: crate::prefetch_candidate_c_metadatas(
-                analysis
-                    .prefetch_artifacts
-                    .iter()
-                    .map(|artifact| (artifact.crate_name.clone(), artifact.c_metadata.clone())),
-            ),
+            prefetch_candidates: crate::prefetch_candidates(&analysis.prefetch_artifacts),
         })
         .expect(
             "the analysis cell is written once per build; a deferred build's enrichment is its \
@@ -8425,6 +8430,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prefetch_ledger_only_authorizes_graph_selected_target_supersets() {
+        use stow_types::public_cache::UnitSide;
+        let mut rows = prefetch_ledger(3);
+        rows[1].crate_name = rows[0].crate_name.clone();
+        rows[1].superset = true;
+        let by_package = crate::prefetch_candidates(&rows);
+        let package = &by_package[&crate::canonical_crate_name(&rows[0].crate_name)];
+        assert_eq!(package.artifacts.len(), 2);
+        assert!(package.allowed_supersets(None).is_empty());
+        assert!(package.allowed_supersets(Some(UnitSide::Host)).is_empty());
+        assert_eq!(
+            package.allowed_supersets(Some(UnitSide::Target)),
+            std::collections::BTreeSet::from([rows[1].c_metadata.clone()])
+        );
+    }
+
     fn prefetch_ledger(rows: usize) -> Vec<PrefetchArtifact> {
         (0..rows)
             .map(|index| PrefetchArtifact {
@@ -8434,6 +8456,7 @@ mod tests {
                 target: "aarch64-apple-darwin".to_owned(),
                 rustc_version: "1.91.1".to_owned(),
                 depth: index,
+                superset: false,
             })
             .collect()
     }
@@ -9474,7 +9497,15 @@ mod tests {
             stow_types::identity::CMetadata::parse("0123456789abcdef").expect("c_metadata");
         row.compile_key = "0123456789abcdef0123456789abcdef".to_owned();
         row.features_json = stow_types::identity::FeaturesJson::default();
-        let slice = slice_for(vec![row]);
+        // The mirror runs cargo check. Give it both published outputs.
+        let mut check = row.clone();
+        check.c_metadata =
+            stow_types::identity::CMetadata::parse("fedcba9876543210").expect("check metadata");
+        check.compile_key = "fedcba9876543210fedcba9876543210".to_owned();
+        check.unit_shape.kind = stow_types::public_cache::UnitKind::Unlinked;
+        check.emit = vec!["metadata".to_owned()];
+        check.bundle_digest = format!("sha256:{}", "b".repeat(64));
+        let slice = slice_for(vec![row, check.clone()]);
         let (facts, project, invocation) = offline_pinned_mirror_context(ws.path(), cache.path());
         let config = test_config(cache.path());
 
@@ -9511,8 +9542,11 @@ mod tests {
         assert!(accepted.lockfile_toml.contains("name = \"probe\""));
         assert!(accepted.lockfile_toml.contains("name = \"devhelper\""));
 
+        let artifacts = &accepted.mirror_analysis.prefetch_artifacts;
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].bundle_digest, check.bundle_digest);
         let (seed, covered_units) = super::seed_from_mirror_analysis(accepted.mirror_analysis);
-        assert!(covered_units > 0);
+        assert_eq!(covered_units, 1);
         super::write_pinned_resolver_stamp(
             &stamp_path,
             "digest-1",
