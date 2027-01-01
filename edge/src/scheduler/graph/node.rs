@@ -283,6 +283,12 @@ impl State {
         i64::from(self.updated) * 1000
     }
 
+    /// Compare at the transition clock's resolution. A tie cannot prove order.
+    pub(super) fn untouched_before(&self, later: &Self) -> bool {
+        self.updated == seconds_of(self.first_requested)
+            && self.updated < seconds_of(later.first_requested)
+    }
+
     /// Stamp a transition at `now_ms`.
     pub(super) fn touch(&mut self, now_ms: i64) {
         self.updated = seconds_of(now_ms);

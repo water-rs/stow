@@ -4251,17 +4251,29 @@ impl Graph {
         if self.node(new).status == Status::Pending {
             return true;
         }
-        // A later, independently exhausted run can retain the failure for
-        // both identities. Never let a failed target absorb a live retry.
         let exhausted = |ix| {
             self.node(ix).status == Status::Failed
                 && u32::from(self.attempt_of(ix)) > queue::MAX_BUILD_ATTEMPTS
                 && self.run_id_of(ix) != 0
         };
-        exhausted(old)
-            && exhausted(new)
-            && self.run_id_of(old) != self.run_id_of(new)
-            && self.state(old).updated < self.state(new).updated
+        if !exhausted(new) || self.state(old).updated >= self.state(new).updated {
+            return false;
+        }
+        if self.node(old).status == Status::Failed {
+            return exhausted(old) && self.run_id_of(old) != self.run_id_of(new);
+        }
+        // An untouched miss would have shared every attempt had it arrived
+        // under the corrected identity. A retry keeps dispatch history even
+        // when its attempt counter goes back to one.
+        let source = self.node(old);
+        matches!(source.flags.lane(), Lane::Miss | Lane::Preheat)
+            // The task id alone does not commit to explicit-target outputs.
+            && source.flags.spelling() == self.node(new).flags.spelling()
+            && !self.extras.contains_key(&source.state)
+            && self.state(old).untouched_before(self.state(new))
+            && self.generation_of(new) != 0
+            && self.claimed_at_of(new) >= self.state(new).first_requested
+            && u32::from(self.dispatch_attempts_of(new)) == queue::MAX_BUILD_ATTEMPTS
     }
 
     pub(super) fn script_priority(&self, original: &str, replacement: &str) -> Option<i64> {
@@ -4289,8 +4301,11 @@ impl Graph {
                 ))
             })?;
         let saved = *self.state(old);
-        let lane = if self.node(new).flags.lane() == Lane::Human {
-            Lane::Human
+        let destination = self.node(new);
+        let lane = if destination.flags.lane() == Lane::Human
+            || (destination.status == Status::Failed && self.node(old).status == Status::Pending)
+        {
+            destination.flags.lane()
         } else {
             self.node(old).flags.lane()
         };
@@ -11791,6 +11806,73 @@ pub(super) mod tests {
         graph.add_demand(ix, 3);
         assert_eq!(graph.demand_of(ix), 3);
         assert!(!graph.dirty.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_failed_replacement_cannot_absorb_a_retry_or_a_later_request() {
+        let (mut tree, request) = crate::scheduler::drives::script_pair().unwrap();
+        tree.source = SubmissionSource::Preheat;
+        let original = request.task_id;
+        let next = request.replacement.unwrap();
+        let replacement = next.task_id().unwrap();
+        let other = SubmissionTree::from_enqueue_requests(tree.source, &[next]).unwrap();
+        let mut graph = Graph::default();
+        graph.merge(&tree, 123).unwrap();
+        graph.merge(&other, 1_000).unwrap();
+        let old = graph.node_ix(&original).unwrap();
+        let new = graph.node_ix(&replacement).unwrap();
+        let accepts = |g: &Graph| g.script_priority(&original, &replacement).is_some();
+        let attempts = u16::try_from(queue::MAX_BUILD_ATTEMPTS).unwrap();
+        graph.set_status(new, Status::Failed);
+        graph.state_mut(new).touch(3_000);
+        graph.edit_extra(new, |extra| {
+            extra.attempt = u8::try_from(queue::MAX_BUILD_ATTEMPTS + 1).unwrap();
+            extra.run_id = 11;
+            extra.dispatch_attempts = attempts;
+            extra.claimed_at = 2_000;
+        });
+        assert!(!accepts(&graph));
+        graph.edit_extra(new, |extra| extra.generation = 8);
+        assert!(accepts(&graph));
+        let flags = graph.node(new).flags;
+        graph.node_mut(new).flags = Flags::new(
+            flags.host(),
+            !flags.explicit(),
+            flags.preserve(),
+            flags.lane(),
+            &graph.profile(new),
+        );
+        assert!(!accepts(&graph));
+        graph.node_mut(new).flags = flags;
+        for count in [attempts - 1, attempts + 1] {
+            graph.edit_extra(new, |extra| extra.dispatch_attempts = count);
+            assert!(!accepts(&graph));
+        }
+        graph.edit_extra(new, |extra| extra.dispatch_attempts = attempts);
+        for first in [100, 123, 999, 2_001] {
+            graph.state_mut(new).first_requested = first;
+            assert!(!accepts(&graph));
+        }
+        graph.state_mut(new).first_requested = 1_000;
+        graph.state_mut(old).touch(1_000);
+        assert!(!accepts(&graph));
+        graph.state_mut(old).touch(123);
+        for lane in [Lane::Human, Lane::Operations] {
+            graph.edit_flags(old, |flags| flags.set_lane(lane));
+            assert!(!accepts(&graph));
+        }
+        graph.edit_flags(old, |flags| flags.set_lane(Lane::Miss));
+        assert!(accepts(&graph));
+        // Even a retry in the original second has a dispatch history.
+        graph.mark_claimed(old, 9, 124);
+        graph.settle_failed(old, None, 125);
+        assert_eq!(
+            graph.mutate(MutationKind::Retry, std::slice::from_ref(&original), 126),
+            1
+        );
+        assert_eq!(graph.attempt_of(old), FIRST_ATTEMPT);
+        assert!(!accepts(&graph));
+        assert!(graph.handoff_script(&original, &replacement).is_err());
     }
 
     #[test]
