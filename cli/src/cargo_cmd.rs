@@ -526,7 +526,7 @@ async fn run_original_workspace_build(
     let deferred_analysis = public_cache_mode.defer_analysis(config);
     let cache_policy_entries = deferred_cache_policy(deferred_analysis, analysis.as_ref());
     let prefetch_artifacts = prefetch_artifacts.as_deref();
-    let covered_units = prefetch_artifacts.map_or(0, <[PrefetchArtifact]>::len);
+    let covered_units = analysis.as_ref().map_or(0, verified_covered_units);
     run_cargo(&CargoRunPlan {
         project,
         analysis_facts: None,
@@ -1699,6 +1699,7 @@ impl MetadataArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 struct ResolvedDependency {
+    host_side: bool,
     package_key: PackageKey,
     crate_name: String,
     version: semver::Version,
@@ -1712,6 +1713,7 @@ struct WorkspacePrediction {
     current_total: usize,
     expanded_cached: usize,
     expanded_total: usize,
+    verified_units: usize,
     /// The build's unit graph as a per-side node table — what the
     /// wrapper's decision path resolves each compiled unit's cargo
     /// feature set and side from (stow#615). `None` when the lite pass
@@ -1744,6 +1746,7 @@ impl WorkspacePrediction {
             current_total: 0,
             expanded_cached: 0,
             expanded_total: 0,
+            verified_units: 0,
             unit_nodes: None,
             candidates: Vec::new(),
             missing_current: Vec::new(),
@@ -2020,7 +2023,7 @@ fn prediction_cache_key(
     project: &ProjectFacts,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"stow-prediction-cache-v3:");
+    hasher.update(b"stow-prediction-cache-v4:");
     hasher.update(expanded_cache_key.as_bytes());
     hasher.update(&[0]);
     hasher.update(&graph_inserted_at.to_le_bytes());
@@ -2193,68 +2196,54 @@ async fn analyze_workspace_prediction_from_units(
 /// into the enqueue set and the scheduler merge dedups against
 /// coverage.
 fn inexact_report_entries(
-    entries: &[DependencyGraphEntry],
+    entries: &[resolve::DirectUnit],
     expanded: &[ResolvedDependencyGraphEntry],
-    inexact_keys: &BTreeSet<(resolve::PackageKey, String)>,
-) -> stow_types::error::Result<Vec<DependencyGraphEntry>> {
+    inexact_keys: &BTreeSet<resolve::UnitKey>,
+) -> Vec<DependencyGraphEntry> {
     if inexact_keys.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let requested_features = |features_json: &str| {
-        serde_json::from_str::<Vec<String>>(features_json).map_err(|error| {
-            stow_types::stow_error!("inexact features_json `{features_json}`: {error}")
-        })
-    };
-    // Nodes whose only coverage is a superset, by expanded-graph
-    // position — then parents up to the direct-dep entries.
-    let mut inexact_at = Vec::new();
-    for (index, node) in expanded.iter().enumerate() {
-        for (pkg, features_json) in inexact_keys {
-            if pkg.crate_name == node.crate_name
-                && pkg.version == node.version
-                && requested_features(features_json)? == node.features
-            {
-                inexact_at.push(index);
-                break;
-            }
-        }
-    }
-    // Reverse dep edges, keyed like `dependencies` entries — a package
-    // may appear once per side, so host_side rides the key.
-    let mut parents = BTreeMap::<(&str, &semver::Version, bool), Vec<usize>>::new();
-    for (index, node) in expanded.iter().enumerate() {
+    // Analysis has checked the direct features against this graph. Walk
+    // reverse edges on the same package and side, including host twins.
+    let direct = entries
+        .iter()
+        .map(|entry| ((&entry.crate_name, &entry.version, entry.host_side), entry))
+        .collect::<BTreeMap<_, _>>();
+    let mut parents = BTreeMap::new();
+    for node in expanded {
+        let parent = (&node.crate_name, &node.version, node.host_side);
         for dep in &node.dependencies {
             parents
-                .entry((dep.crate_name.as_str(), &dep.version, dep.host_side))
-                .or_default()
-                .push(index);
+                .entry((&dep.crate_name, &dep.version, dep.host_side))
+                .or_insert_with(Vec::new)
+                .push(parent);
         }
     }
+    let mut frontier = inexact_keys
+        .iter()
+        .map(|(pkg, host)| (&pkg.crate_name, &pkg.version, *host))
+        .collect::<Vec<_>>();
     let mut roots = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut frontier = inexact_at;
-    while let Some(index) = frontier.pop() {
-        if !seen.insert(index) {
+    while let Some(key) = frontier.pop() {
+        if !seen.insert(key) {
             continue;
         }
-        let node = &expanded[index];
-        if let Some(entry) = entries.iter().find(|entry| {
-            entry.crate_name == node.crate_name
-                && entry.version == node.version
-                && entry.features == node.features
-        }) {
-            roots.push(entry.clone());
-            continue;
+        if let Some(entry) = direct.get(&key) {
+            roots.push(DependencyGraphEntry {
+                crate_name: entry.crate_name.clone(),
+                version: entry.version.clone(),
+                features: entry.features.clone(),
+            });
         }
-        frontier.extend(
-            parents
-                .get(&(node.crate_name.as_str(), &node.version, node.host_side))
-                .into_iter()
-                .flatten()
-                .copied(),
-        );
+        // A direct dependency can itself occur below another direct root.
+        if let Some(dependents) = parents.get(&key) {
+            frontier.extend(dependents);
+        }
     }
-    Ok(roots)
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 fn signed_local_tasks<'a>(
@@ -2344,7 +2333,7 @@ fn predict_from_inputs(
     let entries = dependencies
         .iter()
         .cloned()
-        .map(into_api_dependency)
+        .map(into_direct_unit)
         .collect::<stow_types::error::Result<Vec<_>>>()?;
     let non_additive = expanded.non_additive_features();
     let analysis = resolve::analyze_dependency_graph_with_non_additive(
@@ -2365,7 +2354,7 @@ fn predict_from_inputs(
     // node the analysis marked superset-served plus every direct-dep
     // entry above it (the edge re-derives the enqueue set; the
     // scheduler merge dedups the already-published interior).
-    let inexact_entries = inexact_report_entries(&entries, &expanded_in, &analysis.inexact_keys)?;
+    let inexact_entries = inexact_report_entries(&entries, &expanded_in, &analysis.inexact_keys);
     let mut analysis_by_key = index_analysis_entries(analysis.entries)?;
     let (current_cached, missing_current, mut candidates) =
         apply_dependency_analyses(dependencies, &mut analysis_by_key)?;
@@ -2388,6 +2377,7 @@ fn predict_from_inputs(
         current_total: entries.len(),
         expanded_cached: analysis.expanded_cached,
         expanded_total: analysis.expanded_total,
+        verified_units: analysis.verified_units,
         unit_nodes,
         candidates,
         missing_current,
@@ -3258,9 +3248,8 @@ const DIRECT_DEPENDENCY_DEPTH: usize = 1;
 fn direct_unit_dependencies(
     direct: &[workspace_deps::SelectedRegistryDependency],
 ) -> Vec<ResolvedDependency> {
-    // The unit graph records the edge per member per side; identical
-    // (crate, version, features) rows are one compiled unit — fold
-    // them or the analysis index would reject the duplicate (stow#551).
+    // Different workspace members may name the same compile. The same
+    // features on opposite sides still have independent profiles and edges.
     let mut seen = BTreeSet::new();
     direct
         .iter()
@@ -3269,9 +3258,11 @@ fn direct_unit_dependencies(
                 dependency.crate_name.clone(),
                 dependency.version.clone(),
                 dependency.features.clone(),
+                dependency.host_side,
             ))
         })
         .map(|dependency| ResolvedDependency {
+            host_side: dependency.host_side,
             package_key: PackageKey {
                 crate_name: dependency.crate_name.clone(),
                 version: dependency.version.clone(),
@@ -3285,17 +3276,18 @@ fn direct_unit_dependencies(
         .collect()
 }
 
-/// Per-dependency analysis rows keyed by (crate name, version, features).
+/// Per-dependency analysis rows keyed by (crate name, version, features, side).
 type AnalysisByKey = BTreeMap<
     (
         stow_types::identity::CrateName,
         semver::Version,
         Vec<String>,
+        bool,
     ),
     resolve::AnalysisEntry,
 >;
 
-/// Per-dependency analysis rows indexed by (crate name, version, features).
+/// Per-dependency analysis rows indexed by (crate name, version, features, side).
 /// A duplicate key means the resolver emitted two rows for one request
 /// entry — a bug — so this fails.
 fn index_analysis_entries(
@@ -3308,6 +3300,7 @@ fn index_analysis_entries(
             entry.dependency.crate_name.clone(),
             entry.dependency.version.clone(),
             entry.dependency.features.clone(),
+            entry.dependency.host_side,
         );
         if analysis_by_key.insert(key.clone(), entry).is_some() {
             return Err(stow_types::stow_error!(
@@ -3343,6 +3336,7 @@ fn apply_dependency_analyses(
             key_crate_name,
             dependency.version.clone(),
             dependency.features.clone(),
+            dependency.host_side,
         );
         let entry = analysis_by_key.remove(&key).ok_or_else(|| {
             stow_types::stow_error!(
@@ -3453,12 +3447,12 @@ fn prediction_fetch_lists(
     (artifacts, cache_policy_entries)
 }
 
-const PINNED_RESOLVER_STAMP_VERSION: u32 = 6;
+const PINNED_RESOLVER_STAMP_VERSION: u32 = 7;
 const MAX_PINNED_STAMPS_PER_WORKSPACE: usize = 16;
 
 /// Number of closure-verified, host-servable units proven by `analysis`.
 const fn verified_covered_units(analysis: &WorkspacePrediction) -> usize {
-    analysis.prefetch_artifacts.len()
+    analysis.verified_units
 }
 
 /// Whether a workspace's existing `Cargo.lock` already has every dependency
@@ -3473,14 +3467,9 @@ const fn workspace_already_fully_covered(analysis: &WorkspacePrediction) -> bool
 /// Whether a mirror workspace strictly improves closure-verified cache
 /// coverage compared to the workspace's own `Cargo.lock` (stow#1760).
 ///
-/// `expanded_cached` alone is an upper bound (it includes rows outside the
-/// root-anchored closure prefetch set, nonrelocatable local proc macros, and
-/// glibc-excluded rows); `prefetch_artifacts` holds the closure-verified,
-/// host-servable units. A mirror must prove at least one verified unit, must
-/// never regress verified covered units or increase verified uncovered units,
-/// and must strictly reduce verified uncovered units (or, when multi-variant
-/// prefetch entries saturate `expanded_total`, strictly increase verified
-/// units while strictly reducing uncovered packages).
+/// Compare requested units in the host-servable closure. The full catalog
+/// includes local programs and glibc exclusions. The download list also
+/// includes extra output shapes and artifacts outside the request.
 const fn pinned_mirror_improves_coverage(
     original: &WorkspacePrediction,
     mirror: &WorkspacePrediction,
@@ -3490,19 +3479,7 @@ const fn pinned_mirror_improves_coverage(
     if mirror_verified == 0 || mirror_verified < original_verified {
         return false;
     }
-    let original_uncovered = original.expanded_total.saturating_sub(original_verified);
-    let mirror_uncovered = mirror.expanded_total.saturating_sub(mirror_verified);
-    if mirror_uncovered > original_uncovered {
-        return false;
-    }
-    if mirror_uncovered < original_uncovered {
-        return true;
-    }
-    let original_expanded_uncovered = original
-        .expanded_total
-        .saturating_sub(original.expanded_cached);
-    let mirror_expanded_uncovered = mirror.expanded_total.saturating_sub(mirror.expanded_cached);
-    mirror_verified > original_verified && mirror_expanded_uncovered < original_expanded_uncovered
+    mirror.expanded_total - mirror_verified < original.expanded_total - original_verified
 }
 
 /// Whether a post-upgrade mirror analysis strictly improves verified coverage
@@ -4175,7 +4152,7 @@ fn prune_stamp_dir(dir: &Path) {
 fn seed_from_mirror_analysis(
     mirror_analysis: WorkspacePrediction,
 ) -> (crate::daemon::session::Seed, usize) {
-    let covered_units = mirror_analysis.prefetch_artifacts.len();
+    let covered_units = verified_covered_units(&mirror_analysis);
     let semantic_fallback_enabled = mirror_analysis
         .unit_nodes
         .as_ref()
@@ -5154,9 +5131,9 @@ async fn validate_pinned_lockfile(
     Ok(false)
 }
 
-fn into_api_dependency(
+fn into_direct_unit(
     dependency: ResolvedDependency,
-) -> stow_types::error::Result<DependencyGraphEntry> {
+) -> stow_types::error::Result<resolve::DirectUnit> {
     let crate_name = stow_types::identity::CrateName::parse(dependency.crate_name.as_str())
         .map_err(|error| {
             stow_types::stow_error!(
@@ -5164,8 +5141,9 @@ fn into_api_dependency(
                 dependency.crate_name
             )
         })?;
-    Ok(DependencyGraphEntry {
+    Ok(resolve::DirectUnit {
         crate_name,
+        host_side: dependency.host_side,
         version: dependency.version,
         features: dependency.features,
     })
@@ -7981,6 +7959,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inexact_report_does_not_walk_up_a_matching_host_twin() {
+        use stow_types::api::{DependencyGraphEntry, ResolvedDependencyGraphDependency};
+        let target = graph_entry("shared", "1.0.0", false);
+        let host = graph_entry("shared", "1.0.0", true);
+        let parent = |name, dependency: &stow_types::api::ResolvedDependencyGraphEntry| {
+            let mut root = graph_entry(name, "1.0.0", false);
+            root.dependencies.push(ResolvedDependencyGraphDependency {
+                crate_name: dependency.crate_name.clone(),
+                version: dependency.version.clone(),
+                host_side: dependency.host_side,
+                profile: dependency.profile.clone(),
+            });
+            root
+        };
+        let client = parent("client", &target);
+        let tool = parent("tool", &host);
+        let outer = parent("outer", &client);
+        let entries = [&client, &outer, &tool, &host].map(|root| crate::resolve::DirectUnit {
+            host_side: root.host_side,
+            crate_name: root.crate_name.clone(),
+            version: root.version.clone(),
+            features: Vec::new(),
+        });
+        let keys = std::collections::BTreeSet::from([(
+            crate::resolve::PackageKey {
+                crate_name: target.crate_name.clone(),
+                version: target.version.clone(),
+            },
+            false,
+        )]);
+        let report =
+            super::inexact_report_entries(&entries, &[host, target, client, tool, outer], &keys);
+        assert_eq!(
+            report,
+            [&entries[0], &entries[1]].map(|entry| DependencyGraphEntry {
+                crate_name: entry.crate_name.clone(),
+                version: entry.version.clone(),
+                features: Vec::new(),
+            })
+        );
+    }
+
     /// The map `build_serve_map` produces with no index rows — these
     /// tests exercise the local half's unit set alone.
     fn local_only_map(
@@ -8891,6 +8912,7 @@ mod tests {
             unit_nodes: None,
             candidates: Vec::new(),
             missing_current: Vec::new(),
+            verified_units: cached,
             prefetch_artifacts: prefetch_ledger(cached),
             cache_policy_entries: Vec::new(),
             inexact_entries: Vec::new(),
@@ -9540,6 +9562,7 @@ mod tests {
             unit_nodes: None,
             candidates: Vec::new(),
             missing_current: Vec::new(),
+            verified_units: verified,
             prefetch_artifacts: prefetch_ledger(verified),
             cache_policy_entries: Vec::new(),
             inexact_entries: Vec::new(),
@@ -9548,9 +9571,10 @@ mod tests {
 
         // Original (`ripgrep`-shaped): 39/41 verified; mirror raises loose
         // `expanded_cached` to 40/41 while actual closure-verified
-        // `prefetch_artifacts` regresses to 34 -> MUST be rejected.
+        // units regress to 34 even though the mirror downloads more files.
         let original = prediction(39, 41, 39);
-        let regressed = prediction(40, 41, 34);
+        let mut regressed = prediction(40, 41, 34);
+        regressed.prefetch_artifacts = prefetch_ledger(45);
         assert!(!super::pinned_mirror_improves_coverage(
             &original, &regressed
         ));
@@ -9579,8 +9603,9 @@ mod tests {
         ));
 
         // Loose `expanded_cached == expanded_total` is NOT fully covered when
-        // verified `prefetch_artifacts` is still below `expanded_total`.
-        let loose_full_unverified = prediction(41, 41, 34);
+        // several files download for the same verified unit.
+        let mut loose_full_unverified = prediction(41, 41, 34);
+        loose_full_unverified.prefetch_artifacts = prefetch_ledger(47);
         assert!(!super::workspace_already_fully_covered(
             &loose_full_unverified
         ));
@@ -9748,6 +9773,7 @@ mod tests {
             current_total,
             expanded_cached: current_cached,
             expanded_total: current_total,
+            verified_units: 0,
             unit_nodes: None,
             candidates,
             missing_current: Vec::new(),
