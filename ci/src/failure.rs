@@ -182,6 +182,35 @@ fn failed_script(line: &str) -> Option<String> {
     Some(format!("{name}@{version}"))
 }
 
+/// Cargo prefixes script output with two spaces. Do not attribute diagnostics
+/// following another top-level message to the preceding failed script.
+fn script_line<'a>(script: &'a mut Option<String>, line: &'a str) -> Option<(&'a str, &'a str)> {
+    if let Some(text) = line.strip_prefix("  ") {
+        return Some((script.as_deref()?, text));
+    }
+    if !line.is_empty() && line != "Caused by:" {
+        *script = failed_script(line);
+    }
+    None
+}
+
+/// A nested lookup only requests the dispatched package's locked metadata.
+/// It provides no evidence for publication or a source-failure verdict.
+pub fn missing_script_metadata(stderr: &[u8], task: &stow_types::api::BuildTaskPayload) -> bool {
+    let owner = format!("{}@{}", task.crate_name, task.version);
+    let mut script = None;
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        script_line(&mut script, line).is_some_and(|(package, message)| {
+            package == owner
+                && (message.contains("Updating crates.io index")
+                    || message.contains("error: failed to download `")
+                    || message.contains("failed to download replaced source registry `crates-io`")
+                    || (message.contains("failed to download") && message.contains("crates.io"))
+                    || message.contains("no matching package named"))
+        })
+    })
+}
+
 /// Cargo may relay compiler diagnostics as package warnings or in the
 /// indented output of a failed build script. Keep the latter attribution
 /// only inside that package's output block.
@@ -191,13 +220,11 @@ fn native_diagnostics(stderr: &[u8], cargo_home: &Path) -> BTreeSet<SourceDiagno
     let mut script = None;
     let mut diagnostics = BTreeSet::new();
     for line in text.lines() {
-        if !line.starts_with("  ") && !line.is_empty() && line != "Caused by:" {
-            script = failed_script(line);
-        }
+        let output = script_line(&mut script, line);
         let warning = line
             .strip_prefix("warning: ")
             .and_then(|s| s.split_once(": "));
-        let attributed = warning.or_else(|| Some((script.as_deref()?, line.strip_prefix("  ")?)));
+        let attributed = warning.or(output);
         if let Some((package, diagnostic)) = attributed
             && let Some(evidence) = native_error(package, diagnostic, &source_root)
         {
