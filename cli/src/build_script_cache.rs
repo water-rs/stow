@@ -120,17 +120,38 @@ struct LinuxSystemHeadersMemo {
 
 #[cfg(target_os = "linux")]
 impl LinuxSystemHeadersMemo {
-    // Any event, including a queue overflow or the loss of a watch, retires
-    // the whole snapshot. Never consume a change and reuse its descriptor.
+    // Every script keeps the snapshot that supplied its key. An event, including
+    // overflow or watch loss, must remain visible to all of them after a rescan.
     fn unchanged(&self) -> std::io::Result<bool> {
-        use rustix::io::{Errno, read};
-        // Room for an inotify_event and a name of NAME_MAX bytes plus NUL.
-        let mut buf = [0u8; size_of::<libc::inotify_event>() + 256];
-        match read(&self.events, &mut buf[..]) {
-            Err(Errno::AGAIN) => Ok(true),
-            Err(err) => Err(err.into()),
-            Ok(_) => Ok(false),
+        Ok(rustix::io::ioctl_fionread(&self.events)? == 0)
+    }
+
+    // Watch the components that select the linked input too. Watching only
+    // the final inode misses a rename of an intermediate alias.
+    fn watch_link(events: &rustix::fd::OwnedFd, link: &Path) -> std::io::Result<()> {
+        use rustix::fs::inotify::{self, WatchFlags as Flags};
+        let mut pending = vec![link.to_owned()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(path) = pending.pop() {
+            for part in path.ancestors() {
+                if !seen.insert(part.to_owned()) {
+                    break;
+                }
+                inotify::add_watch(
+                    events,
+                    part,
+                    Flags::DONT_FOLLOW | Flags::MASK_ADD | Flags::DELETE_SELF | Flags::MOVE_SELF,
+                )?;
+                if part.symlink_metadata()?.is_symlink() {
+                    pending.push(
+                        part.parent()
+                            .expect("a symlink has a parent")
+                            .join(fs::read_link(part)?),
+                    );
+                }
+            }
         }
+        Ok(())
     }
 
     fn scan(root: &Path) -> Result<Self, String> {
@@ -148,10 +169,12 @@ impl LinuxSystemHeadersMemo {
                     | Flags::MODIFY
                     | Flags::MOVE
                     | Flags::MOVE_SELF
-                    | Flags::ONLYDIR,
-            )
-            .map(|_| ())
-            .map_err(std::io::Error::from)
+                    | Flags::MASK_ADD,
+            )?;
+            if dir.symlink_metadata()?.is_symlink() {
+                Self::watch_link(&events, dir)?;
+            }
+            Ok(())
         };
         let digest = scan_linux_system_headers(root, &watch)?;
         let snapshot = Self {
@@ -174,14 +197,33 @@ pub struct BuildScriptRuntime {
     pub(crate) compilers: crate::toolchain::CompilerContext,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     slots: Arc<tokio::sync::Semaphore>,
+    // A cold probe can scan the entire include tree. Queue excess lookups
+    // here so sandbox setup and pipe reads can reach the blocking executor.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    lookups: Arc<tokio::sync::Semaphore>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     script_spawned: tokio::sync::Notify,
     // Every cache served by this process sees the same system include tree.
     #[cfg(target_os = "linux")]
-    linux_system_headers: Mutex<Option<LinuxSystemHeadersMemo>>,
+    linux_system_headers: Mutex<Option<Arc<LinuxSystemHeadersMemo>>>,
 }
 
 impl BuildScriptRuntime {
+    async fn lookup<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let permit = Arc::clone(&self.lookups)
+            .acquire_owned()
+            .await
+            .expect("the daemon never closes lookup admission");
+        smol::unblock(move || {
+            // A cancelled request can outlive its caller in the worker pool.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let _permit = permit;
+            work()
+        })
+        .await
+    }
+
     /// Heel waits for each admitted child on the same executor async-fs
     /// uses. Leave one filesystem worker per CPU even when all slots run.
     pub(crate) fn configure_blocking_workers() -> std::io::Result<()> {
@@ -199,15 +241,15 @@ impl BuildScriptRuntime {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Default for BuildScriptRuntime {
     fn default() -> Self {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
             compilers: crate::toolchain::CompilerContext::default(),
             #[cfg(target_os = "linux")]
             linux_system_headers: Mutex::default(),
             #[cfg(test)]
             script_spawned: tokio::sync::Notify::new(),
-            slots: Arc::new(tokio::sync::Semaphore::new(
-                std::thread::available_parallelism().map_or(1, usize::from),
-            )),
+            slots: Arc::new(tokio::sync::Semaphore::new(workers)),
+            lookups: Arc::new(tokio::sync::Semaphore::new(workers)),
         }
     }
 }
@@ -407,12 +449,10 @@ impl BuildScriptDaemonCache {
     }
 
     #[cfg(target_os = "linux")]
-    fn probe_linux_system_headers(&self) -> Result<Option<[u8; 32]>, String> {
-        self.probe_linux_system_headers_in(Path::new(LINUX_SYSTEM_USR_DIR))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn probe_linux_system_headers_in(&self, usr_root: &Path) -> Result<Option<[u8; 32]>, String> {
+    fn probe_linux_system_headers_in(
+        &self,
+        usr_root: &Path,
+    ) -> Result<Arc<LinuxSystemHeadersMemo>, String> {
         let mut guard = self
             .runtime
             .linux_system_headers
@@ -424,12 +464,11 @@ impl BuildScriptDaemonCache {
             {
                 memo
             }
-            _ => LinuxSystemHeadersMemo::scan(usr_root)?,
+            _ => Arc::new(LinuxSystemHeadersMemo::scan(usr_root)?),
         };
-        let digest = snapshot.digest;
-        *guard = Some(snapshot);
+        *guard = Some(snapshot.clone());
         drop(guard);
-        Ok(digest)
+        Ok(snapshot)
     }
 }
 
@@ -459,6 +498,8 @@ enum LookupOutcome {
 #[derive(Debug, Clone)]
 struct PreparedBuildScript {
     cache_key: String,
+    #[cfg(target_os = "linux")]
+    headers: Arc<LinuxSystemHeadersMemo>,
     pkg_name: String,
     pkg_version: String,
     real_binary_sha256: String,
@@ -646,23 +687,25 @@ pub async fn handle_build_script_plan(
     let toolchain_for_lookup = Arc::clone(&toolchain);
     let output_roots_for_lookup = output_roots.clone();
     let lookup_span = tracing::Span::current();
-    let lookup = smol::unblock(move || {
-        lookup_span.in_scope(|| {
-            lookup_build_script_blocking(
-                &config_for_lookup,
-                &bs_for_lookup,
-                &cc_for_lookup,
-                &toolchain_for_lookup,
-                &registry_sources,
-                &output_roots_for_lookup,
-                &real_executable,
-                &args,
-                invocation_env,
-                &cwd,
-            )
+    let lookup = bs_cache
+        .runtime
+        .lookup(move || {
+            lookup_span.in_scope(|| {
+                lookup_build_script_blocking(
+                    &config_for_lookup,
+                    &bs_for_lookup,
+                    &cc_for_lookup,
+                    &toolchain_for_lookup,
+                    &registry_sources,
+                    &output_roots_for_lookup,
+                    &real_executable,
+                    &args,
+                    invocation_env,
+                    &cwd,
+                )
+            })
         })
-    })
-    .await;
+        .await;
 
     let prepared = match lookup? {
         LookupOutcome::Hit { stdout, stderr } => {
@@ -760,6 +803,10 @@ fn try_serve_cached_build_script(
             &prepared.invocation_env,
         ) {
             Ok(Some(manifest)) => {
+                #[cfg(target_os = "linux")]
+                if !prepared.headers.unchanged().unwrap_or(false) {
+                    return Ok(Some(LookupOutcome::Passthrough));
+                }
                 if !materialize_out_dir(
                     &slot_dir.join(OUT_SUBDIR_NAME),
                     &prepared.out_dir,
@@ -847,6 +894,19 @@ fn prepare_build_script(
         }
     };
 
+    #[cfg(target_os = "linux")]
+    let (native_probes, headers) = {
+        let mut probes = native_probes;
+        let headers = bs_cache
+            .probe_linux_system_headers_in(Path::new(LINUX_SYSTEM_USR_DIR))
+            .inspect_err(
+                |error| tracing::debug!(%error, "cannot verify system headers for build script"),
+            )
+            .ok()?;
+        probes.linux_system_headers = headers.digest;
+        (probes, headers)
+    };
+
     let hashed_deps = match collect_and_hash_dep_paths(bs_cache, &invocation_env, cwd) {
         Ok(deps) => deps,
         Err(error) => {
@@ -876,6 +936,8 @@ fn prepare_build_script(
 
     Some(PreparedBuildScript {
         cache_key,
+        #[cfg(target_os = "linux")]
+        headers,
         pkg_name: eligible.pkg_name,
         pkg_version: eligible.pkg_version,
         real_binary_sha256,
@@ -976,6 +1038,12 @@ fn try_record_build_script(
     stdout: &[u8],
     stderr: &[u8],
 ) -> stow_types::error::Result<()> {
+    #[cfg(target_os = "linux")]
+    if !prepared.headers.unchanged()? {
+        return Err(stow_types::stow_error!(
+            "system headers changed while the build script ran"
+        ));
+    }
     if prepared
         .compilers
         .iter()
@@ -2144,10 +2212,6 @@ fn probe_native_toolchains_under_env(
         cwd,
         &mut probes,
     );
-    #[cfg(target_os = "linux")]
-    {
-        probes.linux_system_headers = bs_cache.probe_linux_system_headers()?;
-    }
     Ok(probes)
 }
 
@@ -2536,128 +2600,113 @@ fn canonical_relative_path_bytes(rel: &Path) -> Vec<u8> {
     out
 }
 
-#[cfg(any(target_os = "linux", test))]
-const INCLUDE_DIR_ENTRY_DIR: u8 = 1;
-#[cfg(any(target_os = "linux", test))]
-const INCLUDE_DIR_ENTRY_FILE: u8 = 2;
-#[cfg(any(target_os = "linux", test))]
-const INCLUDE_DIR_ENTRY_SYMLINK: u8 = 3;
-#[cfg(any(target_os = "linux", test))]
-const INCLUDE_DIR_ENTRY_OTHER: u8 = 4;
-
-#[cfg(any(target_os = "linux", test))]
-struct IncludeDirEntry {
-    rel_path: Vec<u8>,
-    file_type: u8,
-    len: u64,
-    mtime_nanos: u128,
-    #[cfg(unix)]
-    ctime_nanos: i128,
-    #[cfg(unix)]
-    ino: u64,
-    symlink_target: Option<Vec<u8>>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn include_dir_entry_from_metadata(
-    rel_path: Vec<u8>,
-    path: &Path,
-    meta: &fs::Metadata,
-) -> Option<IncludeDirEntry> {
-    let ft = meta.file_type();
-    let (file_type, symlink_target) = if ft.is_dir() {
-        (INCLUDE_DIR_ENTRY_DIR, None)
-    } else if ft.is_file() {
-        (INCLUDE_DIR_ENTRY_FILE, None)
-    } else if ft.is_symlink() {
-        let target = fs::read_link(path).ok()?;
-        (
-            INCLUDE_DIR_ENTRY_SYMLINK,
-            Some(target.as_os_str().as_encoded_bytes().to_vec()),
-        )
-    } else {
-        (INCLUDE_DIR_ENTRY_OTHER, None)
-    };
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    #[cfg(unix)]
-    let (ctime_nanos, ino) = {
-        use std::os::unix::fs::MetadataExt as _;
-        (
-            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-            meta.ino(),
-        )
-    };
-    Some(IncludeDirEntry {
-        rel_path,
-        file_type,
-        len: meta.len(),
-        mtime_nanos,
-        #[cfg(unix)]
-        ctime_nanos,
-        #[cfg(unix)]
-        ino,
-        symlink_target,
-    })
-}
-
 #[cfg(test)]
 fn fingerprint_include_dir(root: &Path) -> Option<[u8; 32]> {
     scan_include_dir(root, &|_| Ok(())).ok()
 }
 
-/// Arm each directory before opening it. A concurrent edit then either
-/// appears in this walk or invalidates the entire snapshot.
+#[cfg(any(target_os = "linux", test))]
+fn hash_header_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A concurrent replacement must not turn the scan into a blocking FIFO read.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other(format!(
+            "expected regular file {}",
+            path.display()
+        )));
+    }
+    crate::toolchain::hash_reader(file)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn hash_header_input(
+    hasher: &mut blake3::Hasher,
+    meta: &fs::Metadata,
+    input: &Path,
+) -> std::io::Result<()> {
+    let modified = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?;
+    hasher.update(&modified.as_nanos().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        hasher.update(&meta.ctime().to_le_bytes());
+        hasher.update(&meta.ctime_nsec().to_le_bytes());
+        hasher.update(&meta.ino().to_le_bytes());
+    }
+    if meta.is_dir() {
+        hasher.update(b"dir\0");
+    } else if meta.is_file() {
+        hash_field(hasher, b"file", &hash_header_file(input)?);
+    } else {
+        return Err(std::io::Error::other(format!(
+            "special file {}",
+            input.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Arm each directory before enumerating it. The entries in a linked
+/// directory can be outside the original include or pkg-config tree.
 #[cfg(any(target_os = "linux", test))]
 fn scan_include_dir(
     root: &Path,
     watch: &impl Fn(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<[u8; 32]> {
-    let mut entries = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
     let mut dirs = vec![root.to_owned()];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"include-dir-v2\0");
     while let Some(dir) = dirs.pop() {
         watch(&dir)?;
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
+        if !visited.insert(dir.canonicalize()?) {
+            continue;
+        }
+        let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_unstable_by_key(fs::DirEntry::file_name);
+        for entry in entries {
             let path = entry.path();
-            let meta = entry.metadata()?;
             let rel = path.strip_prefix(root).expect("walk stays below root");
-            entries.push(
-                include_dir_entry_from_metadata(canonical_relative_path_bytes(rel), &path, &meta)
-                    .ok_or_else(|| std::io::Error::other(format!("read link {}", path.display())))?,
-            );
+            hash_field(&mut hasher, b"rel", &canonical_relative_path_bytes(rel));
+            let meta = entry.metadata()?;
+            let linked = meta.is_symlink();
+            let target;
+            let (input, meta) = if linked {
+                watch(&path)?;
+                let link = fs::read_link(&path)?;
+                hash_field(&mut hasher, b"sym", link.as_os_str().as_encoded_bytes());
+                target = path.canonicalize()?;
+                hash_field(
+                    &mut hasher,
+                    b"target",
+                    target.as_os_str().as_encoded_bytes(),
+                );
+                (&target, target.symlink_metadata()?)
+            } else {
+                (&path, meta)
+            };
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // Changes through another name need not notify this directory.
+                if meta.is_file() && !linked && meta.nlink() > 1 {
+                    watch(&path)?;
+                }
+            }
+            hash_header_input(&mut hasher, &meta, input)?;
             if meta.is_dir() {
                 dirs.push(path);
-            }
-        }
-    }
-    entries.sort_unstable_by(|a, b| {
-        a.rel_path
-            .cmp(&b.rel_path)
-            .then_with(|| a.file_type.cmp(&b.file_type))
-    });
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"include-dir-v1\0");
-    for entry in entries {
-        hash_field(&mut hasher, b"rel", &entry.rel_path);
-        hasher.update(&[entry.file_type]);
-        hasher.update(&entry.len.to_le_bytes());
-        hasher.update(&entry.mtime_nanos.to_le_bytes());
-        #[cfg(unix)]
-        {
-            hasher.update(&entry.ctime_nanos.to_le_bytes());
-            hasher.update(&entry.ino.to_le_bytes());
-        }
-        match &entry.symlink_target {
-            Some(target) => {
-                hasher.update(&[1]);
-                hash_field(&mut hasher, b"sym", target);
-            }
-            None => {
-                hasher.update(&[0]);
             }
         }
     }
@@ -2665,8 +2714,15 @@ fn scan_include_dir(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn is_directory(path: &Path) -> std::io::Result<bool> {
-    match fs::metadata(path) {
+fn is_directory(
+    path: &Path,
+    watch: &impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            watch(path)?;
+            Ok(path.metadata()?.is_dir())
+        }
         Ok(meta) => Ok(meta.is_dir()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -2684,7 +2740,7 @@ fn collect_linux_system_roots(
     let mut candidates = vec![usr_root.join("include")];
     for name in ["share", "lib", "lib64"] {
         let parent = usr_root.join(name);
-        if !is_directory(&parent)? {
+        if !is_directory(&parent, watch)? {
             continue;
         }
         watch(&parent)?;
@@ -2699,7 +2755,7 @@ fn collect_linux_system_roots(
             }
             let kind = entry.file_type()?;
             let path = entry.path();
-            if kind.is_dir() || (kind.is_symlink() && is_directory(&path)?) {
+            if kind.is_dir() || (kind.is_symlink() && is_directory(&path, watch)?) {
                 watch(&path)?;
                 candidates.push(path.join("pkgconfig"));
             }
@@ -2726,7 +2782,7 @@ fn scan_linux_system_headers(
     let mut found = false;
     for root in roots {
         let failure = |e| format!("fingerprint system root {}: {e}", root.display());
-        if !is_directory(&root).map_err(failure)? {
+        if !is_directory(&root, watch).map_err(failure)? {
             continue;
         }
         let digest = scan_include_dir(&root, watch).map_err(failure)?;
@@ -3828,10 +3884,8 @@ fn pinned_slot_name(out_dir_str: &str) -> String {
 }
 
 fn blake3_file_uncached(path: &Path) -> std::io::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(&mut file)?;
-    Ok(hasher.finalize().to_hex().to_string())
+    let hash = crate::toolchain::blake3_file_uncached(path)?;
+    Ok(blake3::Hash::from(hash).to_hex().to_string())
 }
 
 pub fn file_contains_any_bytes(
@@ -5473,6 +5527,24 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cold_lookups_and_running_scripts_have_independent_admission() {
+        let runtime = super::BuildScriptRuntime::default();
+        let workers = std::thread::available_parallelism().unwrap().get();
+        let permits = u32::try_from(workers).unwrap();
+        let busy = runtime.lookups.try_acquire_many(permits).unwrap();
+        let probe = runtime.lookup(|| std::env::current_dir().unwrap());
+        tokio::pin!(probe);
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        let scripts = runtime.slots.try_acquire_many(permits).unwrap();
+        drop(busy);
+        // Even with all children running, a cache hit can still complete.
+        assert_eq!(probe.await, std::env::current_dir().unwrap());
+        assert_eq!(runtime.lookups.available_permits(), workers);
+        drop(scripts);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn build_script_burst_drains_across_cache_directories() {
         use std::sync::Arc;
         use std::time::Duration;
@@ -5556,6 +5628,7 @@ mod tests {
                 .expect("a pending script must finish");
         }
         assert_eq!(runtime.slots.available_permits(), slots);
+        assert_eq!(runtime.lookups.available_permits(), slots);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -6416,6 +6489,7 @@ mod tests {
                 cache_key_with_linux_headers(&roots, Some(fp_before_replace))
             );
 
+            std::fs::write(include_dir.join("other.h"), bytes_v1).unwrap();
             let alias = include_dir.join("alias.h");
             retarget_symlink(Path::new("stdio.h"), &alias);
             let fp_sym1 = super::fingerprint_include_dir(&include_dir).expect("sym1");
@@ -6423,6 +6497,9 @@ mod tests {
             retarget_symlink(Path::new("other.h"), &alias);
             let fp_sym2 = super::fingerprint_include_dir(&include_dir).expect("sym2");
             assert_ne!(fp_sym2, fp_sym1);
+            std::fs::remove_file(include_dir.join("other.h")).unwrap();
+            assert!(super::fingerprint_include_dir(&include_dir).is_none());
+            std::fs::remove_file(alias).unwrap();
             assert_ne!(
                 cache_key_with_linux_headers(&roots, Some(fp_sym2)),
                 cache_key_with_linux_headers(&roots, Some(fp_sym1))
@@ -6533,8 +6610,9 @@ mod tests {
         let runtime = std::sync::Arc::new(super::BuildScriptRuntime::default());
         let a = BuildScriptDaemonCache::new(runtime.clone());
         let b = BuildScriptDaemonCache::new(runtime);
-        let probe =
-            |cache: &BuildScriptDaemonCache| cache.probe_linux_system_headers_in(root).unwrap();
+        let probe = |cache: &BuildScriptDaemonCache| {
+            cache.probe_linux_system_headers_in(root).unwrap().digest
+        };
         assert_eq!(probe(&a), None);
         let include = root.join("include/sub");
         std::fs::create_dir_all(&include).unwrap();
@@ -6554,6 +6632,171 @@ mod tests {
         assert_ne!(probe(&a), Some(changed));
         std::fs::remove_dir_all(pkg).unwrap();
         assert_eq!(probe(&b), Some(changed));
+    }
+
+    #[test]
+    fn header_bytes_change_the_key_even_with_identical_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = OutputRoots::new(tmp.path().join("target"), None);
+        let input = tmp.path().join("a.h");
+        std::fs::write(&input, b"v1").unwrap();
+        let frozen = input.metadata().unwrap();
+        let key = || {
+            let mut hasher = blake3::Hasher::new();
+            super::hash_header_input(&mut hasher, &frozen, &input).unwrap();
+            cache_key_with_linux_headers(&roots, Some(*hasher.finalize().as_bytes()))
+        };
+        let old = key();
+        std::fs::write(&input, b"v2").unwrap();
+        assert_ne!(key(), old);
+        std::fs::write(&input, b"v1").unwrap();
+        assert_eq!(key(), old);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scripts_retain_their_header_watch_across_rescans_and_restored_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pkg = root.join("lib/arch/pkgconfig");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let input = pkg.join("demo.pc");
+        std::fs::write(&input, b"Version: 1").unwrap();
+        let cache = BuildScriptDaemonCache::default();
+        let probe = || cache.probe_linux_system_headers_in(root).unwrap();
+        let old = probe();
+        let other = probe();
+        assert!(std::sync::Arc::ptr_eq(&old, &other));
+        std::fs::write(&input, b"Version: 2").unwrap();
+        let changed = probe();
+        assert_ne!(old.digest, changed.digest);
+        std::fs::write(&input, b"Version: 1").unwrap();
+        let new = probe();
+        for prior in [old, other, changed] {
+            assert!(!prior.unchanged().unwrap());
+        }
+        assert!(new.unchanged().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn changed_system_inputs_prevent_hit_and_store_even_after_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("usr");
+        let header = root.join("include/a.h");
+        let out_dir = tmp.path().join("out");
+        let output = out_dir.join("binding.rs");
+        std::fs::create_dir_all(header.parent().unwrap()).unwrap();
+        std::fs::create_dir(&out_dir).unwrap();
+        std::fs::write(&header, b"v1").unwrap();
+        let config = test_config(&tmp.path().join("cache"), true);
+        let cache = BuildScriptDaemonCache::default();
+        let headers = cache.probe_linux_system_headers_in(&root).unwrap();
+        let roots = OutputRoots::new(tmp.path().to_owned(), None);
+        let prepared = super::PreparedBuildScript {
+            cache_key: cache_key_with_linux_headers(&roots, headers.digest),
+            headers,
+            pkg_name: "demo".into(),
+            pkg_version: "1.0.0".into(),
+            real_binary_sha256: "hash".into(),
+            manifest_dir: tmp.path().to_owned(),
+            out_dir,
+            real_exe: tmp.path().join("build-script-build"),
+            cwd: tmp.path().to_owned(),
+            invocation_env: Vec::new(),
+            dep_paths: Vec::new(),
+            resolved_rustc: None,
+            compilers: Vec::new(),
+            apple_sdk_path: None,
+        };
+        let scripts = super::build_scripts_cache_dir(&config);
+        let lookup = || {
+            super::try_serve_cached_build_script(
+                &scripts.join(&prepared.cache_key),
+                &scripts.join(super::LOCKS_SUBDIR_NAME),
+                &cache,
+                &prepared,
+            )
+            .unwrap()
+        };
+        let record = || super::try_record_build_script(&config, &cache, &prepared, b"", b"");
+        std::fs::write(&output, b"old").unwrap();
+        record().unwrap();
+        assert!(matches!(lookup(), Some(LookupOutcome::Hit { .. })));
+        std::fs::write(&header, b"v2").unwrap();
+        std::fs::write(&output, b"new").unwrap();
+        std::fs::write(&header, b"v1").unwrap();
+        assert!(
+            cache
+                .probe_linux_system_headers_in(&root)
+                .unwrap()
+                .unchanged()
+                .unwrap()
+        );
+        assert!(matches!(lookup(), Some(LookupOutcome::Passthrough)));
+        assert!(
+            record()
+                .unwrap_err()
+                .to_string()
+                .contains("system headers changed")
+        );
+        assert_eq!(std::fs::read(output).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_system_root_cannot_seed_a_negative_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        std::fs::create_dir(&share).unwrap();
+        retarget_symlink(Path::new("missing"), &share.join("pkgconfig"));
+        assert!(super::fingerprint_linux_system_headers(tmp.path()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_header_inputs_invalidate_the_original_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("usr");
+        let headers = root.join("include");
+        std::fs::create_dir_all(&headers).unwrap();
+        let sdk = tmp.path().join("sdk");
+        let next = tmp.path().join("next");
+        let alias = tmp.path().join("current");
+        for path in [&sdk, &next] {
+            std::fs::create_dir_all(path.join("include")).unwrap();
+            std::fs::write(path.join("include/a.h"), b"first").unwrap();
+            std::fs::write(path.join("b.h"), b"third").unwrap();
+        }
+        retarget_symlink(&sdk, &alias);
+        retarget_symlink(&alias.join("include"), &headers.join("system"));
+        retarget_symlink(&alias.join("b.h"), &headers.join("b.h"));
+        let external = tmp.path().join("hard.h");
+        std::fs::write(&external, b"first").unwrap();
+        std::fs::hard_link(&external, headers.join("hard.h")).unwrap();
+        let cache = BuildScriptDaemonCache::default();
+        let probe = || cache.probe_linux_system_headers_in(&root).unwrap();
+        let mut prior = probe();
+        for path in [sdk.join("include/a.h"), sdk.join("b.h"), external] {
+            std::fs::write(path, b"other").unwrap();
+            let new = probe();
+            assert!(!prior.unchanged().unwrap());
+            assert_ne!(prior.digest, new.digest);
+            prior = new;
+        }
+        retarget_symlink(&next, &alias);
+        assert!(!prior.unchanged().unwrap());
+        assert_ne!(prior.digest, probe().digest);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_special_header_cannot_block_the_daemon_or_seed_a_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("a.h");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+        assert!(super::hash_header_file(&fifo).is_err());
+        assert!(super::fingerprint_include_dir(tmp.path()).is_none());
     }
 
     #[test]
