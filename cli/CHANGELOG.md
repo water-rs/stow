@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/water-rs/stow/compare/stow-cli/v0.32.0...stow-cli/v0.33.0) - 2027-01-01
+
+### Fixed
+
+- *(cli)* [**breaking**] verify native archive conflicts against signed dependencies
+- *(cli)* keep idle FIFOs from blocking the Linux sandbox
+- *(cli)* bind predicted coverage to the requested Cargo units
+
+### Other
+
+- Merge pull request #2604 from water-rs/fix/native-evidence-2602
+- Merge pull request #2598 from water-rs/fix/landlock-2596
+
 ## [0.32.0](https://github.com/water-rs/stow/compare/stow-cli/v0.31.1...stow-cli/v0.32.0) - 2027-01-01
 
 ### Fixed
