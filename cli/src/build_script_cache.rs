@@ -2728,7 +2728,7 @@ fn scan_include_dir(
             })?;
         }
         drop(jobs);
-        scan_header_tree(root, watch, workers, |entry| {
+        scan_header_tree(root, watch, |entry| {
             let (reply, result) = std::sync::mpsc::channel();
             send.send_blocking((entry, reply))
                 .expect("header workers live through the scan");
@@ -2737,13 +2737,13 @@ fn scan_include_dir(
     })
 }
 
-/// Arm each directory before enumerating it. At most one input per worker
-/// is outstanding. Fold results in path order, including the directory stack.
+/// Arm each directory before enumerating it. Submit the whole directory
+/// through the bounded worker queue before waiting on the first result. A
+/// cold file must not idle other readers. Only the fold needs path order.
 #[cfg(any(target_os = "linux", test))]
 fn scan_header_tree(
     root: &Path,
     watch: &impl Fn(&Path) -> std::io::Result<()>,
-    workers: usize,
     submit: impl Fn(fs::DirEntry) -> std::sync::mpsc::Receiver<std::io::Result<HeaderInput>>,
 ) -> std::io::Result<[u8; 32]> {
     let mut visited = std::collections::BTreeSet::new();
@@ -2757,15 +2757,11 @@ fn scan_header_tree(
         }
         let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_cached_key(fs::DirEntry::file_name);
-        let mut work = entries.into_iter().map(&submit);
-        let mut pending: std::collections::VecDeque<_> = work.by_ref().take(workers).collect();
-        while let Some(result) = pending.pop_front() {
+        let pending: Vec<_> = entries.into_iter().map(&submit).collect();
+        for result in pending {
             let input = result
                 .recv()
                 .expect("each header worker returns its result")?;
-            if let Some(next) = work.next() {
-                pending.push_back(next);
-            }
             input.append(root, &mut hasher)?;
             if input.meta.is_dir() {
                 dirs.push(input.path);
@@ -6705,19 +6701,23 @@ mod tests {
         let root = root.path();
         std::fs::write(root.join("b.h"), b"second").unwrap();
         std::fs::write(root.join("a.h"), b"first").unwrap();
+        std::fs::write(root.join("c.h"), b"third").unwrap();
         let watch = |_: &Path| Ok(());
         let expected = super::scan_include_dir(root, &watch).unwrap();
-        // Hold the first result until the second has already been delivered.
+        // A slow first read must not prevent a second worker from starting
+        // the third. Keep a sender alive only until that third submission.
         let first = RefCell::new(None);
-        let actual = super::scan_header_tree(root, &watch, 2, |entry| {
+        let actual = super::scan_header_tree(root, &watch, |entry| {
             let (send, recv) = mpsc::channel();
             let value = super::HeaderInput::read(&entry, &watch);
             if entry.file_name() == "a.h" {
                 first.replace(Some((send, value)));
             } else {
                 send.send(value).unwrap();
-                let (send, value) = first.take().expect("a.h must already be in flight");
-                send.send(value).unwrap();
+                if entry.file_name() == "c.h" {
+                    let (send, value) = first.take().expect("a.h must already be in flight");
+                    send.send(value).unwrap();
+                }
             }
             recv
         })
