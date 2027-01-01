@@ -197,6 +197,10 @@ pub struct BuildScriptRuntime {
     pub(crate) compilers: crate::toolchain::CompilerContext,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     slots: Arc<tokio::sync::Semaphore>,
+    // A cold probe can scan the entire include tree. Queue excess lookups
+    // here so sandbox setup and pipe reads can reach the blocking executor.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    lookups: Arc<tokio::sync::Semaphore>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     script_spawned: tokio::sync::Notify,
     // Every cache served by this process sees the same system include tree.
@@ -205,6 +209,21 @@ pub struct BuildScriptRuntime {
 }
 
 impl BuildScriptRuntime {
+    async fn lookup<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let permit = Arc::clone(&self.lookups)
+            .acquire_owned()
+            .await
+            .expect("the daemon never closes lookup admission");
+        smol::unblock(move || {
+            // A cancelled request can outlive its caller in the worker pool.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let _permit = permit;
+            work()
+        })
+        .await
+    }
+
     /// Heel waits for each admitted child on the same executor async-fs
     /// uses. Leave one filesystem worker per CPU even when all slots run.
     pub(crate) fn configure_blocking_workers() -> std::io::Result<()> {
@@ -222,15 +241,15 @@ impl BuildScriptRuntime {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Default for BuildScriptRuntime {
     fn default() -> Self {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
             compilers: crate::toolchain::CompilerContext::default(),
             #[cfg(target_os = "linux")]
             linux_system_headers: Mutex::default(),
             #[cfg(test)]
             script_spawned: tokio::sync::Notify::new(),
-            slots: Arc::new(tokio::sync::Semaphore::new(
-                std::thread::available_parallelism().map_or(1, usize::from),
-            )),
+            slots: Arc::new(tokio::sync::Semaphore::new(workers)),
+            lookups: Arc::new(tokio::sync::Semaphore::new(workers)),
         }
     }
 }
@@ -668,23 +687,25 @@ pub async fn handle_build_script_plan(
     let toolchain_for_lookup = Arc::clone(&toolchain);
     let output_roots_for_lookup = output_roots.clone();
     let lookup_span = tracing::Span::current();
-    let lookup = smol::unblock(move || {
-        lookup_span.in_scope(|| {
-            lookup_build_script_blocking(
-                &config_for_lookup,
-                &bs_for_lookup,
-                &cc_for_lookup,
-                &toolchain_for_lookup,
-                &registry_sources,
-                &output_roots_for_lookup,
-                &real_executable,
-                &args,
-                invocation_env,
-                &cwd,
-            )
+    let lookup = bs_cache
+        .runtime
+        .lookup(move || {
+            lookup_span.in_scope(|| {
+                lookup_build_script_blocking(
+                    &config_for_lookup,
+                    &bs_for_lookup,
+                    &cc_for_lookup,
+                    &toolchain_for_lookup,
+                    &registry_sources,
+                    &output_roots_for_lookup,
+                    &real_executable,
+                    &args,
+                    invocation_env,
+                    &cwd,
+                )
+            })
         })
-    })
-    .await;
+        .await;
 
     let prepared = match lookup? {
         LookupOutcome::Hit { stdout, stderr } => {
@@ -5506,6 +5527,24 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cold_lookups_and_running_scripts_have_independent_admission() {
+        let runtime = super::BuildScriptRuntime::default();
+        let workers = std::thread::available_parallelism().unwrap().get();
+        let permits = u32::try_from(workers).unwrap();
+        let busy = runtime.lookups.try_acquire_many(permits).unwrap();
+        let probe = runtime.lookup(|| std::env::current_dir().unwrap());
+        tokio::pin!(probe);
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        let scripts = runtime.slots.try_acquire_many(permits).unwrap();
+        drop(busy);
+        // Even with all children running, a cache hit can still complete.
+        assert_eq!(probe.await, std::env::current_dir().unwrap());
+        assert_eq!(runtime.lookups.available_permits(), workers);
+        drop(scripts);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn build_script_burst_drains_across_cache_directories() {
         use std::sync::Arc;
         use std::time::Duration;
@@ -5589,6 +5628,7 @@ mod tests {
                 .expect("a pending script must finish");
         }
         assert_eq!(runtime.slots.available_permits(), slots);
+        assert_eq!(runtime.lookups.available_permits(), slots);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
