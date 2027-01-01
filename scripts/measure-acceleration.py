@@ -93,9 +93,10 @@ def daemon_log_position(env):
 
 
 def lookup_events(position, served):
-    """Read only hit sources and download deadlines for this sample, after timing."""
+    """Count each hit by lookup path and bundle origin after timing."""
     path, before = position
     counts = {"local": 0, "local semantic": 0, "downloaded": 0}
+    origins = {"local": 0, "remote": 0}
     deadlines = []
     for segment in (path.with_name("daemon.log.1"), path):
         if not segment.exists():
@@ -110,9 +111,18 @@ def lookup_events(position, served):
         with segment.open("rb") as log:
             log.seek(offset)
             for line in log:
-                match = re.search(rb"stow_cli: served rustc invocation from (.+?) stow artifact cache ", line)
-                if match:
-                    counts[match[1].decode("ascii")] += 1
+                if b"stow_cli: served rustc invocation from " in line:
+                    # An exact or semantic disk hit can serve a public bundle
+                    # even on a cold build. Prefetch itself is never a hit.
+                    hit = re.search(
+                        rb"stow_cli: served rustc invocation from (local|local semantic|downloaded) "
+                        rb"stow artifact cache .*?\bprovenance=(remote|local)(?:\s|$)",
+                        line,
+                    )
+                    if not hit or (hit[1] == b"downloaded" and hit[2] != b"remote"):
+                        die(f"invalid hit provenance in {segment}")
+                    counts[hit[1].decode("ascii")] += 1
+                    origins[hit[2].decode("ascii")] += 1
                 elif b"exceeded unit compile-cost deadline" in line:
                     event = re.search(
                         rb"stow_cli: (exact bundle download|semantic bundle download|in-flight prefetch) "
@@ -131,7 +141,7 @@ def lookup_events(position, served):
                     })
     if before is not None or sum(counts.values()) != served:
         die(f"incomplete daemon hit accounting for {path}: {counts}, expected {served}")
-    return counts, deadlines
+    return {"hit_sources": counts, "hit_provenance": origins, "download_deadlines": deadlines}
 
 
 def enter_cgroup():
@@ -463,7 +473,7 @@ class Lab:
             "fuse_mounted": fuse_mounted,
         }
         if log_position is not None and served and exit_code == 0:
-            row["hit_sources"], row["download_deadlines"] = lookup_events(log_position, row["served"])
+            row.update(lookup_events(log_position, row["served"]))
         self.samples.write(json.dumps(row) + "\n")
         self.samples.flush()
         self.rows.append(row)
@@ -683,8 +693,8 @@ def summary(rows, facts):
         "",
         "### All samples",
         "",
-        "| round | arm | build | idx | wall s | CPU s | user s | sys s | settle CPU s | compiled | served / cacheable | FUSE |",
-        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| round | arm | build | idx | wall s | CPU s | user s | sys s | settle CPU s | compiled | served / cacheable | public hits | FUSE |",
+        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for row in rows:
         cpu_s = (row["cpu_user_ms"] + row["cpu_system_ms"]) / 1e3
@@ -694,6 +704,7 @@ def summary(rows, facts):
             f"{row['cpu_user_ms'] / 1e3:.3f} | {row['cpu_system_ms'] / 1e3:.3f} | "
             f"{row['settle_cpu_ms'] / 1e3:.3f} | {row['compiling_lines']} | "
             f"{format_served(row['served'], row['cacheable'])} | "
+            f"{row['hit_provenance']['remote'] if 'hit_provenance' in row else '—'} | "
             f"{format_fuse(row.get('fuse_mounted'))} |"
         )
     return "\n".join(lines) + "\n"

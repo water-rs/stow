@@ -7453,6 +7453,7 @@ async fn finish_local_serve(
         crate_name = %parsed.crate_name,
         target = %request.target,
         rustc_version = %request.rustc_version,
+        provenance = %cached_bundle.provenance.as_column(),
         "served rustc invocation from local stow artifact cache"
     );
     Some(served_output)
@@ -9056,6 +9057,7 @@ async fn materialize_semantic_cached_bundle(
         target = %semantic_request.target,
         rustc_version = %semantic_request.rustc_version,
         cached_c_metadata = %cached_bundle.c_metadata,
+        provenance = %cached_bundle.provenance.as_column(),
         "served rustc invocation from local semantic stow artifact cache"
     );
     Some(served_output)
@@ -9322,6 +9324,7 @@ async fn finish_downloaded_serve(
         crate_name = %parsed.crate_name,
         target = %request.target,
         rustc_version = %request.rustc_version,
+        provenance = %cached_bundle.provenance.as_column(),
         "served rustc invocation from downloaded stow artifact cache"
     );
     Some(served_output)

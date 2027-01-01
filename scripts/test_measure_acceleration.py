@@ -19,20 +19,37 @@ class HitSourcesTests(unittest.TestCase):
             events = measure["lookup_events"]
             cold = position(env)
             log.write_bytes(
-                b"INFO stow_cli: served rustc invocation from downloaded stow artifact cache crate_name=libc\n"
+                b"INFO stow_cli: served rustc invocation from downloaded stow artifact cache crate_name=libc provenance=remote\n"
                 b"INFO stow_cli::prefetch: downloaded=7\n"
+                b"INFO stow_cli: served rustc invocation from local stow artifact cache crate_name=serde provenance=remote\n"
             )
-            self.assertEqual(events(cold, 1), ({"downloaded": 1, "local": 0, "local semantic": 0}, []))
+            hits = events(cold, 2)
+            self.assertEqual(hits["hit_sources"], {"downloaded": 1, "local": 1, "local semantic": 0})
+            self.assertEqual(hits["hit_provenance"], {"remote": 2, "local": 0})
+            self.assertEqual(hits["download_deadlines"], [])
             warm = position(env)
             with log.open("ab") as output:
-                output.write(b"INFO stow_cli: served rustc invocation from local stow artifact cache crate_name=libc\n")
+                output.write(b"INFO stow_cli: served rustc invocation from local stow artifact cache crate_name=libc provenance=local\n")
             log.rename(log.with_name("daemon.log.1"))
-            log.write_bytes(b"INFO stow_cli: served rustc invocation from local semantic stow artifact cache crate_name=syn\n")
-            self.assertEqual(events(warm, 2), ({"downloaded": 0, "local": 1, "local semantic": 1}, []))
-            self.assertEqual(sum(events(position(env), 0)[0].values()), 0)
+            log.write_bytes(b"INFO stow_cli: served rustc invocation from local semantic stow artifact cache crate_name=syn provenance=remote\n")
+            hits = events(warm, 2)
+            self.assertEqual(hits["hit_sources"], {"downloaded": 0, "local": 1, "local semantic": 1})
+            self.assertEqual(hits["hit_provenance"], {"remote": 1, "local": 1})
+            self.assertEqual(sum(events(position(env), 0)["hit_sources"].values()), 0)
             with self.assertRaisesRegex(SystemExit, "incomplete daemon"):
                 events(warm, 3)
             self.assertIsNone(position({}))
+
+    def test_invalid_hit_provenance_fails_the_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "daemon.log"
+            for origin in (b"", b" provenance=unknown", b" provenance=local"):
+                log.write_bytes(
+                    b"INFO stow_cli: served rustc invocation from downloaded stow artifact cache crate_name=libc"
+                    + origin + b"\n"
+                )
+                with self.assertRaisesRegex(SystemExit, "invalid hit provenance"):
+                    measure["lookup_events"]((log, None), 1)
 
     def test_download_deadlines_keep_repeated_waits_separate_from_hits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -47,8 +64,10 @@ class HitSourcesTests(unittest.TestCase):
                 b"INFO stow_cli: in-flight prefetch exceeded unit compile-cost deadline; compiling locally "
                 b'crate_name="demo" c_metadata=fa1c compile_millis=80 deadline_ms=500\n'
             )
-            counts, waits = events(cold, 0)
-            self.assertEqual(sum(counts.values()), 0)
+            hits = events(cold, 0)
+            waits = hits["download_deadlines"]
+            self.assertEqual(sum(hits["hit_sources"].values()), 0)
+            self.assertEqual(sum(hits["hit_provenance"].values()), 0)
             self.assertEqual([wait["source"] for wait in waits], ["exact bundle download", "in-flight prefetch"])
             self.assertEqual(waits[0], {
                 "crate_name": "demo", "source": "exact bundle download", "c_metadata": "fa1c",
@@ -61,7 +80,7 @@ class HitSourcesTests(unittest.TestCase):
                 b"INFO stow_cli: semantic bundle download exceeded unit compile-cost deadline; compiling locally "
                 b"crate_name=demo c_metadata=fa1c compile_millis=80 deadline_ms=500\n"
             )
-            self.assertEqual(events(warm, 0)[1], [dict(waits[0], source="semantic bundle download")])
+            self.assertEqual(events(warm, 0)["download_deadlines"], [dict(waits[0], source="semantic bundle download")])
             with log.open("ab") as output:
                 output.write(b"INFO stow_cli: malformed event exceeded unit compile-cost deadline\n")
             with self.assertRaisesRegex(SystemExit, "unrecognized download deadline"):
