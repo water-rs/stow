@@ -28,6 +28,7 @@ use stow_types::records::{BuildRecords, LocalProcMacro};
 
 mod eligibility;
 pub mod rebuild;
+mod recent;
 mod retain;
 mod script_repair;
 
@@ -124,6 +125,16 @@ pub enum IndexCommand {
     /// this before each export so the next run converges on the
     /// published state.
     Reconcile(IndexReconcileArgs),
+    /// List compilers whose recently completed builds may have published
+    /// records, one per line. The index fold verifies the records.
+    RecentRustcs {
+        /// How far back to look for the start of a build, including queue time.
+        #[arg(long, value_parser = humantime::parse_duration)]
+        created_within: std::time::Duration,
+        /// How recently a build must have finished.
+        #[arg(long, value_parser = humantime::parse_duration)]
+        completed_within: std::time::Duration,
+    },
     /// Print every stable rustc with a published
     /// `ghcr.io/water-rs/stow-cache-v2-<rustc>` package, one per line: the
     /// releases `static.rust-lang.org/manifests.txt` lists, each probed
@@ -399,6 +410,10 @@ pub async fn run(
             index_report(&Edge::connect(store)?, args, &connect).await
         }
         IndexCommand::Reconcile(args) => index_reconcile(&Edge::connect(store)?, args).await,
+        IndexCommand::RecentRustcs {
+            created_within,
+            completed_within,
+        } => recent::run(created_within, completed_within).await,
         IndexCommand::PublishedRustcs => published_rustcs().await,
         IndexCommand::Targets => {
             render::emit_line(&CI_TARGET_TRIPLES.join("\n"));

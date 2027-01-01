@@ -298,8 +298,8 @@ impl RecordsSignatureEnvelope {
 /// The public cache builds only stable Rust releases (`1.99.0`), which
 /// never contain `-`, so the title splits at the first `-`: the rustc
 /// version selects which records an export pass considers, the task id
-/// identifies the run. `index-publish-cron.yml`'s `split("-")[0]`
-/// extracts the rustc from recent completed `build-crate.yml` runs.
+/// identifies the run. The index tick uses [`parse_run_title`] to
+/// extract the rustc from recent completed `build-crate.yml` runs.
 #[must_use]
 pub fn run_title(rustc_version: &str, task_id: &str) -> String {
     debug_assert!(

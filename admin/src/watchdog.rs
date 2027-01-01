@@ -58,6 +58,7 @@ use time::format_description::well_known::Rfc3339;
 use zenwave::{Client, ResponseExt};
 
 use crate::cloudflare::{self, API_BASE};
+use crate::github::RunStamp;
 use crate::render::{self, Output, Table};
 use crate::runs;
 use crate::{Edge, github};
@@ -1197,13 +1198,13 @@ impl Watcher<'_> {
             levels.operations_window_hours,
         );
         let gh_token = self.gh_token;
-        let operations: Vec<GhRunStamp> = github::runs_in_range(
+        let operations: Vec<RunStamp> = github::runs_in_range(
             OPERATIONS_WORKFLOW,
             "status=completed",
             (cutoff - OPERATIONS_RUN_LEAD).min(self.now),
             self.now,
             |path| async move {
-                github::get::<github::RunsPage<GhRunStamp>>(gh_token, &path, Backoff::new()).await
+                github::get::<github::RunsPage<RunStamp>>(gh_token, &path, Backoff::new()).await
             },
         )
         .await
@@ -2389,30 +2390,6 @@ impl github::RunRow for GhRun {
     }
 }
 
-/// The two timestamps of a workflow-run row the liveness signals read.
-#[derive(Debug, serde::Deserialize)]
-struct GhRunStamp {
-    id: u64,
-    html_url: String,
-    /// The run-name (`operations.yml` sets one carrying its argv); the
-    /// workflow's name otherwise.
-    #[serde(default)]
-    display_title: String,
-    /// `success`, `failure`, … once completed.
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    updated_at: OffsetDateTime,
-}
-
-impl github::RunRow for GhRunStamp {
-    fn run_id(&self) -> u64 {
-        self.id
-    }
-}
-
 /// The newest run (by creation) of `workflow` under `filters`
 /// (`&status=success`), or `None` when it has none. One REST read.
 /// Page size for [`latest_run`]: querying 10 rows instead of 1 avoids
@@ -2425,7 +2402,7 @@ async fn latest_run(
     gh_token: &str,
     workflow: &str,
     filters: &str,
-) -> Result<Option<GhRunStamp>, String> {
+) -> Result<Option<RunStamp>, String> {
     latest_run_at(github::API_BASE, gh_token, workflow, filters).await
 }
 
@@ -2435,7 +2412,7 @@ async fn latest_run_at(
     gh_token: &str,
     workflow: &str,
     filters: &str,
-) -> Result<Option<GhRunStamp>, String> {
+) -> Result<Option<RunStamp>, String> {
     Ok(
         recent_runs_at(api_base, gh_token, workflow, filters, LATEST_RUN_PAGE_SIZE)
             .await?
@@ -2451,7 +2428,7 @@ async fn recent_runs(
     workflow: &str,
     filters: &str,
     per_page: u32,
-) -> Result<Vec<GhRunStamp>, String> {
+) -> Result<Vec<RunStamp>, String> {
     recent_runs_at(github::API_BASE, gh_token, workflow, filters, per_page).await
 }
 
@@ -2465,14 +2442,14 @@ async fn recent_runs_at(
     workflow: &str,
     filters: &str,
     per_page: u32,
-) -> Result<Vec<GhRunStamp>, String> {
+) -> Result<Vec<RunStamp>, String> {
     let path = format!(
         "/repos/{}/actions/workflows/{workflow}/runs?per_page={per_page}{filters}",
         github::REPO
     );
     let mut backoff = Backoff::new();
     loop {
-        let page: github::RunsPage<GhRunStamp> =
+        let page: github::RunsPage<RunStamp> =
             github::get_at(api_base, gh_token, &path, Backoff::new())
                 .await
                 .map_err(|error| error.to_string())?;
@@ -2533,7 +2510,7 @@ async fn resolve_latest_build_run_at(
         return Ok(None);
     };
     let path = format!("/repos/{}/actions/runs/{run_id}", github::REPO);
-    let run: GhRunStamp = github::get_at(api_base, gh_token, &path, Backoff::new())
+    let run: RunStamp = github::get_at(api_base, gh_token, &path, Backoff::new())
         .await
         .map_err(|error| format!("probe bound in-flight run {run_id}: {error}"))?;
     Ok(Some((run.created_at, run.html_url)))
@@ -5798,7 +5775,7 @@ mod tests {
     /// read, extra fields ignored, and an empty listing is no run.
     #[test]
     fn run_listing_decodes_to_stamps() {
-        let page: github::RunsPage<GhRunStamp> = serde_json::from_str(
+        let page: github::RunsPage<RunStamp> = serde_json::from_str(
             r#"{"total_count":1,"workflow_runs":[{"id":7,"name":"Preheat popular crates",
             "html_url":"https://github.com/water-rs/stow/actions/runs/7",
             "created_at":"2026-10-28T00:01:10Z","updated_at":"2026-10-28T00:41:02Z",
@@ -5808,7 +5785,7 @@ mod tests {
         let run = page.workflow_runs.into_iter().next().unwrap();
         assert_eq!(run.created_at.unix_timestamp(), 1_793_145_670);
         assert_eq!(run.updated_at.unix_timestamp(), 1_793_148_062);
-        let empty: github::RunsPage<GhRunStamp> =
+        let empty: github::RunsPage<RunStamp> =
             serde_json::from_str(r#"{"total_count":0,"workflow_runs":[]}"#).unwrap();
         assert!(empty.workflow_runs.is_empty());
     }
@@ -5947,7 +5924,7 @@ mod tests {
     /// The history rows carry the run-name and the conclusion.
     #[test]
     fn run_listing_decodes_the_run_name_and_conclusion() {
-        let page: github::RunsPage<GhRunStamp> = serde_json::from_str(
+        let page: github::RunsPage<RunStamp> = serde_json::from_str(
             r#"{"total_count":1,"workflow_runs":[{"id":9,"name":"stow-admin [\"queue\"] (by a)",
             "display_title":"stow-admin [\"queue\"] (by a)",
             "html_url":"https://github.com/water-rs/stow/actions/runs/9",
