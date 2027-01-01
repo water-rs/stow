@@ -227,6 +227,53 @@ fn is_retryable_download_error(error: &zenwave::Error) -> bool {
         || matches!(error, zenwave::Error::BodyParse(_) | zenwave::Error::Io(_))
 }
 
+/// Cargo can need a sparse row to pin a yanked transitive dependency. Only
+/// a complete response is evidence. A failed read discards the whole body.
+async fn resolution_index_at(
+    index_base: &str,
+    name: &stow_types::identity::CrateName,
+    timeout: Duration,
+) -> stow_types::error::Result<String> {
+    use stow_types::transient::{Backoff, is_transient_status, retry_after_hint};
+
+    let url = stow_types::wrapper::index_url_at(index_base, name);
+    let mut backoff = Backoff::new();
+    loop {
+        let read = async {
+            let mut client = zenwave::client().follow_redirect();
+            let response = client.get(&url)?.await?.error_for_status().await?;
+            let bytes = response.into_body().into_bytes().await?;
+            Ok(bytes)
+        };
+        let deadline = async {
+            smol::Timer::after(timeout).await;
+            Err(zenwave::Error::Timeout)
+        };
+        let error = match smol::future::or(read, deadline).await {
+            Ok(bytes) => {
+                return String::from_utf8(bytes.to_vec()).map_err(|error| {
+                    stow_types::stow_error!("decode crates.io index {url}: {error}")
+                });
+            }
+            Err(error) => error,
+        };
+        let wait = match error.response() {
+            Some(response) if is_transient_status(response.status().as_u16()) => {
+                backoff.next_wait(retry_after_hint(response.headers()))
+            }
+            None if is_retryable_download_error(&error) => backoff.next_wait(None),
+            _ => None,
+        };
+        let Some(wait) = wait else {
+            return Err(stow_types::stow_error!(
+                "fetch crates.io index {url}: {error}"
+            ));
+        };
+        tracing::warn!(url, %error, "sparse index request failed, retrying");
+        smol::Timer::after(wait).await;
+    }
+}
+
 /// The sparse index's `dl` root (`index.crates.io/config.json`): the CDN
 /// cargo itself downloads from. The API's `/download` redirect lands on
 /// the same file but is rate-limited per IP under the crawler policy.
@@ -1577,11 +1624,8 @@ pub async fn fetch_workspace_dependencies(
             &stderr,
             &async_fs::read_to_string(&path).await?,
             async |name| {
-                use stow_types::wrapper::{INDEX_BASE, INDEX_TIMEOUT, index_url_at};
-                let url = index_url_at(INDEX_BASE, name);
-                let mut client = zenwave::client().timeout(INDEX_TIMEOUT).follow_redirect();
-                let response = client.get(&url)?.await?.error_for_status().await?;
-                Ok(response.into_string().await?.to_string())
+                use stow_types::wrapper::{INDEX_BASE, INDEX_TIMEOUT};
+                resolution_index_at(INDEX_BASE, name, INDEX_TIMEOUT).await
             },
         )
         .await?
@@ -3249,6 +3293,111 @@ mod tests {
         targets_android, toolchain_env_names, toolchain_grant_dirs, unpack_crate_archive,
         verify_preserved_lockfile, wrapper_lockfile, wrapper_manifest,
     };
+
+    /// Script the sparse endpoint on loopback. Poll the listener only while
+    /// the client is live, so a missing or extra attempt fails this test.
+    async fn scripted_index(
+        responses: &[&[u8]],
+        stall: Option<usize>,
+    ) -> stow_types::error::Result<String> {
+        use futures_lite::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use std::time::Duration;
+
+        let listener = async_net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let name = CrateName::parse("serde").unwrap();
+        let mut requests = 0;
+        let serve = async {
+            let mut held = None;
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /se/rd/serde "));
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                }
+                let response = responses.get(requests).expect("unexpected retry");
+                stream.write_all(response).await.unwrap();
+                if stall == Some(requests) {
+                    assert!(held.replace(stream).is_none());
+                }
+                requests += 1;
+            }
+        };
+        let result = smol::future::or(
+            super::resolution_index_at(&url, &name, Duration::from_secs(1)),
+            smol::future::or(serve, async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+                panic!("index read did not exhaust its retry budget");
+            }),
+        )
+        .await;
+        assert_eq!(requests, responses.len());
+        result
+    }
+
+    #[test]
+    fn sparse_index_retries_connection_loss_partial_body_and_rate_limit() {
+        let body = smol::block_on(scripted_index(
+            &[
+                b"",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npartial",
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            ],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(body, "{}");
+    }
+
+    #[test]
+    fn sparse_index_deadline_includes_the_response_body() {
+        let body = smol::block_on(scripted_index(
+            &[
+                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npartial",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            ],
+            Some(0),
+        ))
+        .unwrap();
+        assert_eq!(body, "{}");
+    }
+
+    #[test]
+    fn sparse_index_keeps_permanent_failures_final() {
+        let error = smol::block_on(scripted_index(
+            &[b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"],
+            None,
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("404"), "{error}");
+        let error = smol::block_on(scripted_index(
+            &[b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff"],
+            None,
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("decode crates.io index"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sparse_index_stops_after_the_shared_budget() {
+        let mut budget = stow_types::transient::Backoff::new();
+        let attempts = 1 + std::iter::from_fn(|| budget.next_wait(None)).count();
+        let unavailable = b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n";
+        let error = smol::block_on(scripted_index(
+            &vec![unavailable.as_slice(); attempts],
+            None,
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("503"), "{error}");
+    }
 
     /// The rustc argv cargo builds for a proc-macro unit: the base
     /// arguments, then the rustflags, then the link arguments the unit's
