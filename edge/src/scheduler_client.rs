@@ -833,6 +833,21 @@ async fn fetch_body(
     Ok(response)
 }
 
+/// Forward a bounded storage pass under the verified operator identity.
+pub async fn repack_backlog(
+    namespace: &CfDurableNamespace,
+    page: &stow_types::api::BacklogRepack,
+    actor: &str,
+) -> Result<stow_types::api::BacklogSpace, SchedulerClientError> {
+    post_json_as(
+        namespace,
+        "https://scheduler.internal/repack-backlog",
+        page,
+        actor,
+    )
+    .await
+}
+
 /// Forward a rebuild membership page under the verified operator identity.
 pub async fn rebuild_membership(
     namespace: &CfDurableNamespace,

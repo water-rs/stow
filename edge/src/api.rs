@@ -1790,6 +1790,17 @@ impl GetArtifactError {
     }
 }
 
+/// Measure or repack a page of queued submissions through operations.
+pub async fn repack_backlog(
+    Mutator { actor, .. }: Mutator<OperatorRoute>,
+    Json(page): Json<stow_types::api::BacklogRepack>,
+    State(scheduler): State<CfDurableNamespace>,
+) -> Result<Json<stow_types::api::BacklogSpace>, GetArtifactError> {
+    Ok(Json(
+        scheduler_client::repack_backlog(&scheduler, &page, &actor).await?,
+    ))
+}
+
 /// Install or retire one page of signed-rebuild task ids through operations.
 pub async fn rebuild_membership(
     Mutator { actor, .. }: Mutator<OperatorRoute>,

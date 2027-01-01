@@ -986,6 +986,15 @@ pub const DO_BUDGETS: &[DriveBudget] = &[
         wall_ms: 300,
     },
     DriveBudget {
+        // One queued part: seek, conditional write, readback, tail seek.
+        // A page stops at the replay row or admission byte boundary.
+        name: "POST /repack-backlog",
+        statements: 4,
+        rows_read: 4,
+        rows_written: 1,
+        wall_ms: 400,
+    },
+    DriveBudget {
         // 1,024 indexed inserts, readback and exact membership probes.
         name: "POST /rebuild-membership",
         statements: 3,

@@ -5098,6 +5098,138 @@ mod backlog_tests {
         assert!(after.ready <= predicted.ready);
     }
 
+    async fn store_test_frame(
+        db: &DurableDb,
+        seq: i64,
+        event: &SchedulerEvent,
+        level: flate2::Compression,
+    ) {
+        let frame = backlog::compress(&store::encode_event(event).unwrap(), level).unwrap();
+        db.query("UPDATE backlog SET event = ? WHERE seq = ?")
+            .bind(frame)
+            .bind(seq)
+            .execute()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn repacking_waiting_entries_preserves_priority_and_survives_admission() {
+        use stow_types::api::BacklogRepack;
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let tree = chain(
+            SubmissionSource::Operations {
+                priority: queue::REQUEST_PRIORITY,
+            },
+            FIRST_ROW,
+            2049,
+        );
+        let submitted = HOST_NOW_MS - 37;
+        backlog::push(cell, &db, &tree, Some("operations"), submitted)
+            .await
+            .unwrap();
+        let logical = cell.with(|g| g.backlog);
+        let mut parts = store::submission_events(&tree);
+        let first = parts.next().unwrap();
+        let mut bad = parts.next().unwrap();
+        let second = bad.clone();
+        store_test_frame(&db, 1, &first, flate2::Compression::fast()).await;
+        if let SchedulerEvent::Submit { parts, .. } = &mut bad {
+            *parts += 1;
+        }
+        store_test_frame(&db, 2, &bad, flate2::Compression::none()).await;
+        let apply = BacklogRepack {
+            after: 0,
+            apply: true,
+        };
+        assert!(backlog::head(&db, Lane::PriorityOperations).await.is_err());
+        assert!(backlog::repack(&db, apply).await.is_err());
+        store_test_frame(&db, 2, &second, flate2::Compression::none()).await;
+        // Starting halfway through a submission would lose its actor.
+        assert!(
+            backlog::repack(&db, BacklogRepack { after: 1, ..apply })
+                .await
+                .is_err()
+        );
+        let preview = backlog::repack(
+            &db,
+            BacklogRepack {
+                apply: false,
+                ..apply
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.checked, 3);
+        assert!(preview.smaller >= 2 && preview.packed < preview.original);
+        let report = backlog::repack(&db, apply).await.unwrap();
+        assert_eq!(report, preview);
+        let repeated = backlog::repack(&db, apply).await.unwrap();
+        assert_eq!(repeated.after, report.after);
+        assert_eq!(repeated.smaller, 0);
+        assert_eq!(repeated.original, report.packed);
+        assert_eq!(backlog::load_tally(&db).await.unwrap(), logical);
+        assert_eq!(cell.with(|g| g.backlog), logical);
+
+        let later = chain(SubmissionSource::Preheat, FIRST_ROW + 3000, 2);
+        backlog::push(cell, &db, &later, None, HOST_NOW_MS)
+            .await
+            .unwrap();
+        let held = backlog::head(&db, Lane::PriorityOperations).await.unwrap();
+        assert_eq!(held.actor.as_deref(), Some("operations"));
+        assert_eq!(held.submitted_ms, submitted);
+        assert_eq!(held.tree, tree);
+        backlog::remove(cell, &db, &held).await.unwrap();
+        let next = backlog::repack(
+            &db,
+            BacklogRepack {
+                after: report.after,
+                ..apply
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.checked, 1);
+        assert_eq!(next.smaller, 0);
+        assert!(next.done);
+        assert_eq!(backlog::head(&db, Lane::Preheat).await.unwrap().tree, later);
+    }
+
+    #[tokio::test]
+    async fn backlog_cursor_does_not_skip_the_first_entry_after_a_page() {
+        use stow_types::api::BacklogRepack;
+        let db = test_db::memory_db().await.unwrap();
+        let owner = live();
+        let cell = owner.loaded().unwrap();
+        let small = chain(SubmissionSource::Preheat, FIRST_ROW, 1);
+        for _ in 0..=store::LOG_PAGE_ROWS {
+            backlog::push(cell, &db, &small, None, HOST_NOW_MS)
+                .await
+                .unwrap();
+        }
+        let page = BacklogRepack {
+            after: 0,
+            apply: true,
+        };
+        let a = backlog::repack(&db, page).await.unwrap();
+        assert_eq!(a.checked, u64::from(store::LOG_PAGE_ROWS));
+        assert!(!a.done);
+        let b = backlog::repack(
+            &db,
+            BacklogRepack {
+                after: a.after,
+                ..page
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.after, a.after + 1);
+        assert_eq!(b.checked, 1);
+        assert!(b.done);
+    }
+
     #[tokio::test]
     async fn compressed_backlog_preserves_multipart_trees_and_admission_metadata() {
         let db = test_db::memory_db().await.unwrap();

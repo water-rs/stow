@@ -2788,6 +2788,36 @@ pub struct QueueMutationResult {
     pub affected: u32,
 }
 
+/// Recompress current backlog entries after a verified whole-entry boundary.
+/// The scheduler retains its existing zlib framing, byte tally and ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogRepack {
+    /// Last sequence of the previous complete entry, or zero to start.
+    pub after: i64,
+    /// Write and read back the smaller representations. Otherwise only measure.
+    pub apply: bool,
+}
+
+/// A bounded scan of queued submission parts in sequence order.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BacklogSpace {
+    /// Last complete sequence examined, for resumption.
+    pub after: i64,
+    /// A seek after this entry found no more rows.
+    pub done: bool,
+    /// Parts checked, including unchanged parts.
+    pub checked: u64,
+    /// Parts for which the new encoding is smaller.
+    pub smaller: u64,
+    /// Sum of encoded lengths before this page.
+    pub original: u64,
+    /// Sum of the smaller of the two encoded lengths for every part.
+    pub packed: u64,
+    /// SQL database size at the start of this page.
+    pub database_bytes: u64,
+}
+
 /// What `POST /api/v1/admin/scheduler/reset` reports — the operator
 /// reset dropped every store object and re-executed `schema.sql`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

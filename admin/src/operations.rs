@@ -152,7 +152,8 @@ pub fn traced(
             {
                 &[]
             }
-            crate::scheduler::SchedulerCommand::DemandFeed { .. } => &[],
+            crate::scheduler::SchedulerCommand::RepackBacklog { .. }
+            | crate::scheduler::SchedulerCommand::DemandFeed { .. } => &[],
             _ => return None,
         },
         crate::Command::Queue(a) => match &a.command {
