@@ -74,7 +74,7 @@ impl UnitNode {
 }
 
 /// Only valid inside the graph whose complete task IDs matched signed evidence.
-pub type LocalUnits = BTreeSet<(crate::resolve::PackageKey, bool)>;
+pub type LocalUnits = BTreeSet<crate::resolve::UnitKey>;
 
 /// The per-side node table of one build's unit graph — what the
 /// wrapper's decision path and the miss graph's minter resolve a

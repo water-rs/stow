@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use semver::Version;
-use stow_types::api::{DependencyGraphEntry, ResolvedDependencyGraphEntry, runner_family};
+use stow_types::api::{ResolvedDependencyGraphEntry, runner_family};
 use stow_types::feature_sets::{ClosureAgreement, ClosureHeld, ClosureKey, closure_members};
 use stow_types::glibc::GlibcVersion;
 use stow_types::identity::{
@@ -25,6 +25,7 @@ use stow_types::identity::{
     WireRustcVersion,
 };
 use stow_types::index::ArtifactIndexRow;
+use stow_types::node_profile::NodeProfile;
 use stow_types::public_cache::{UnitSide, stable_c_metadata_for_compile_key};
 use stow_types::task_graph::{DigestEntry, TaskNodeIdentity, shared_task_graph};
 use stow_types::versioning::is_semver_compatible_upgrade;
@@ -81,12 +82,21 @@ pub struct RecommendedVersion {
     pub artifact_count: u32,
 }
 
+/// A direct registry dependency. Its side stays local to Cargo's graph.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirectUnit {
+    pub crate_name: CrateName,
+    pub version: Version,
+    pub features: Vec<String>,
+    pub host_side: bool,
+}
+
 /// Per-entry analysis row — the local equivalent of the edge's
 /// `DependencyGraphAnalysisEntry`.
 #[derive(Debug, Clone)]
 pub struct AnalysisEntry {
     /// The requested dependency this row describes.
-    pub dependency: DependencyGraphEntry,
+    pub dependency: DirectUnit,
     /// How many exact artifacts cover the requested identity.
     pub current_artifact_count: u32,
     /// The exact artifacts covering it.
@@ -115,18 +125,20 @@ pub struct PrefetchArtifactRow {
 #[derive(Debug, Default)]
 pub struct GraphAnalysis {
     pub(crate) local_units: crate::unit_node::LocalUnits,
-    /// Per-entry analysis rows, one per requested [`DependencyGraphEntry`].
+    /// Per-entry analysis rows, one per requested [`DirectUnit`].
     pub entries: Vec<AnalysisEntry>,
-    /// Packages in the transitive expansion that have full cache coverage.
+    /// Units in the transitive expansion that have full cache coverage.
     pub expanded_cached: usize,
-    /// Total packages the transitive expansion resolved.
+    /// Total units the transitive expansion resolved.
     pub expanded_total: usize,
+    /// Distinct requested units with a host-servable, reachable download.
+    pub verified_units: usize,
     /// Exact artifacts the driver should fetch to satisfy the graph.
     pub prefetch_artifacts: Vec<PrefetchArtifactRow>,
-    /// Semantic keys the build serves inexactly — covered only
+    /// Units the build serves inexactly — covered only
     /// through a superset candidate (stow#882). Each is a node whose
     /// exact chain the inexact report asks the scheduler to build.
-    pub inexact_keys: BTreeSet<(PackageKey, String)>,
+    pub inexact_keys: BTreeSet<UnitKey>,
 }
 
 /// A library must be reusable even on hosts with no glibc requirement.
@@ -247,7 +259,7 @@ fn parse_getconf_glibc_version(stdout: &str) -> Option<GlibcVersion> {
 #[cfg(test)]
 pub fn analyze_dependency_graph(
     rows: &[ArtifactIndexRow],
-    entries: &[DependencyGraphEntry],
+    entries: &[DirectUnit],
     expanded_entries: &[ResolvedDependencyGraphEntry],
     target: &str,
     rustc_version: &str,
@@ -280,7 +292,7 @@ pub fn analyze_dependency_graph(
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_dependency_graph_with_non_additive(
     rows: &[ArtifactIndexRow],
-    entries: &[DependencyGraphEntry],
+    entries: &[DirectUnit],
     expanded_entries: &[ResolvedDependencyGraphEntry],
     target: &str,
     rustc_version: &str,
@@ -302,25 +314,16 @@ pub fn analyze_dependency_graph_with_non_additive(
         local_programs,
     )?;
 
-    // The analysis entries' feature key is cargo's recorded feature
-    // set — the same identity the expanded entries carry — while
-    // coverage and enqueue identity come from the expanded graph.
-    let mut crate_names = HashSet::<&str>::with_capacity(entries.len());
-    let mut exact_entries = Vec::<ExactDependencyEntry>::with_capacity(entries.len());
-    for entry in entries {
-        let resolved = normalize_feature_set(entry.features.clone())?;
-        crate_names.insert(entry.crate_name.as_str());
-        exact_entries.push(ExactDependencyEntry {
-            dependency: entry.clone(),
-            features_json: serialize_feature_set(&resolved)?,
-        });
-    }
+    let crate_names = entries
+        .iter()
+        .map(|entry| entry.crate_name.as_str())
+        .collect::<HashSet<_>>();
 
     // Index only rows belonging to crates in this project's direct or
     // expanded graph once, eliminating repeated O(N) scans across catalog
     // construction and superset candidate selection (stow#705).
     let mut needed_crates = crate_names.clone();
-    for key in exact_graph.feature_json_by_key.keys() {
+    for (key, _) in exact_graph.requests.keys() {
         needed_crates.insert(key.crate_name.as_str());
     }
     let mut rows_by_crate =
@@ -340,34 +343,7 @@ pub fn analyze_dependency_graph_with_non_additive(
         .flat_map(|bucket| bucket.iter().copied())
         .collect::<Vec<_>>();
     let mut canonical_cache = HashMap::<*const ArtifactIndexRow, bool>::new();
-    let (semantic_catalog, exact_artifacts) = build_catalogs(&catalog_rows, &mut canonical_cache)?;
-    let response_entries = exact_entries
-        .iter()
-        .map(|entry| {
-            let semantic_key = semantic_key(
-                entry.dependency.crate_name.as_str(),
-                &entry.dependency.version,
-                &entry.features_json,
-            );
-            let current_artifact_count = semantic_catalog
-                .artifact_counts
-                .get(&semantic_key)
-                .copied()
-                .unwrap_or(0);
-            let current_artifacts = exact_artifacts
-                .get(&semantic_key)
-                .cloned()
-                .unwrap_or_default();
-            let recommended = best_upgrade_for(entry, &semantic_catalog);
-            AnalysisEntry {
-                dependency: entry.dependency.clone(),
-                current_artifact_count,
-                current_artifacts,
-                recommended,
-            }
-        })
-        .collect::<Vec<_>>();
-
+    let upgrades = upgrade_catalog(&catalog_rows, &mut canonical_cache)?;
     let non_additive_by_key = non_additive
         .iter()
         .map(|((crate_name, version), set)| {
@@ -390,12 +366,17 @@ pub fn analyze_dependency_graph_with_non_additive(
         &non_additive_by_key,
     )?;
 
+    let response_entries = entries
+        .iter()
+        .map(|entry| entry.analyze(&plan.exact, &exact_graph.requests, &upgrades))
+        .collect::<stow_types::error::Result<Vec<_>>>()?;
     Ok(GraphAnalysis {
         local_units: exact_graph.local_units,
         entries: response_entries,
         expanded_cached: plan.expanded_cached,
         expanded_total: plan.expanded_total,
-        prefetch_artifacts: plan.prefetch_artifacts,
+        prefetch_artifacts: plan.prefetch.artifacts,
+        verified_units: plan.prefetch.verified_units,
         inexact_keys: plan.inexact_keys,
     })
 }
@@ -423,47 +404,56 @@ fn expanded_scheduler_plan<'a>(
         local_programs,
         non_additive,
     )?;
-    let expanded_total = exact_graph.feature_json_by_key.len();
-    let expanded_cached = exact_graph
-        .feature_json_by_key
-        .iter()
-        .filter(|(node_key, features_json)| {
-            cached
-                .semantic_keys
-                .contains(&((*node_key).clone(), (*features_json).clone()))
-        })
-        .count();
+    let expanded_total = exact_graph.total;
+    let expanded_cached = cached.covered.len();
 
     Ok(ExpandedSchedulerPlan {
+        exact: cached.exact,
         expanded_cached,
         expanded_total,
-        prefetch_artifacts: cached.prefetch_artifacts,
+        prefetch: cached.prefetch,
         inexact_keys: cached.inexact_keys,
     })
 }
 
 struct ExpandedSchedulerPlan {
+    exact: ExactArtifactCatalog,
     expanded_cached: usize,
     expanded_total: usize,
-    prefetch_artifacts: Vec<PrefetchArtifactRow>,
-    inexact_keys: BTreeSet<(PackageKey, String)>,
+    prefetch: PrefetchPlan,
+    inexact_keys: BTreeSet<UnitKey>,
+}
+
+/// Cargo resolves one set of features and one profile per package and side.
+/// The dependency digest binds the children, never the root's own settings.
+pub type UnitKey = (PackageKey, bool);
+type Requests = BTreeMap<UnitKey, RequestedUnit>;
+
+struct RequestedUnit {
+    features: FeaturesJson,
+    profile: NodeProfile,
+    dependencies: DependencyIdentity,
+    local: bool,
+}
+
+impl RequestedUnit {
+    fn matches(&self, row: &ArtifactIndexRow) -> stow_types::error::Result<bool> {
+        Ok(!self.local
+            && self.profile == row.node_profile
+            && self.features == row.features_json
+            && self.dependencies == row.dependency_identity()?)
+    }
 }
 
 struct ExactExpandedGraph {
     local_units: crate::unit_node::LocalUnits,
-    feature_json_by_key: BTreeMap<PackageKey, String>,
-    root_keys: BTreeSet<PackageKey>,
-    /// Each node's own Merkle dependency digest, resolved out of the
-    /// entry's carried subgraph — the context an artifact must have
-    /// been published under to cover the node (stow#790). Empty on a
-    /// consumer target with no runner family: no CI slice can serve
-    /// such a build anyway, so coverage stays vacuous rather than
-    /// failing on the family's missing host triple.
-    dependency_identity_by_key: BTreeMap<PackageKey, DependencyIdentity>,
+    requests: Requests,
+    root_keys: BTreeSet<UnitKey>,
+    total: usize,
 }
 
 fn graph_with_evidence(
-    entries: &[DependencyGraphEntry],
+    entries: &[DirectUnit],
     expanded_entries: &[ResolvedDependencyGraphEntry],
     target: &str,
     rustc_version: &str,
@@ -497,8 +487,79 @@ fn graph_with_evidence(
     )
 }
 
+fn unit_key(entry: &ResolvedDependencyGraphEntry) -> UnitKey {
+    (
+        PackageKey {
+            crate_name: entry.crate_name.clone(),
+            version: entry.version.clone(),
+        },
+        entry.host_side,
+    )
+}
+
+/// Check both sides even when a target has no signed slice.
+fn validate_requests(
+    roots: &[DirectUnit],
+    expanded_entries: &[ResolvedDependencyGraphEntry],
+) -> stow_types::error::Result<BTreeSet<UnitKey>> {
+    let units = expanded_entries
+        .iter()
+        .map(|entry| (unit_key(entry), entry))
+        .collect::<BTreeMap<_, _>>();
+    if units.len() != expanded_entries.len() {
+        return Err(stow_types::stow_error!(
+            "duplicate expanded dependency on the same side"
+        ));
+    }
+    let mut root_keys = BTreeSet::new();
+    for root in roots {
+        let key = root.key();
+        let Some(unit) = units.get(&key) else {
+            return Err(stow_types::stow_error!(
+                "expanded dependency graph is missing root {} {} (host_side={})",
+                root.crate_name,
+                root.version,
+                root.host_side
+            ));
+        };
+        let features = FeaturesJson::canonicalize(root.features.clone())?;
+        if features != FeaturesJson::canonicalize(unit.features.clone())? {
+            return Err(stow_types::stow_error!(
+                "expanded dependency features differ for {} {} (host_side={})",
+                root.crate_name,
+                root.version,
+                root.host_side
+            ));
+        }
+        root_keys.insert(key);
+    }
+    for entry in expanded_entries {
+        for dependency in &entry.dependencies {
+            let package = PackageKey {
+                crate_name: dependency.crate_name.clone(),
+                version: dependency.version.clone(),
+            };
+            if units
+                .get(&(package, dependency.host_side))
+                .is_none_or(|unit| unit.profile != dependency.profile)
+            {
+                return Err(stow_types::stow_error!(
+                    "expanded dependency graph is missing {} {} (host_side={}, profile={}) required by {} {}",
+                    dependency.crate_name,
+                    dependency.version,
+                    dependency.host_side,
+                    dependency.profile,
+                    entry.crate_name,
+                    entry.version
+                ));
+            }
+        }
+    }
+    Ok(root_keys)
+}
+
 fn exact_graph_from_request(
-    roots: &[DependencyGraphEntry],
+    roots: &[DirectUnit],
     expanded_entries: &[ResolvedDependencyGraphEntry],
     target: &str,
     rustc_version: &str,
@@ -516,128 +577,20 @@ fn exact_graph_from_request(
         ));
     }
 
-    let mut feature_json_by_key = BTreeMap::<PackageKey, String>::new();
-    let mut dependency_keys_by_key = BTreeMap::<PackageKey, BTreeSet<PackageKey>>::new();
+    let roots = validate_requests(roots, expanded_entries)?;
+    let mut graph = ExactExpandedGraph {
+        local_units: BTreeSet::new(),
+        requests: BTreeMap::new(),
+        root_keys: roots,
+        total: expanded_entries.len(),
+    };
+    // A non-CI target has no signed slice.
     let host_triple = runner_family(target).map(stow_types::api::RunnerFamily::host_triple);
     let rustc_version_typed = WireRustcVersion::parse(rustc_version)
         .map_err(|error| stow_types::stow_error!("parse rustc version {rustc_version}: {error}"))?;
 
-    for entry in expanded_entries {
-        let key = PackageKey {
-            crate_name: entry.crate_name.clone(),
-            version: entry.version.clone(),
-        };
-        let features = normalize_feature_set(entry.features.clone())?;
-        let features_json = serialize_feature_set(&features)?;
-        let dependency_keys = entry
-            .dependencies
-            .iter()
-            .map(|dependency| PackageKey {
-                crate_name: dependency.crate_name.clone(),
-                version: dependency.version.clone(),
-            })
-            .collect::<BTreeSet<_>>();
-        // A package the build needs on both sides posts one entry per
-        // side; the local analysis keys on (name, version) alone — a
-        // host unit's artifact lives in the host slice, which this
-        // catalog never consulted either way — so the entries merge
-        // into one node whose dependency edges are the union.
-        if feature_json_by_key.contains_key(&key) {
-            dependency_keys_by_key
-                .get_mut(&key)
-                .expect("feature and dependency maps are built together")
-                .extend(dependency_keys);
-        } else {
-            feature_json_by_key.insert(key.clone(), features_json);
-            dependency_keys_by_key.insert(key.clone(), dependency_keys);
-        }
-    }
-
-    // Every node's own Merkle dependency digest resolves in one shared
-    // bottom-up pass over the carried subgraphs' union — a node's
-    // digest derives from its own identity and its dependencies'
-    // digests, so each distinct node is computed once (stow#790). The
-    // merged node's coverage probe is its target-side context — the
-    // only side this slice can serve — so a target-side entry's digest
-    // wins over a host-side one; a host-only node keeps its host
-    // context, which no consumer-slice row can match anyway. Digests
-    // are derived only when the target maps to a runner family: a
-    // non-CI target has no slice that could serve the build, so
-    // coverage stays vacuous rather than failing on the family's
-    // missing host triple.
-    let mut local_units = BTreeSet::new();
-    let dependency_identity_by_key = expanded_dependency_identities(
-        expanded_entries,
-        target,
-        host_triple,
-        &rustc_version_typed,
-        local_tasks,
-        &mut local_units,
-    )?;
-
-    for (package_key, dependency_keys) in &dependency_keys_by_key {
-        for dependency_key in dependency_keys {
-            if feature_json_by_key.contains_key(dependency_key) {
-                continue;
-            }
-            return Err(stow_types::stow_error!(
-                "expanded dependency graph is missing {} {} required by {} {}",
-                dependency_key.crate_name,
-                dependency_key.version,
-                package_key.crate_name,
-                package_key.version
-            ));
-        }
-    }
-
-    let root_keys = roots
-        .iter()
-        .map(|root| PackageKey {
-            crate_name: root.crate_name.clone(),
-            version: root.version.clone(),
-        })
-        .collect::<BTreeSet<_>>();
-    for root_key in &root_keys {
-        if feature_json_by_key.contains_key(root_key) {
-            continue;
-        }
-        return Err(stow_types::stow_error!(
-            "expanded dependency graph is missing root {} {}",
-            root_key.crate_name,
-            root_key.version
-        ));
-    }
-
-    Ok(ExactExpandedGraph {
-        local_units,
-        feature_json_by_key,
-        root_keys,
-        dependency_identity_by_key,
-    })
-}
-
-/// Every entry's own Merkle dependency digest, derived in one shared
-/// bottom-up pass over the carried subgraphs — a node's digest derives
-/// from its own identity and its dependencies' digests, so each
-/// distinct node is computed once (stow#790). The merged node's
-/// coverage probe is its target-side context — the only side this
-/// slice can serve — so a target-side entry's digest wins over a
-/// host-side one; a host-only node keeps its host context, which no
-/// consumer-slice row can match anyway. Empty when `target` maps to no
-/// runner family: a non-CI target has no slice that could serve the
-/// build, so coverage stays vacuous rather than failing on the
-/// family's missing host triple.
-fn expanded_dependency_identities(
-    expanded_entries: &[ResolvedDependencyGraphEntry],
-    target: &str,
-    host_triple: Option<&str>,
-    rustc_version_typed: &WireRustcVersion,
-    local_tasks: &BTreeSet<&str>,
-    local_units: &mut crate::unit_node::LocalUnits,
-) -> stow_types::error::Result<BTreeMap<PackageKey, DependencyIdentity>> {
-    let mut dependency_identity_by_key = BTreeMap::<PackageKey, DependencyIdentity>::new();
     let Some(host_triple) = host_triple else {
-        return Ok(dependency_identity_by_key);
+        return Ok(graph);
     };
     let identities = expanded_entries
         .iter()
@@ -645,11 +598,7 @@ fn expanded_dependency_identities(
             Ok(TaskNodeIdentity {
                 crate_name: entry.crate_name.clone(),
                 version: CrateVersion::new(entry.version.clone()),
-                features_json: FeaturesJson::from_sorted(
-                    normalize_feature_set(entry.features.clone())?
-                        .into_iter()
-                        .collect(),
-                )?,
+                features_json: FeaturesJson::canonicalize(entry.features.clone())?,
                 target: TargetTriple::parse(if entry.host_side { host_triple } else { target })?,
                 rustc_version: rustc_version_typed.clone(),
                 host_side: entry.host_side,
@@ -666,36 +615,38 @@ fn expanded_dependency_identities(
             subgraph: &entry.dependency_subgraph,
         })
         .collect::<Vec<_>>();
-    let graph = shared_task_graph(&digest_entries)
+    let resolved = shared_task_graph(&digest_entries)
         .map_err(|error| stow_types::stow_error!("dependency subgraphs do not resolve: {error}"))?;
-    for i in graph.local_roots(local_tasks) {
-        let entry = &expanded_entries[i];
-        local_units.insert((
-            PackageKey {
-                crate_name: entry.crate_name.clone(),
-                version: entry.version.clone(),
+    for i in resolved.local_roots(local_tasks) {
+        graph.local_units.insert(unit_key(&expanded_entries[i]));
+    }
+    for ((entry, identity), dependencies) in expanded_entries
+        .iter()
+        .zip(&identities)
+        .zip(resolved.root_digests()?)
+    {
+        let key = unit_key(entry);
+        let local = graph.local_units.contains(&key);
+        graph.requests.insert(
+            key,
+            RequestedUnit {
+                local,
+                features: identity.features_json.clone(),
+                profile: identity.profile.clone(),
+                dependencies,
             },
-            entry.host_side,
-        ));
+        );
     }
-    for (entry, digest) in expanded_entries.iter().zip(graph.root_digests()?) {
-        let key = PackageKey {
-            crate_name: entry.crate_name.clone(),
-            version: entry.version.clone(),
-        };
-        if !entry.host_side || !dependency_identity_by_key.contains_key(&key) {
-            dependency_identity_by_key.insert(key, digest);
-        }
-    }
-    Ok(dependency_identity_by_key)
+    Ok(graph)
 }
 
 struct CachedArtifacts {
-    semantic_keys: BTreeSet<(PackageKey, String)>,
+    exact: ExactArtifactCatalog,
+    covered: BTreeSet<UnitKey>,
     /// Semantic keys whose only reachable coverage is a superset
     /// candidate (stow#882) — the nodes this build serves inexactly.
-    inexact_keys: BTreeSet<(PackageKey, String)>,
-    prefetch_artifacts: Vec<PrefetchArtifactRow>,
+    inexact_keys: BTreeSet<UnitKey>,
+    prefetch: PrefetchPlan,
 }
 
 /// The in-memory equivalent of the edge's `load_cached_artifacts`: every
@@ -713,56 +664,49 @@ fn cached_artifacts<'a>(
     non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<CachedArtifacts> {
     let ExactExpandedGraph {
-        feature_json_by_key,
-        dependency_identity_by_key,
+        requests,
         root_keys,
-        local_units,
+        ..
     } = graph;
-    let local_targets = local_units
-        .iter()
-        .filter_map(|(key, host)| (!host).then_some(key))
-        .collect::<BTreeSet<_>>();
-    let key_pairs = feature_json_by_key
-        .iter()
-        .filter(|(key, _)| !local_targets.contains(*key))
-        .map(|(key, features_json)| (key.clone(), features_json.clone()))
-        .collect::<BTreeSet<_>>();
-    if key_pairs.is_empty() {
+    if requests.is_empty() {
         return Ok(CachedArtifacts {
-            semantic_keys: BTreeSet::new(),
+            covered: BTreeSet::new(),
+            exact: BTreeMap::new(),
             inexact_keys: BTreeSet::new(),
-            prefetch_artifacts: Vec::new(),
+            prefetch: PrefetchPlan::default(),
         });
     }
 
     let row_refs: Vec<&'a ArtifactIndexRow> = rows.iter().collect();
     let reachable = resolve_reachable_cached_row_refs(
-        &key_pairs,
-        dependency_identity_by_key,
+        requests,
         &row_refs,
         Some(rows_by_crate),
         canonical_cache,
         local_programs,
         non_additive,
     )?;
-    let mut semantic_keys = reachable
+    let mut exact = ExactArtifactCatalog::new();
+    for candidate in &reachable.candidates {
+        if !candidate.superset && root_keys.contains(&candidate.key) {
+            exact
+                .entry(candidate.key.clone())
+                .or_default()
+                .insert(candidate.row.c_metadata.clone());
+        }
+    }
+    let mut covered = reachable
         .candidates
         .iter()
-        .map(|candidate| candidate.semantic_key.clone())
+        .map(|candidate| candidate.key.clone())
         .collect::<BTreeSet<_>>();
     for program in local_programs {
-        let key = PackageKey {
-            crate_name: program.node.crate_name.clone(),
-            version: program.node.version.as_semver().clone(),
-        };
-        let semantic = (key.clone(), program.node.features_json.raw());
-        if key_pairs.contains(&semantic)
-            && dependency_identity_by_key.get(&key) == Some(&program.dependency_identity()?)
+        if let Some(key) = requested_program(requests, program)?
             && reachable
                 .chain_by_c_metadata
                 .contains_key(program.c_metadata.as_str())
         {
-            semantic_keys.insert(semantic);
+            covered.insert(key);
         }
     }
     // stow#882: a key covered only through a `superset` candidate is a
@@ -772,7 +716,7 @@ fn cached_artifacts<'a>(
         .candidates
         .iter()
         .filter(|candidate| candidate.superset)
-        .map(|candidate| candidate.semantic_key.clone())
+        .map(|candidate| candidate.key.clone())
         .collect::<BTreeSet<_>>();
     // Coverage counts the catalog as it stands: a row this host's glibc
     // cannot load is still covered — rebuilding it would mint the same
@@ -781,50 +725,67 @@ fn cached_artifacts<'a>(
     // host can `dlopen` when any row is excluded by `host_glibc`, so an
     // unservable candidate or chain member never joins the fetch set.
     let all_rows_servable = rows.iter().all(&servable);
-    let prefetch_artifacts = if all_rows_servable {
-        let selected_prefetch_rows =
-            select_prefetch_candidates(feature_json_by_key, root_keys, &reachable)?;
+    let prefetch = if all_rows_servable {
+        let selected_prefetch_rows = select_prefetch_candidates(root_keys, &reachable);
         reachable.closure_artifacts(&selected_prefetch_rows)
     } else {
         let servable_rows: Vec<&ArtifactIndexRow> =
             rows.iter().filter(|row| servable(row)).collect();
         let servable_reachable = resolve_reachable_cached_row_refs(
-            &key_pairs,
-            dependency_identity_by_key,
+            requests,
             &servable_rows,
             None,
             canonical_cache,
             local_programs,
             non_additive,
         )?;
-        let selected_prefetch_rows =
-            select_prefetch_candidates(feature_json_by_key, root_keys, &servable_reachable)?;
+        let selected_prefetch_rows = select_prefetch_candidates(root_keys, &servable_reachable);
         // Prefetch the full closure of every selected candidate: the CLI's
         // injection walk loads chain dependencies locally and pays a
         // per-artifact network round trip for each one not prefetched.
         servable_reachable.closure_artifacts(&selected_prefetch_rows)
     };
     Ok(CachedArtifacts {
-        semantic_keys,
+        exact,
+        covered,
         inexact_keys,
-        prefetch_artifacts,
+        prefetch,
     })
+}
+
+fn requested_program(
+    requests: &Requests,
+    program: &stow_types::records::LocalProcMacro,
+) -> stow_types::error::Result<Option<UnitKey>> {
+    let key = (
+        PackageKey {
+            crate_name: program.node.crate_name.clone(),
+            version: program.node.version.as_semver().clone(),
+        },
+        program.node.host_side,
+    );
+    if let Some(request) = requests.get(&key)
+        && request.features == program.node.features_json
+        && request.profile == program.node.profile
+        && request.dependencies == program.dependency_identity()?
+    {
+        return Ok(Some(key));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 fn resolve_reachable_cached_rows<'a>(
-    key_pairs: &BTreeSet<(PackageKey, String)>,
-    dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
+    requests: &Requests,
     rows: &'a [ArtifactIndexRow],
     local_programs: &[stow_types::records::LocalProcMacro],
 ) -> stow_types::error::Result<ReachableRows<'a>> {
     resolve_reachable_cached_rows_with_non_additive(
-        key_pairs,
-        dependency_identity_by_key,
+        requests,
         rows,
         local_programs,
-        &key_pairs
-            .iter()
+        &requests
+            .keys()
             .map(|(key, _)| (key.clone(), BTreeSet::new().into()))
             .collect(),
     )
@@ -832,8 +793,7 @@ fn resolve_reachable_cached_rows<'a>(
 
 #[cfg(test)]
 fn resolve_reachable_cached_rows_with_non_additive<'a>(
-    key_pairs: &BTreeSet<(PackageKey, String)>,
-    dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
+    requests: &Requests,
     rows: &'a [ArtifactIndexRow],
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
@@ -841,8 +801,7 @@ fn resolve_reachable_cached_rows_with_non_additive<'a>(
     let row_refs: Vec<&'a ArtifactIndexRow> = rows.iter().collect();
     let mut canonical_cache = HashMap::new();
     resolve_reachable_cached_row_refs(
-        key_pairs,
-        dependency_identity_by_key,
+        requests,
         &row_refs,
         None,
         &mut canonical_cache,
@@ -874,7 +833,7 @@ fn dep_identities_for_row(row: &ArtifactIndexRow) -> Vec<DepChainIdentity> {
 
 struct ReachabilityIndex<'a> {
     candidates: Vec<ReachableCandidateRow<'a>>,
-    candidate_index: HashMap<(String, &'a str), usize>,
+    candidate_index: HashMap<(String, &'a str, bool), usize>,
     candidate_by_c_metadata: HashMap<&'a str, Vec<usize>>,
     rows_by_c_metadata: HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     local_programs: Vec<ChainRow<'a>>,
@@ -882,7 +841,7 @@ struct ReachabilityIndex<'a> {
     canonical_cache: HashMap<*const ArtifactIndexRow, bool>,
     c_metadata_state: HashMap<String, ReachState>,
     reachable_candidates: BTreeSet<usize>,
-    reachable_chain_keys: HashSet<(String, &'a str)>,
+    reachable_chain_keys: HashSet<(String, &'a str, bool)>,
     kept_chain: Vec<ChainRow<'a>>,
     reachable_local_programs: BTreeSet<usize>,
 }
@@ -961,6 +920,7 @@ impl<'a> ReachabilityIndex<'a> {
             let identity_key = (
                 canonical_crate_name(row.crate_name.as_str()),
                 row.c_metadata.as_str(),
+                row.unit_shape.side == UnitSide::Host,
             );
             if self.candidate_index.contains_key(&identity_key) {
                 continue;
@@ -1011,21 +971,20 @@ impl<'a> ReachabilityIndex<'a> {
         }
     }
     fn build(
-        key_pairs: &BTreeSet<(PackageKey, String)>,
-        dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
+        requests: &Requests,
         rows: &[&'a ArtifactIndexRow],
         canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
         local_programs: &[stow_types::records::LocalProcMacro],
     ) -> stow_types::error::Result<Self> {
         // Fast lookup of requested (crate_name, version) pairs so non-project rows
         // never allocate `PackageKey` or `DepChainIdentity` during partitioning.
-        let requested_packages: HashSet<(&str, &Version)> = key_pairs
-            .iter()
+        let requested_packages: HashSet<(&str, &Version)> = requests
+            .keys()
             .map(|(pkg, _)| (pkg.crate_name.as_str(), &pkg.version))
             .collect();
 
         let mut candidates = Vec::<ReachableCandidateRow<'a>>::new();
-        let mut candidate_index = HashMap::<(String, &'a str), usize>::new();
+        let mut candidate_index = HashMap::<(String, &'a str, bool), usize>::new();
         let mut candidate_by_c_metadata = HashMap::<&'a str, Vec<usize>>::new();
         let mut rows_by_c_metadata =
             HashMap::<&'a str, Vec<&'a ArtifactIndexRow>>::with_capacity(rows.len());
@@ -1054,27 +1013,23 @@ impl<'a> ReachabilityIndex<'a> {
                 crate_name: row.crate_name.clone(),
                 version: row.version.as_semver().clone(),
             };
-            let semantic_key = (package_key, row.features_json.raw());
-            let context_matches = if key_pairs.contains(&semantic_key) {
-                let digest = row.dependency_identity()?;
-                dependency_identity_by_key
-                    .get(&semantic_key.0)
-                    .is_some_and(|expected| *expected == digest)
-            } else {
-                false
+            let unit = (package_key, row.unit_shape.side == UnitSide::Host);
+            let Some(request) = requests.get(&unit) else {
+                continue;
             };
-            if !context_matches {
+            if !request.matches(row)? {
                 continue;
             }
             let dependency_identities = dep_identities_for_row(row);
             let identity_key = (
                 canonical_crate_name(row.crate_name.as_str()),
                 row.c_metadata.as_str(),
+                unit.1,
             );
             if let Some(existing_index) = candidate_index.get(&identity_key).copied() {
                 if !deduplicate_cached_candidate(
                     &candidates[existing_index],
-                    &semantic_key,
+                    &unit,
                     row,
                     &dependency_identities,
                 ) {
@@ -1093,7 +1048,7 @@ impl<'a> ReachabilityIndex<'a> {
                 .or_default()
                 .push(idx);
             candidates.push(ReachableCandidateRow {
-                semantic_key,
+                key: unit,
                 row,
                 dependency_identities,
                 superset: false,
@@ -1120,21 +1075,15 @@ impl<'a> ReachabilityIndex<'a> {
 
     fn run_initial_reachability(
         &mut self,
-        key_pairs: &BTreeSet<(PackageKey, String)>,
+        requests: &Requests,
         local_programs: &[stow_types::records::LocalProcMacro],
     ) -> stow_types::error::Result<()> {
         for idx in 0..self.candidates.len() {
             self.candidate_reachable(idx)?;
         }
-        // Local proc macros matching `key_pairs` are probed via `chain_by_c_metadata`
-        // in `cached_artifacts` even when no candidate references them directly.
+        // A local program can be a requested root even when no row references it.
         for (idx, program) in local_programs.iter().enumerate() {
-            let key = PackageKey {
-                crate_name: program.node.crate_name.clone(),
-                version: program.node.version.as_semver().clone(),
-            };
-            let semantic = (key, program.node.features_json.raw());
-            if key_pairs.contains(&semantic) {
+            if requested_program(requests, program)?.is_some() {
                 let deps: Vec<String> = self.local_programs[idx]
                     .dependency_identities
                     .iter()
@@ -1214,22 +1163,15 @@ fn build_local_program_tables<'a>(
 }
 
 fn resolve_reachable_cached_row_refs<'a>(
-    key_pairs: &BTreeSet<(PackageKey, String)>,
-    dependency_identity_by_key: &BTreeMap<PackageKey, DependencyIdentity>,
+    requests: &Requests,
     rows: &[&'a ArtifactIndexRow],
     rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     local_programs: &[stow_types::records::LocalProcMacro],
     non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<ReachableRows<'a>> {
-    let mut solver = ReachabilityIndex::build(
-        key_pairs,
-        dependency_identity_by_key,
-        rows,
-        canonical_cache,
-        local_programs,
-    )?;
-    solver.run_initial_reachability(key_pairs, local_programs)?;
+    let mut solver = ReachabilityIndex::build(requests, rows, canonical_cache, local_programs)?;
+    solver.run_initial_reachability(requests, local_programs)?;
 
     // stow#881: a node whose exact chain is not published may still be
     // served — by the smallest published set containing its requested
@@ -1238,13 +1180,13 @@ fn resolve_reachable_cached_row_refs<'a>(
     let covered = solver
         .reachable_candidates
         .iter()
-        .map(|&index| solver.candidates[index].semantic_key.clone())
+        .map(|&index| solver.candidates[index].key.clone())
         .collect::<BTreeSet<_>>();
-    if covered.len() < key_pairs.len() {
+    if covered.len() < requests.len() {
         let before = solver.candidates.len();
         add_superset_candidates(
             &mut solver.candidates,
-            key_pairs,
+            requests,
             &covered,
             rows,
             rows_by_crate,
@@ -1315,13 +1257,11 @@ fn canonicalize_dependency_identities(
 
 fn deduplicate_cached_candidate(
     existing: &ReachableCandidateRow<'_>,
-    semantic_key: &SemanticKey,
+    key: &UnitKey,
     row: &ArtifactIndexRow,
     dependency_identities: &[DepChainIdentity],
 ) -> bool {
-    if existing.semantic_key != *semantic_key
-        || existing.dependency_identities != dependency_identities
-    {
+    if &existing.key != key || existing.dependency_identities != dependency_identities {
         return false;
     }
     row.c_metadata.as_str() == existing.row.c_metadata.as_str()
@@ -1351,7 +1291,7 @@ fn deduplicate_cached_candidate(
 /// Collect canonical target-side rows belonging to `uncovered_packages`,
 /// using the pre-built per-crate index when available (stow#705).
 fn collect_uncovered_published_rows<'a>(
-    uncovered_packages: &HashSet<(&str, &Version)>,
+    uncovered_packages: &HashMap<(&str, &Version), &NodeProfile>,
     rows: &[&'a ArtifactIndexRow],
     rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
@@ -1359,7 +1299,10 @@ fn collect_uncovered_published_rows<'a>(
     let mut published = HashMap::<(&'a str, &'a Version), Vec<&'a ArtifactIndexRow>>::new();
     let mut consider_row = |row: &'a ArtifactIndexRow| -> stow_types::error::Result<()> {
         if row.unit_shape.side != UnitSide::Target
-            || !uncovered_packages.contains(&(row.crate_name.as_str(), row.version.as_semver()))
+            || uncovered_packages
+                .get(&(row.crate_name.as_str(), row.version.as_semver()))
+                .copied()
+                != Some(&row.node_profile)
         {
             return Ok(());
         }
@@ -1381,7 +1324,7 @@ fn collect_uncovered_published_rows<'a>(
     };
     if let Some(by_crate) = rows_by_crate {
         let uncovered_crates: HashSet<&str> =
-            uncovered_packages.iter().map(|(name, _)| *name).collect();
+            uncovered_packages.keys().map(|(name, _)| *name).collect();
         for crate_name in uncovered_crates {
             if let Some(bucket) = by_crate.get(crate_name) {
                 for &row in bucket {
@@ -1400,19 +1343,31 @@ fn collect_uncovered_published_rows<'a>(
 #[allow(clippy::too_many_arguments)]
 fn add_superset_candidates<'a>(
     candidates: &mut Vec<ReachableCandidateRow<'a>>,
-    key_pairs: &BTreeSet<(PackageKey, String)>,
-    covered: &BTreeSet<SemanticKey>,
+    requests: &Requests,
+    covered: &BTreeSet<UnitKey>,
     rows: &[&'a ArtifactIndexRow],
     rows_by_crate: Option<&HashMap<&'a str, Vec<&'a ArtifactIndexRow>>>,
     rows_by_c_metadata: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     non_additive: &BTreeMap<PackageKey, stow_types::non_additive::FeatureEvidence>,
 ) -> stow_types::error::Result<()> {
-    let uncovered_packages: HashSet<(&str, &Version)> = key_pairs
-        .iter()
-        .filter(|pair| !covered.contains(*pair))
-        .map(|(pkg, _)| (pkg.crate_name.as_str(), &pkg.version))
-        .collect();
+    let mut pending = Vec::new();
+    let mut uncovered_packages = HashMap::new();
+    let mut requested_sets = ClosureAgreement::default();
+    for (key @ (pkg, host), unit) in requests {
+        if *host {
+            continue;
+        }
+        for (key, held) in
+            package_members(&pkg.crate_name, &pkg.version, &unit.features, &unit.profile)
+        {
+            requested_sets.replace(key, held);
+        }
+        if !unit.local && !covered.contains(key) {
+            uncovered_packages.insert((pkg.crate_name.as_str(), &pkg.version), &unit.profile);
+            pending.push((key, unit.features.features()));
+        }
+    }
     if uncovered_packages.is_empty() {
         return Ok(());
     }
@@ -1424,26 +1379,11 @@ fn add_superset_candidates<'a>(
         canonical_cache,
     )?;
 
-    // What the build asks of each package and each compatibility range,
-    // and what the chains accepted so far hold (stow#1470, stow#1487).
-    // Pre-parse each requested feature list once and reuse it below (stow#705).
-    let parsed_requested = requested_features(key_pairs);
-    let requested_by_key: HashMap<(&PackageKey, &str), &[String]> = parsed_requested
-        .iter()
-        .map(|(key, raw, features)| ((*key, *raw), features.as_slice()))
-        .collect();
-    let requested_sets = requested_agreement(&parsed_requested);
     let mut pinned = ClosureAgreement::default();
-    let mut added = BTreeSet::<(String, SemanticKey)>::new();
-    for key_pair in key_pairs {
-        if covered.contains(key_pair) {
-            continue;
-        }
+    let mut added = BTreeSet::new();
+    for (key_pair, requested) in pending {
         let Some(pkg_rows) = published.get(&(key_pair.0.crate_name.as_str(), &key_pair.0.version))
         else {
-            continue;
-        };
-        let Some(&requested) = requested_by_key.get(&(&key_pair.0, key_pair.1.as_str())) else {
             continue;
         };
         let unknown = stow_types::non_additive::FeatureEvidence::default();
@@ -1489,10 +1429,10 @@ fn add_superset_candidates<'a>(
                 continue;
             }
             let dependency_identities = dep_identities_for_row(row);
-            if added.insert((row.c_metadata.as_str().to_owned(), key_pair.clone())) {
+            if added.insert((&row.c_metadata, key_pair)) {
                 pinned.hold(chain.iter().map(|(key, held)| (key, held)));
                 candidates.push(ReachableCandidateRow {
-                    semantic_key: key_pair.clone(),
+                    key: key_pair.clone(),
                     row,
                     dependency_identities,
                     superset: true,
@@ -1508,43 +1448,24 @@ fn add_superset_candidates<'a>(
 type PackageClosureKey<'a> = ClosureKey<&'a CrateName, &'a Version, ()>;
 
 /// What a package holds under a [`PackageClosureKey`].
-type PackageClosureHeld<'a> = ClosureHeld<&'a Version, &'a [String]>;
+type PackageClosureHeld<'a> = ClosureHeld<&'a Version, (&'a FeaturesJson, &'a NodeProfile)>;
 
-/// Each requested package with its raw JSON and decoded feature set.
-fn requested_features(
-    key_pairs: &BTreeSet<(PackageKey, String)>,
-) -> Vec<(&PackageKey, &str, Vec<String>)> {
-    key_pairs
-        .iter()
-        .filter_map(|(key, features_json)| {
-            serde_json::from_str::<Vec<String>>(features_json)
-                .ok()
-                .map(|features| (key, features_json.as_str(), features))
-        })
-        .collect()
-}
-
-/// What the build asks of each package and each compatibility range.
-fn requested_agreement<'a>(
-    requested: &'a [(&'a PackageKey, &'a str, Vec<String>)],
-) -> ClosureAgreement<PackageClosureKey<'a>, PackageClosureHeld<'a>> {
-    let mut agreement = ClosureAgreement::default();
-    for (key, _, features) in requested {
-        for (closure_key, held) in package_members(&key.crate_name, &key.version, features) {
-            agreement.replace(closure_key, held);
-        }
-    }
-    agreement
-}
-
-/// The closure members of `(crate_name, version)` with `features`: its version
-/// under its crate's compatibility range and its feature set under the package.
+/// A superset may change its own features. Every other selected package
+/// must keep both its resolved features and its effective Cargo profile.
 fn package_members<'a>(
     crate_name: &'a CrateName,
     version: &'a Version,
-    features: &'a [String],
+    features: &'a FeaturesJson,
+    profile: &'a NodeProfile,
 ) -> [(PackageClosureKey<'a>, PackageClosureHeld<'a>); 2] {
-    closure_members(&crate_name, version, &version, (), false, features)
+    closure_members(
+        &crate_name,
+        version,
+        &version,
+        (),
+        false,
+        (features, profile),
+    )
 }
 
 /// The closure members of every canonical target-side row in the recorded chain
@@ -1566,7 +1487,8 @@ fn chain_members<'a>(
         sets.extend(package_members(
             &row.crate_name,
             row.version.as_semver(),
-            row.features_json.features(),
+            &row.features_json,
+            &row.node_profile,
         ));
         for entry in row.dependency_c_metadata_json.entries() {
             if let Some(dep_rows) = rows_by_c_metadata.get(entry.c_metadata.as_str()) {
@@ -1600,10 +1522,10 @@ struct DepChainIdentity {
 
 #[derive(Debug)]
 struct ReachableCandidateRow<'a> {
-    semantic_key: (PackageKey, String),
+    key: UnitKey,
     row: &'a ArtifactIndexRow,
     dependency_identities: Vec<DepChainIdentity>,
-    /// `true` when the row serves `semantic_key`'s node from a published
+    /// `true` when the row serves `key`'s node from a published
     /// superset of the requested features rather than an exact match
     /// (stow#881) — such a row sits outside every exact candidate's
     /// recorded closure, so prefetch must select it itself.
@@ -1632,11 +1554,17 @@ struct ReachableRows<'a> {
     chain_by_c_metadata: BTreeMap<String, Vec<usize>>,
 }
 
+#[derive(Default)]
+struct PrefetchPlan {
+    artifacts: Vec<PrefetchArtifactRow>,
+    verified_units: usize,
+}
+
 impl ReachableRows<'_> {
     /// Every artifact row in the transitive closure of the selected
     /// candidate indices — the exact set the driver must fetch to inject
     /// those candidates without per-artifact index lookups.
-    fn closure_artifacts(&self, selected: &BTreeSet<usize>) -> Vec<PrefetchArtifactRow> {
+    fn closure_artifacts(&self, selected: &BTreeSet<usize>) -> PrefetchPlan {
         let mut visited_candidates = BTreeSet::<usize>::new();
         let mut visited_chain = BTreeSet::<usize>::new();
         let mut artifacts = BTreeMap::<(String, String, &str), &ArtifactIndexRow>::new();
@@ -1687,263 +1615,165 @@ impl ReachableRows<'_> {
                 }
             }
         }
-        artifacts
+        // Check and link can need separate downloads for a single unit.
+        // A chain-only artifact may not even belong to the requested graph.
+        let verified_units = visited_candidates
+            .into_iter()
+            .map(|index| &self.candidates[index].key)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let artifacts = artifacts
             .into_values()
             .map(|row| PrefetchArtifactRow {
                 crate_name: row.crate_name.clone(),
                 c_metadata: row.c_metadata.clone(),
                 bundle_digest: row.bundle_digest.clone(),
             })
-            .collect()
+            .collect();
+        PrefetchPlan {
+            artifacts,
+            verified_units,
+        }
     }
 }
 
 fn select_prefetch_candidates(
-    feature_json_by_key: &BTreeMap<PackageKey, String>,
-    root_keys: &BTreeSet<PackageKey>,
+    root_keys: &BTreeSet<UnitKey>,
     reachable: &ReachableRows<'_>,
-) -> stow_types::error::Result<BTreeSet<usize>> {
-    let mut candidates_by_semantic_key = BTreeMap::<SemanticKey, Vec<usize>>::new();
-    for (index, candidate) in reachable.candidates.iter().enumerate() {
-        candidates_by_semantic_key
-            .entry(candidate.semantic_key.clone())
-            .or_default()
-            .push(index);
-    }
-    for indices in candidates_by_semantic_key.values_mut() {
-        indices.sort_by(|left, right| {
-            reachable.candidates[*left]
-                .row
-                .c_metadata
-                .as_str()
-                .cmp(reachable.candidates[*right].row.c_metadata.as_str())
-        });
-    }
-
-    // Roots are selected independently: every reachable candidate proves its
-    // own closure by construction, and one uncoverable root must not zero
-    // out the prefetch for everything else. Dependencies are pulled in by
-    // chain identity via `ReachableRows::closure_artifacts`, so no cross-root
-    // assignment consistency is required for correctness — the CLI validates
-    // each injected artifact against its recorded identity chain anyway.
-    let mut selected = BTreeSet::<usize>::new();
-    for root_key in root_keys {
-        let features_json = feature_json_by_key.get(root_key).cloned().ok_or_else(|| {
-            stow_types::stow_error!(
-                "missing root feature json for {} {}",
-                root_key.crate_name,
-                root_key.version
-            )
-        })?;
-        let semantic_key = (root_key.clone(), features_json);
-        let Some(indices) = candidates_by_semantic_key.get(&semantic_key) else {
-            continue;
-        };
-        // All emit/kind variants of the root are useful: `check` injects the
-        // rmeta-only artifact while `build` injects the linkable one.
-        selected.extend(indices.iter().copied());
-    }
-    // A superset-served node's row was built under the serving set's
-    // context, so no selected candidate's recorded closure is
-    // guaranteed to name it — select every reachable superset candidate
-    // outright; `closure_artifacts` then pulls in the chain it was
-    // proven against (stow#881).
-    for (index, candidate) in reachable.candidates.iter().enumerate() {
-        if candidate.superset {
-            selected.insert(index);
-        }
-    }
-    Ok(selected)
+) -> BTreeSet<usize> {
+    // Keep both check and link outputs. A superset can satisfy a child
+    // whose new metadata is absent from its parent's recorded chain.
+    reachable
+        .candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, candidate)| {
+            (candidate.superset || root_keys.contains(&candidate.key)).then_some(idx)
+        })
+        .collect()
 }
-
-/// Semantic identity `(package, features_json)` used during prefetch selection.
-type SemanticKey = (PackageKey, String);
 
 fn canonical_crate_name(crate_name: impl AsRef<str>) -> String {
     crate_name.as_ref().replace('-', "_")
 }
 
-/// Validate and deduplicate a requested feature list.
-fn normalize_feature_set(features: Vec<String>) -> stow_types::error::Result<BTreeSet<String>> {
-    let mut set = BTreeSet::<String>::new();
-    for feature in features {
-        validate_feature_name(feature.as_str())?;
-        set.insert(feature);
+type ExactArtifactCatalog = BTreeMap<UnitKey, BTreeSet<CMetadata>>;
+
+impl DirectUnit {
+    fn key(&self) -> UnitKey {
+        (
+            PackageKey {
+                crate_name: self.crate_name.clone(),
+                version: self.version.clone(),
+            },
+            self.host_side,
+        )
     }
-    Ok(set)
-}
 
-/// Canonical `features_json` for a resolved feature set: the sorted list
-/// JSON-encoded — the same string [`stow_types::identity::FeaturesJson::raw`]
-/// produces and the identity every task id hashes.
-fn serialize_feature_set(features: &BTreeSet<String>) -> stow_types::error::Result<String> {
-    serde_json::to_string(&features.iter().cloned().collect::<Vec<_>>())
-        .map_err(|error| stow_types::stow_error!("serialize feature set: {error}"))
-}
-
-fn validate_feature_name(feature: &str) -> stow_types::error::Result<()> {
-    if feature.is_empty()
-        || feature.len() > 128
-        || !feature
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-    {
-        return Err(stow_types::stow_error!("invalid feature name: {feature}"));
+    fn analyze(
+        &self,
+        exact: &ExactArtifactCatalog,
+        requests: &Requests,
+        upgrades: &UpgradeCatalog,
+    ) -> stow_types::error::Result<AnalysisEntry> {
+        let key = self.key();
+        let current_artifacts: Vec<_> = exact.get(&key).into_iter().flatten().cloned().collect();
+        let current_artifact_count = u32::try_from(current_artifacts.len()).map_err(|_| {
+            stow_types::stow_error!("too many exact artifacts for {}", self.crate_name)
+        })?;
+        let recommended = upgrades.best_upgrade_for(&key, requests, current_artifact_count)?;
+        Ok(AnalysisEntry {
+            dependency: self.clone(),
+            current_artifact_count,
+            current_artifacts,
+            recommended,
+        })
     }
-    Ok(())
 }
 
-/// Exact identity `(crate_name, version, features_json)` used as a catalog key.
-type CatalogKey = (String, Version, String);
-/// Exact artifacts grouped by semantic identity.
-type ExactArtifactCatalog = BTreeMap<CatalogKey, Vec<CMetadata>>;
+type UpgradeKey = (CrateName, FeaturesJson, bool, NodeProfile);
+type ArtifactsByVersion = BTreeMap<Version, BTreeSet<CMetadata>>;
 
-#[derive(Debug, Clone)]
-struct ExactDependencyEntry {
-    dependency: DependencyGraphEntry,
-    features_json: String,
+/// A potential upgrade has no resolved dependency graph yet. Rank versions
+/// by distinct canonical artifacts for the same unit settings. Current
+/// coverage comes from the actual reachable candidates, never this catalog.
+#[derive(Default)]
+struct UpgradeCatalog {
+    versions: BTreeMap<UpgradeKey, ArtifactsByVersion>,
 }
 
-#[derive(Debug, Clone)]
-struct CachedVersion {
-    version: Version,
-    artifact_count: u32,
-}
-
-#[derive(Debug, Clone)]
-struct SemanticCatalog {
-    artifact_counts: BTreeMap<(String, Version, String), u32>,
-    feature_versions: BTreeMap<(String, String), Vec<CachedVersion>>,
-}
-
-fn semantic_key(crate_name: &str, version: &Version, features_json: &str) -> CatalogKey {
-    (
-        crate_name.to_owned(),
-        version.clone(),
-        features_json.to_owned(),
-    )
-}
-
-/// Build both the semantic catalog and exact-artifact catalog in one pass over
-/// pre-sorted catalog rows, precomputing string sort keys once and sharing
-/// `canonical_cache` with reachability (stow#705).
-fn build_catalogs<'a>(
-    rows: &[&'a ArtifactIndexRow],
+fn upgrade_catalog(
+    rows: &[&ArtifactIndexRow],
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
-) -> stow_types::error::Result<(SemanticCatalog, ExactArtifactCatalog)> {
-    let mut keyed = Vec::<(String, String, &'a ArtifactIndexRow)>::with_capacity(rows.len());
+) -> stow_types::error::Result<UpgradeCatalog> {
+    let mut catalog = UpgradeCatalog::default();
     for &row in rows {
-        let ptr = std::ptr::from_ref(row);
-        let canonical = if let Some(&cached) = canonical_cache.get(&ptr) {
-            cached
-        } else {
-            let value = cached_row_has_canonical_metadata(row)?;
-            canonical_cache.insert(ptr, value);
-            value
+        let canonical = match canonical_cache.entry(std::ptr::from_ref(row)) {
+            std::collections::hash_map::Entry::Occupied(value) => *value.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                *slot.insert(cached_row_has_canonical_metadata(row)?)
+            }
         };
-        if !canonical {
-            continue;
+        if canonical {
+            let key = (
+                row.crate_name.clone(),
+                row.features_json.clone(),
+                row.unit_shape.side == UnitSide::Host,
+                row.node_profile.clone(),
+            );
+            catalog
+                .versions
+                .entry(key)
+                .or_default()
+                .entry(row.version.as_semver().clone())
+                .or_default()
+                .insert(row.c_metadata.clone());
         }
-        keyed.push((row.version.to_string(), row.features_json.raw(), row));
     }
-    keyed.sort_by(|left, right| {
-        left.2
-            .crate_name
-            .as_str()
-            .cmp(right.2.crate_name.as_str())
-            .then_with(|| left.0.cmp(&right.0))
-            .then_with(|| left.1.cmp(&right.1))
-            .then_with(|| left.2.compile_key.cmp(&right.2.compile_key))
-            .then_with(|| left.2.c_metadata.as_str().cmp(right.2.c_metadata.as_str()))
-    });
-
-    let mut artifact_counts = BTreeMap::<(String, Version, String), u32>::new();
-    let mut feature_versions = BTreeMap::<(String, String), Vec<CachedVersion>>::new();
-    let mut artifacts = ExactArtifactCatalog::new();
-    let mut seen_c_metadatas = BTreeSet::<(CatalogKey, &str)>::new();
-
-    for (_, features_json_raw, row) in keyed {
-        let artifact_key = semantic_key(
-            row.crate_name.as_str(),
-            row.version.as_semver(),
-            &features_json_raw,
-        );
-        // One physical unit can publish a row per unit shape under the same
-        // `c_metadata`; coverage and exact artifacts keep one entry per
-        // physical unit identity regardless of row order.
-        if !seen_c_metadatas.insert((artifact_key.clone(), row.c_metadata.as_str())) {
-            continue;
-        }
-        let artifact_count = artifact_counts.entry(artifact_key.clone()).or_insert(0);
-        *artifact_count = artifact_count.saturating_add(1);
-        artifacts
-            .entry(artifact_key)
-            .or_default()
-            .push(row.c_metadata.clone());
-    }
-
-    for ((crate_name, cached_version, features_json), artifact_count) in &artifact_counts {
-        feature_versions
-            .entry((crate_name.clone(), features_json.clone()))
-            .or_default()
-            .push(CachedVersion {
-                version: cached_version.clone(),
-                artifact_count: *artifact_count,
-            });
-    }
-
-    for cached_versions in feature_versions.values_mut() {
-        cached_versions.sort_by(|left, right| {
-            right
-                .artifact_count
-                .cmp(&left.artifact_count)
-                .then(right.version.cmp(&left.version))
-        });
-    }
-
-    Ok((
-        SemanticCatalog {
-            artifact_counts,
-            feature_versions,
-        },
-        artifacts,
-    ))
+    Ok(catalog)
 }
 
-fn best_upgrade_for(
-    entry: &ExactDependencyEntry,
-    catalog: &SemanticCatalog,
-) -> Option<RecommendedVersion> {
-    let current_key = semantic_key(
-        entry.dependency.crate_name.as_str(),
-        &entry.dependency.version,
-        &entry.features_json,
-    );
-    let current_artifact_count = catalog
-        .artifact_counts
-        .get(&current_key)
-        .copied()
-        .unwrap_or(0);
-    let candidates = catalog.feature_versions.get(&(
-        entry.dependency.crate_name.as_str().to_owned(),
-        entry.features_json.clone(),
-    ));
-    let candidates = candidates?;
-
-    for candidate in candidates {
-        if !is_semver_compatible_upgrade(&entry.dependency.version, &candidate.version) {
-            continue;
+impl UpgradeCatalog {
+    fn best_upgrade_for(
+        &self,
+        unit @ (package, host): &UnitKey,
+        requests: &Requests,
+        current: u32,
+    ) -> stow_types::error::Result<Option<RecommendedVersion>> {
+        let mut best: Option<RecommendedVersion> = None;
+        let Some(request) = requests.get(unit) else {
+            return Ok(None);
+        };
+        if request.local {
+            return Ok(None);
         }
-        if candidate.artifact_count <= current_artifact_count {
-            continue;
+        let key = (
+            package.crate_name.clone(),
+            request.features.clone(),
+            *host,
+            request.profile.clone(),
+        );
+        let Some(versions) = self.versions.get(&key) else {
+            return Ok(None);
+        };
+        for (version, artifacts) in versions {
+            let artifact_count = u32::try_from(artifacts.len()).map_err(|_| {
+                stow_types::stow_error!("too many artifacts for {} {}", package.crate_name, version)
+            })?;
+            if artifact_count > current
+                && is_semver_compatible_upgrade(&package.version, version)
+                && best.as_ref().is_none_or(|prior| {
+                    (artifact_count, version) > (prior.artifact_count, &prior.version)
+                })
+            {
+                best = Some(RecommendedVersion {
+                    version: version.clone(),
+                    artifact_count,
+                });
+            }
         }
-        return Some(RecommendedVersion {
-            version: candidate.version.clone(),
-            artifact_count: candidate.artifact_count,
-        });
+        Ok(best)
     }
-
-    None
 }
 
 /// Exact lookup for commands with no Cargo unit preference. Several
@@ -2122,9 +1952,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use semver::Version;
-    use stow_types::api::{
-        DependencyGraphEntry, ResolvedDependencyGraphDependency, ResolvedDependencyGraphEntry,
-    };
+    use stow_types::api::{ResolvedDependencyGraphDependency, ResolvedDependencyGraphEntry};
     use stow_types::artifact::{ArtifactKind, RustCrateType};
     use stow_types::glibc::GlibcVersion;
     use stow_types::identity::{
@@ -2135,9 +1963,9 @@ mod tests {
     use stow_types::platform::{PanicStrategy, Profile, StripLevel};
 
     use super::{
-        PackageKey, analyze_dependency_graph, build_catalogs, exact_graph_from_request,
+        DirectUnit, PackageKey, UnitSide, analyze_dependency_graph, exact_graph_from_request,
         find_exact_artifact, find_semantic_artifact, resolve_reachable_cached_rows,
-        row_servable_on_host, semantic_identity_match,
+        row_servable_on_host, semantic_identity_match, upgrade_catalog,
     };
     use crate::fetch::SemanticFetchRequest;
 
@@ -2151,18 +1979,21 @@ mod tests {
         }
     }
 
-    /// Every key pair at the leaf dependency digest — the digest a
-    /// `TaskSubgraph::default()` entry resolves to, which is what the
-    /// `row()` helper's `dependency_identity` field carries.
-    fn leaf_digests(
-        key_pairs: &BTreeSet<(PackageKey, String)>,
-    ) -> BTreeMap<PackageKey, stow_types::identity::DependencyIdentity> {
+    fn leaf_requests(key_pairs: &BTreeSet<(PackageKey, String)>) -> super::Requests {
         key_pairs
             .iter()
-            .map(|(package, _)| {
+            .map(|(package, features)| {
                 (
-                    package.clone(),
-                    stow_types::identity::DependencyIdentity::leaf().expect("leaf identity"),
+                    (package.clone(), false),
+                    super::RequestedUnit {
+                        features: FeaturesJson::canonicalize(
+                            serde_json::from_str(features).unwrap(),
+                        )
+                        .unwrap(),
+                        profile: stow_types::node_profile::NodeProfile::Dev,
+                        dependencies: stow_types::identity::DependencyIdentity::leaf().unwrap(),
+                        local: false,
+                    },
                 )
             })
             .collect()
@@ -2249,7 +2080,8 @@ mod tests {
         let libm_key = key("libm", "0.2.8");
         let unexpected_libm_key = key("libm", "0.2.16");
         let exact_graph = exact_graph_from_request(
-            &[DependencyGraphEntry {
+            &[DirectUnit {
+                host_side: false,
                 crate_name: humansize_key.crate_name.clone(),
                 version: humansize_key.version.clone(),
                 features: vec!["std".to_owned()],
@@ -2287,16 +2119,15 @@ mod tests {
         )
         .unwrap();
 
-        assert!(exact_graph.feature_json_by_key.contains_key(&humansize_key));
-        assert!(exact_graph.feature_json_by_key.contains_key(&libm_key));
+        assert!(exact_graph.requests.contains_key(&(humansize_key, false)));
         assert!(
             !exact_graph
-                .feature_json_by_key
-                .contains_key(&unexpected_libm_key)
+                .requests
+                .contains_key(&(unexpected_libm_key, false))
         );
         assert_eq!(
-            exact_graph.feature_json_by_key.get(&libm_key),
-            Some(&"[]".to_owned()),
+            exact_graph.requests[&(libm_key, false)].features.raw(),
+            "[]"
         );
     }
 
@@ -2320,8 +2151,7 @@ mod tests {
         ];
 
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
 
         assert_eq!(reachable.candidates.len(), 2);
         assert_eq!(reachable.candidates[0].row.crate_name.as_str(), "same-file");
@@ -2364,8 +2194,7 @@ mod tests {
             ),
         ];
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
         let served = reachable
             .candidates
             .iter()
@@ -2379,6 +2208,28 @@ mod tests {
     /// smallvec 1.16.5, while the build pins smallvec 1.16.4 — published
     /// itself. Taking that chain would give the build two versions cargo
     /// unifies, so gix-attributes stays a miss.
+    #[test]
+    fn a_superset_must_preserve_the_dependency_profile() {
+        let mut leaf = row("leaf", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        leaf.node_profile = stow_types::node_profile::NodeProfile::Release;
+        let rows = [
+            row(
+                "parent",
+                "1.0.0",
+                "bbbbbbbbbbbbbbbb",
+                &["extra"],
+                &[("leaf", "aaaaaaaaaaaaaaaa")],
+            ),
+            leaf,
+        ];
+        let requests = leaf_requests(&BTreeSet::from([
+            (key("parent", "1.0.0"), "[]".to_owned()),
+            (key("leaf", "1.0.0"), "[]".to_owned()),
+        ]));
+        let reachable = resolve_reachable_cached_rows(&requests, &rows, &[]).unwrap();
+        assert!(reachable.candidates.is_empty());
+    }
+
     #[test]
     fn a_superset_chain_with_a_compatible_version_is_not_served() {
         let key_pairs = BTreeSet::from([
@@ -2397,8 +2248,7 @@ mod tests {
             ),
         ];
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
         let served = reachable
             .candidates
             .iter()
@@ -2432,8 +2282,7 @@ mod tests {
             ),
         ];
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
         let served = reachable
             .candidates
             .iter()
@@ -2476,7 +2325,7 @@ mod tests {
         };
         let programs = [program];
         let keys = BTreeSet::from([(key("consumer", "1.0.0"), "[]".to_owned())]);
-        let digests = leaf_digests(&keys);
+        let requests = leaf_requests(&keys);
         let mut rows = vec![row(
             "consumer",
             "1.0.0",
@@ -2484,15 +2333,17 @@ mod tests {
             &[],
             &[("derive", "01f363aa41893bdd")],
         )];
-        let missing = resolve_reachable_cached_rows(&keys, &digests, &rows, &programs).unwrap();
+        let missing = resolve_reachable_cached_rows(&requests, &rows, &programs).unwrap();
         assert!(
             missing.candidates.is_empty(),
             "the local macro's missing library still blocks the chain"
         );
         rows.push(row("leaf", "1.0.0", "72e2ded9fa67e0a1", &[], &[]));
-        let reachable = resolve_reachable_cached_rows(&keys, &digests, &rows, &programs).unwrap();
+        let reachable = resolve_reachable_cached_rows(&requests, &rows, &programs).unwrap();
         assert_eq!(reachable.candidates.len(), 1);
-        let downloads = reachable.closure_artifacts(&BTreeSet::from([0]));
+        let plan = reachable.closure_artifacts(&BTreeSet::from([0]));
+        assert_eq!(plan.verified_units, 1);
+        let downloads = plan.artifacts;
         let names = downloads
             .iter()
             .map(|row| row.crate_name.as_str())
@@ -2513,8 +2364,7 @@ mod tests {
         )];
 
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
 
         assert!(reachable.candidates.is_empty());
     }
@@ -2550,8 +2400,7 @@ mod tests {
         ];
 
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
 
         assert_eq!(reachable.candidates.len(), 2);
         let consumer_index = reachable
@@ -2559,7 +2408,9 @@ mod tests {
             .iter()
             .position(|candidate| candidate.row.crate_name.as_str() == "consumer")
             .expect("consumer candidate");
-        let closure = reachable.closure_artifacts(&BTreeSet::from([consumer_index]));
+        let closure = reachable
+            .closure_artifacts(&BTreeSet::from([consumer_index]))
+            .artifacts;
         let names = closure
             .iter()
             .map(|row| (row.crate_name.as_str(), row.c_metadata.as_str()))
@@ -2597,12 +2448,11 @@ mod tests {
         ];
 
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
 
         assert_eq!(reachable.candidates.len(), 1);
         assert_eq!(reachable.chain_rows.len(), 2);
-        let closure = reachable.closure_artifacts(&BTreeSet::from([0]));
+        let closure = reachable.closure_artifacts(&BTreeSet::from([0])).artifacts;
         assert_eq!(
             closure
                 .iter()
@@ -2633,8 +2483,7 @@ mod tests {
         ];
 
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
 
         assert_eq!(reachable.candidates.len(), 1);
         assert_eq!(reachable.candidates[0].row.crate_name.as_str(), "walkdir");
@@ -2648,7 +2497,7 @@ mod tests {
             "same-file"
         );
 
-        let closure = reachable.closure_artifacts(&BTreeSet::from([0]));
+        let closure = reachable.closure_artifacts(&BTreeSet::from([0])).artifacts;
         let names = closure
             .iter()
             .map(|row| (row.crate_name.as_str(), row.c_metadata.as_str()))
@@ -2693,8 +2542,7 @@ mod tests {
         ];
 
         let reachable =
-            resolve_reachable_cached_rows(&key_pairs, &leaf_digests(&key_pairs), &rows, &[])
-                .unwrap();
+            resolve_reachable_cached_rows(&leaf_requests(&key_pairs), &rows, &[]).unwrap();
 
         assert_eq!(reachable.candidates.len(), 2);
         assert_eq!(reachable.candidates[0].row.crate_name.as_str(), "ignore");
@@ -2728,21 +2576,202 @@ mod tests {
         let catalog_rows = rows.iter().collect::<Vec<_>>();
 
         let mut canonical_cache = std::collections::HashMap::new();
-        let (semantic_catalog, exact_catalog) =
-            build_catalogs(&catalog_rows, &mut canonical_cache).unwrap();
-        let semantic_key = (
-            "proc-macro2".to_owned(),
-            Version::parse("1.0.106").unwrap(),
-            "[\"proc-macro\"]".to_owned(),
-        );
-        assert_eq!(
-            semantic_catalog.artifact_counts.get(&semantic_key),
-            Some(&1)
-        );
-
-        let artifacts = exact_catalog.get(&semantic_key).unwrap();
+        let catalog = upgrade_catalog(&catalog_rows, &mut canonical_cache).unwrap();
+        let versions = catalog.versions.values().next().unwrap();
+        let artifacts = &versions[&Version::parse("1.0.106").unwrap()];
         assert_eq!(artifacts.len(), 1);
-        assert_eq!(artifacts[0].as_str(), "1234567890abcdef");
+        assert_eq!(artifacts.first().unwrap().as_str(), "1234567890abcdef");
+    }
+
+    fn leaf_request(row: &ArtifactIndexRow) -> ResolvedDependencyGraphEntry {
+        ResolvedDependencyGraphEntry {
+            crate_name: row.crate_name.clone(),
+            version: row.version.as_semver().clone(),
+            features: row.features_json.features().to_vec(),
+            host_side: row.unit_shape.side == UnitSide::Host,
+            profile: row.node_profile.clone(),
+            dependencies: Vec::new(),
+            dependency_subgraph: stow_types::api::TaskSubgraph::default(),
+            explicit_spelling: stow_types::public_cache::ExplicitSpelling::KeysAsNative,
+        }
+    }
+
+    fn analyze_root(
+        rows: &[ArtifactIndexRow],
+        expanded: &[ResolvedDependencyGraphEntry],
+    ) -> super::GraphAnalysis {
+        let entries = expanded
+            .iter()
+            .map(|node| DirectUnit {
+                host_side: node.host_side,
+                crate_name: node.crate_name.clone(),
+                version: node.version.clone(),
+                features: node.features.clone(),
+            })
+            .collect::<BTreeSet<_>>();
+        analyze_dependency_graph(
+            rows,
+            &entries.into_iter().collect::<Vec<_>>(),
+            expanded,
+            TARGET,
+            RUSTC,
+            None,
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_dependency_edge_must_name_the_childs_profile() {
+        let mut parent = leaf_request(&row("parent", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]));
+        let child = leaf_request(&row("child", "1.0.0", "bbbbbbbbbbbbbbbb", &[], &[]));
+        parent.dependencies.push(ResolvedDependencyGraphDependency {
+            crate_name: child.crate_name.clone(),
+            version: child.version.clone(),
+            host_side: child.host_side,
+            profile: stow_types::node_profile::NodeProfile::Release,
+        });
+        let error = super::validate_requests(&[], &[parent, child]).unwrap_err();
+        assert!(error.to_string().contains("child 1.0.0"));
+    }
+
+    #[test]
+    fn direct_and_expanded_units_accept_the_same_cargo_feature_names() {
+        let published = row(
+            "leaf",
+            "1.0.0",
+            "aaaaaaaaaaaaaaaa",
+            &["c++", "élan", "中文", "日本語", "한글"],
+            &[],
+        );
+        let mut requested = leaf_request(&published);
+        requested.features.reverse();
+        requested.features.push("c++".to_owned());
+        let analysis = analyze_root(&[published], &[requested]);
+        assert_eq!(analysis.expanded_cached, 1);
+        assert_eq!(analysis.entries[0].current_artifact_count, 1);
+        assert_eq!(analysis.prefetch_artifacts.len(), 1);
+    }
+
+    #[test]
+    fn an_exact_host_twin_cannot_cover_or_upgrade_a_target_root() {
+        let target = row("leaf", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        let mut host = target.clone();
+        host.unit_shape.side = UnitSide::Host;
+        let mut upgrade = row("leaf", "1.0.1", "bbbbbbbbbbbbbbbb", &[], &[]);
+        upgrade.unit_shape.side = UnitSide::Host;
+        let requests = [leaf_request(&target), leaf_request(&host)];
+        let analysis = analyze_root(&[host.clone(), upgrade], &requests);
+        assert_eq!(analysis.entries.len(), 2);
+        assert_eq!(analysis.expanded_cached, 1);
+        for entry in analysis.entries {
+            assert!(entry.recommended.is_none());
+            if entry.dependency.host_side {
+                assert_eq!(entry.current_artifacts, [host.c_metadata.clone()]);
+            } else {
+                assert_eq!(
+                    entry.current_artifacts,
+                    [] as [stow_types::identity::CMetadata; 0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_and_link_count_once_for_the_same_requested_unit() {
+        let link = row("leaf", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        let mut check = row("leaf", "1.0.0", "bbbbbbbbbbbbbbbb", &[], &[]);
+        check.unit_shape.kind = stow_types::public_cache::UnitKind::Unlinked;
+        check.emit = vec!["metadata".to_owned()];
+        check.bundle_digest = format!("sha256:{}", "b".repeat(64));
+        let requested = leaf_request(&link);
+        let analysis = analyze_root(&[check, link], &[requested]);
+        assert_eq!(analysis.expanded_cached, 1);
+        assert_eq!(analysis.prefetch_artifacts.len(), 2);
+        assert_eq!(analysis.verified_units, 1);
+    }
+
+    #[test]
+    fn leaf_coverage_uses_the_requested_side_and_profile() {
+        let target = row("leaf", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        let mut foreign = row("leaf", "1.0.0", "bbbbbbbbbbbbbbbb", &[], &[]);
+        foreign.node_profile = stow_types::node_profile::NodeProfile::Release;
+        let mut host = row("leaf", "1.0.0", "cccccccccccccccc", &[], &[]);
+        host.unit_shape.side = UnitSide::Host;
+        let mut upgrade = row("leaf", "1.0.1", "dddddddddddddddd", &[], &[]);
+        upgrade.node_profile = foreign.node_profile.clone();
+        let mut rows = vec![foreign, host, upgrade];
+        let requested = [leaf_request(&target)];
+        let wrong = analyze_root(&rows, &requested);
+        assert_eq!(wrong.expanded_cached, 0);
+        assert_eq!(wrong.entries[0].current_artifact_count, 0);
+        assert!(wrong.entries[0].recommended.is_none());
+        assert!(wrong.prefetch_artifacts.is_empty());
+        rows.push(target.clone());
+        let right = analyze_root(&rows, &requested);
+        assert_eq!(right.expanded_cached, 1);
+        assert_eq!(
+            right.entries[0].current_artifacts,
+            std::slice::from_ref(&target.c_metadata)
+        );
+        assert_eq!(right.prefetch_artifacts.len(), 1);
+        assert_eq!(right.prefetch_artifacts[0].c_metadata, target.c_metadata);
+    }
+
+    #[test]
+    fn target_supersets_ignore_an_exact_row_for_another_profile_and_host_twins() {
+        let mut other = row("leaf", "1.0.0", "aaaaaaaaaaaaaaaa", &[], &[]);
+        let request = leaf_request(&other);
+        other.node_profile = stow_types::node_profile::NodeProfile::Release;
+        let mut host = row("leaf", "1.0.0", "bbbbbbbbbbbbbbbb", &[], &[]);
+        host.unit_shape.side = UnitSide::Host;
+        let mut small = row("leaf", "1.0.0", "cccccccccccccccc", &["small"], &[]);
+        small.node_profile = other.node_profile.clone();
+        let superset = row("leaf", "1.0.0", "dddddddddddddddd", &["small", "std"], &[]);
+        let host_request = leaf_request(&host);
+        let rows = [host, other, small, superset];
+        let expanded = [host_request, request];
+        let entries = [DirectUnit {
+            host_side: expanded[0].host_side,
+            crate_name: expanded[0].crate_name.clone(),
+            version: expanded[0].version.clone(),
+            features: Vec::new(),
+        }];
+        let feature_evidence = BTreeMap::from([(
+            (expanded[0].crate_name.clone(), expanded[0].version.clone()),
+            BTreeSet::new().into(),
+        )]);
+        let analyze = |expanded: &[ResolvedDependencyGraphEntry]| {
+            super::analyze_dependency_graph_with_non_additive(
+                &rows,
+                &entries,
+                expanded,
+                TARGET,
+                RUSTC,
+                None,
+                &[],
+                &feature_evidence,
+                &BTreeSet::new(),
+            )
+            .unwrap()
+        };
+        let host_only = analyze(&expanded[..1]);
+        assert_eq!(host_only.expanded_cached, 1);
+        assert!(host_only.inexact_keys.is_empty());
+        assert_eq!(host_only.prefetch_artifacts.len(), 1);
+        for expanded in [expanded.clone(), [expanded[1].clone(), expanded[0].clone()]] {
+            let both = analyze(&expanded);
+            assert_eq!((both.expanded_cached, both.expanded_total), (2, 2));
+            assert_eq!(both.verified_units, 2);
+            assert_eq!(both.inexact_keys.len(), 1);
+            assert_eq!(
+                both.prefetch_artifacts
+                    .iter()
+                    .map(|v| v.c_metadata.as_str())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["bbbbbbbbbbbbbbbb", "dddddddddddddddd"])
+            );
+        }
     }
 
     /// The full analyze path over an in-memory slice: the covered root
@@ -2764,12 +2793,14 @@ mod tests {
             row("dep-b", "1.0.0", "bbbbbbbbbbbbbbbb", &[], &[]),
         ];
         let entries = vec![
-            DependencyGraphEntry {
+            DirectUnit {
+                host_side: false,
                 crate_name: dep_a.crate_name.clone(),
                 version: dep_a.version.clone(),
                 features: Vec::new(),
             },
-            DependencyGraphEntry {
+            DirectUnit {
+                host_side: false,
                 crate_name: missing.crate_name.clone(),
                 version: missing.version.clone(),
                 features: Vec::new(),
@@ -2984,8 +3015,7 @@ mod tests {
         let fc_key = key("yeslogic-fontconfig-sys", "6.0.1");
         let fc_pairs = BTreeSet::from([(fc_key.clone(), "[]".to_owned())]);
         let fc_reachable = super::resolve_reachable_cached_rows_with_non_additive(
-            &fc_pairs,
-            &leaf_digests(&fc_pairs),
+            &leaf_requests(&fc_pairs),
             &fontconfig_rows,
             &[],
             &BTreeMap::from([(fc_key, BTreeSet::from(["dlopen".to_owned()]).into())]),
@@ -3123,7 +3153,8 @@ mod tests {
             ),
             unservable_dep,
         ];
-        let entries = vec![DependencyGraphEntry {
+        let entries = vec![DirectUnit {
+            host_side: false,
             crate_name: dep_a.crate_name.clone(),
             version: dep_a.version.clone(),
             features: Vec::new(),
@@ -3172,6 +3203,7 @@ mod tests {
         // Prefetch skips the refused dep and anything whose closure
         // needed it: dep-b is never fetched, and dep-a — which cannot be
         // injected without its dep chain — goes unfetched too.
+        assert_eq!(analysis.verified_units, 0);
         assert!(analysis.prefetch_artifacts.is_empty());
     }
 
@@ -3207,7 +3239,8 @@ mod tests {
                 profile: stow_types::node_profile::NodeProfile::Dev,
             }],
         };
-        let entries = vec![DependencyGraphEntry {
+        let entries = vec![DirectUnit {
+            host_side: false,
             crate_name: dep_a.crate_name.clone(),
             version: dep_a.version.clone(),
             features: Vec::new(),
@@ -3258,6 +3291,7 @@ mod tests {
             analyze_dependency_graph(&rows, &entries, &expanded_entries, TARGET, RUSTC, None, &[])
                 .expect("analyze");
         assert_eq!(analysis.expanded_total, 2);
+        assert_eq!(analysis.entries[0].current_artifact_count, 0);
         assert_eq!(
             analysis.expanded_cached, 1,
             "a tuple published under another dependency context covers nothing"
