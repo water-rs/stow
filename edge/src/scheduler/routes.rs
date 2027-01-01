@@ -2536,11 +2536,167 @@ mod eviction_tests {
         }
     }
 
+    fn script_outputs(
+        next: &stow_types::api::EnqueueRequest,
+    ) -> Vec<stow_types::api::PublishedSliceRow> {
+        use stow_types::api::PublishedSliceRow;
+        use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+        let resolved = next.resolved_dependency_graph().unwrap();
+        let mut rows = Vec::new();
+        for (at, node) in resolved.nodes().iter().enumerate() {
+            let key = &node.identity;
+            for unit_shape in required_unit_shapes(
+                key.host_side,
+                UnitInvocation::Native,
+                node.explicit_spelling,
+            ) {
+                rows.push(PublishedSliceRow {
+                    local_build: None,
+                    crate_name: key.crate_name.clone(),
+                    version: key.version.clone(),
+                    features_json: key.features_json.clone(),
+                    node_profile: key.profile.clone(),
+                    unit_shape,
+                    dependency_identity: resolved.dependency_identity(at).unwrap().clone(),
+                });
+            }
+        }
+        rows
+    }
+
+    fn script_report(
+        graph: LoadedGraph<'_>,
+        next: &stow_types::api::EnqueueRequest,
+        added: Vec<stow_types::api::PublishedSliceRow>,
+        retired: Vec<stow_types::api::PublishedSliceRow>,
+    ) -> SchedulerEvent {
+        let live =
+            graph.with(|g| g.slice_generation(next.target.as_str(), next.rustc_version.as_str()));
+        SchedulerEvent::SliceReport {
+            target: next.target.clone(),
+            rustc_version: next.rustc_version.clone(),
+            base_generation: live,
+            generation: live.unwrap_or(0) + 1,
+            part: 0,
+            parts: 1,
+            added,
+            retired,
+        }
+    }
+
+    fn script_consumer(next: &stow_types::api::EnqueueRequest) -> stow_types::api::EnqueueRequest {
+        use stow_types::api::SubgraphNode;
+        use stow_types::identity::CrateName;
+        use stow_types::public_cache::ExplicitSpelling;
+
+        let mut parent = next.clone();
+        let deps = &mut parent.dependency_subgraph;
+        let slot = u32::try_from(deps.nodes.len()).unwrap();
+        deps.nodes.push(SubgraphNode {
+            crate_name: next.crate_name.clone(),
+            version: next.version.clone(),
+            features_json: next.features_json.clone(),
+            host_side: next.host_side,
+            profile: next.profile.clone(),
+            keys_apart: next.explicit_spelling == ExplicitSpelling::KeysApart,
+            deps: deps.root_deps.clone(),
+        });
+        deps.root_deps.push(slot);
+        parent.crate_name = CrateName::parse("libz-sys").unwrap();
+        parent
+    }
+
+    #[tokio::test]
+    async fn script_transfer_restores_a_withdrawn_replacement_held_by_a_consumer() {
+        use crate::scheduler::drives::script_pair;
+        let db = test_db::memory_db().await.unwrap();
+        let owner = wake(&db).await;
+        let graph = owner.loaded().unwrap();
+        let (tree, request) = script_pair().unwrap();
+        let next = request.replacement.as_ref().unwrap();
+        let replacement = next.task_id().unwrap();
+        let old_host = tree
+            .nodes
+            .iter()
+            .find(|node| node.host_side && node.task_id != request.task_id)
+            .unwrap()
+            .task_id
+            .clone();
+        let parent = script_consumer(next);
+        let parent_id = parent.task_id().unwrap();
+        let consumer = SubmissionTree::from_enqueue_requests(tree.source, &[parent]).unwrap();
+        let select = QueueSelector {
+            task_ids: vec![
+                request.task_id.clone(),
+                replacement.clone(),
+                parent_id.clone(),
+            ],
+            ..Default::default()
+        };
+        commit_trees(graph, &db, &[tree, consumer], Some("ops"), HOST_NOW_MS)
+            .await
+            .unwrap();
+        let rows = script_outputs(next);
+        let missing = rows
+            .iter()
+            .find(|row| row.crate_name == next.crate_name)
+            .unwrap()
+            .clone();
+        let publish = script_report(graph, next, rows, Vec::new());
+        commit(graph, &db, &[publish], HOST_NOW_MS).await.unwrap();
+        let now = HOST_NOW_MS + 1000;
+        let before = list_tasks(graph, &db, &select, now).await.unwrap();
+        assert_eq!(before.len(), 2);
+        let old = before
+            .iter()
+            .find(|row| row.task_id == request.task_id)
+            .unwrap();
+        let config = settings();
+        let migrate = || migrate_script(graph, &db, &config, script_pair().unwrap().1, "ops", now);
+        assert!(migrate().await.unwrap().accepted.is_none());
+        assert_eq!(list_tasks(graph, &db, &select, now).await.unwrap(), before);
+
+        let withdraw = script_report(graph, next, Vec::new(), vec![missing.clone()]);
+        commit(graph, &db, &[withdraw], now).await.unwrap();
+        assert_eq!(
+            migrate().await.unwrap().accepted.as_ref(),
+            Some(&replacement)
+        );
+        let replay = wake(&db).await;
+        for live in [graph, replay.loaded().unwrap()] {
+            let rows = list_tasks(live, &db, &select, now).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|row| row.task_id == parent_id));
+            let new = rows.iter().find(|row| row.task_id == replacement).unwrap();
+            assert_eq!(new.first_requested_at, old.first_requested_at);
+            assert_eq!(new.value, old.value);
+            assert_eq!(new.lane, old.lane);
+            assert_eq!(new.demand, old.demand);
+            verify_rows(&db, live).await;
+        }
+        let live = replay.loaded().unwrap();
+        let claims = claim_pass(live, &db, &config, now, u32::MAX).await.unwrap();
+        // The old host dependency keeps its own queue slot. The consumer
+        // must wait for the missing output, even after a cold reload.
+        assert_eq!(claims.len(), 2, "{claims:?}");
+        assert!(claims.iter().any(|c| c.task_id == old_host), "{claims:?}");
+        assert!(
+            claims.iter().any(|c| c.task_id == replacement),
+            "{claims:?}"
+        );
+        let repair = script_report(live, next, vec![missing], Vec::new());
+        commit(live, &db, &[repair], now).await.unwrap();
+        let claims = claim_pass(live, &db, &config, now + 1, u32::MAX)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1, "{claims:?}");
+        assert_eq!(claims[0].task_id, parent_id);
+    }
+
     #[tokio::test]
     async fn published_script_handoff_checks_every_shape_and_replays_only_retirement() {
         use crate::scheduler::drives::script_pair;
-        use stow_types::api::{PublishedScript, PublishedSliceRow};
-        use stow_types::public_cache::{UnitInvocation, required_unit_shapes};
+        use stow_types::api::PublishedScript;
         let (db, owner) = seeded().await;
         let graph = owner.loaded().unwrap();
         let (tree, request) = script_pair().unwrap();
@@ -2564,40 +2720,8 @@ mod eviction_tests {
             });
             migrate_script(graph, &db, &config, req, "ops", HOST_NOW_MS)
         };
-        let resolved = next.resolved_dependency_graph().unwrap();
-        let mut rows = Vec::new();
-        for (at, node) in resolved.nodes().iter().enumerate() {
-            let key = &node.identity;
-            for unit_shape in required_unit_shapes(
-                key.host_side,
-                UnitInvocation::Native,
-                node.explicit_spelling,
-            ) {
-                rows.push(PublishedSliceRow {
-                    local_build: None,
-                    crate_name: key.crate_name.clone(),
-                    version: key.version.clone(),
-                    features_json: key.features_json.clone(),
-                    node_profile: key.profile.clone(),
-                    unit_shape,
-                    dependency_identity: resolved.dependency_identity(at).unwrap().clone(),
-                });
-            }
-        }
-        let report = |added| {
-            let live = graph
-                .with(|g| g.slice_generation(next.target.as_str(), next.rustc_version.as_str()));
-            SchedulerEvent::SliceReport {
-                target: next.target.clone(),
-                rustc_version: next.rustc_version.clone(),
-                base_generation: live,
-                generation: live.unwrap_or(0) + 1,
-                part: 0,
-                parts: 1,
-                added,
-                retired: Vec::new(),
-            }
-        };
+        let mut rows = script_outputs(&next);
+        let report = |added| script_report(graph, &next, added, Vec::new());
         let generation = || {
             graph.with(|g| {
                 g.slice_generation(next.target.as_str(), next.rustc_version.as_str())

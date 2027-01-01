@@ -4266,8 +4266,15 @@ impl Graph {
 
     pub(super) fn script_priority(&self, original: &str, replacement: &str) -> Option<i64> {
         let old = self.script_owner(original)?;
+        // A consumer can retain a published node after its outputs disappear.
+        // Let merge_growth check its current coverage and price the queue slot.
+        // The handoff itself still requires a stateful replacement.
         self.node_ix(replacement)
-            .is_none_or(|new| self.accepts_script_handoff(old, new))
+            .is_none_or(|new| {
+                let node = self.node(new);
+                (node.status == Status::Published && !node.flags.preserve())
+                    || self.accepts_script_handoff(old, new)
+            })
             .then(|| self.operand_of(old))
     }
 
