@@ -127,10 +127,10 @@ pub trait Handler: Send + Sync + 'static {
     /// `ExecWriteGate` (`stow#1933`).
     fn before_compile_receipt(
         self: &Arc<Self>,
-        _pending: &Self::Pending,
+        _pending: &mut Self::Pending,
         _success: bool,
-    ) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
     }
 
     /// The build's output roots: the only places a compiler output a
@@ -1110,12 +1110,13 @@ async fn answer_plan<H: Handler>(
     };
     // A refused request compiles as cargo asked, with nothing the build
     // adds to the arguments.
+    let original = args.len();
     let as_requested = CompileCommand::new(&executable, &args);
     let args = match handler.plan_args(args, &plan.env) {
         Ok(args) => args,
         Err(message) => return Answer::Failed { message },
     };
-    let invocation = match VerifiedInvocation::verify(
+    let mut invocation = match VerifiedInvocation::verify(
         handler.toolchain(),
         handler.output_roots(),
         executable.clone(),
@@ -1141,7 +1142,6 @@ async fn answer_plan<H: Handler>(
             };
         }
     };
-    let command = CompileCommand::new(&executable, invocation.args());
     // The build's host names the unit's recordable outputs; an
     // invocation the parser cannot model (or a custom workspace wrapper,
     // which bypasses caching completely) records nothing (stow#618).
@@ -1152,10 +1152,18 @@ async fn answer_plan<H: Handler>(
     ) {
         None
     } else {
-        ParsedRustcArgs::parse_in(invocation.rustc_args(), cwd.as_deref())
-            .ok()
-            .and_then(|parsed| recordable_output_paths(&parsed, handler.toolchain().host_target()))
+        let host = handler.toolchain().host_target();
+        let parsed =
+            crate::classify_invocation(invocation.rustc_args(), cwd.as_deref(), &plan.env).ok();
+        if parsed.as_ref().is_none_or(|parsed| {
+            crate::inject::debug_files::linux_unpacked(parsed, host)
+                && !crate::inject::debug_files::projectable(parsed, host)
+        }) {
+            invocation.keep_local_paths(original);
+        }
+        parsed.and_then(|parsed| recordable_output_paths(&parsed, host))
     };
+    let command = CompileCommand::new(&executable, invocation.args());
     match handler.plan(invocation, plan.env).await {
         Decision::Served(output) => Answer::Served(output),
         Decision::Compile(pending) => settle_compile_decision(
@@ -1389,15 +1397,18 @@ async fn accept_report<H: Handler>(
     report: &Compiled,
 ) -> Reply<H::Pending> {
     let Some(Flight(FlightKind::Rustc {
-        pending,
+        mut pending,
         completion,
     })) = flight.take()
     else {
         return Reply::failed("the connection has no compile awaiting a report");
     };
-    handler
-        .before_compile_receipt(&pending, report.success)
-        .await;
+    if let Err(error) = handler
+        .before_compile_receipt(&mut pending, report.success)
+        .await
+    {
+        return Reply::failed(error);
+    }
     if let Some(completion) = &completion {
         completion.rustc_exited();
     }

@@ -764,6 +764,7 @@ pub(crate) enum LocalStoreMode {
 /// own outputs become for the next one.
 #[derive(Debug)]
 pub struct PostCompile {
+    fresh_archives: Vec<std::sync::Arc<inject::debug_files::FreshArchive>>,
     /// `None` for an invocation stow could not parse — a probe, a custom
     /// workspace wrapper, or a rustc command line it does not understand.
     /// There is nothing to record.
@@ -819,6 +820,7 @@ impl PostCompile {
             owes_miss: false,
             local_store_mode: LocalStoreMode::KeepExisting,
             discovered: None,
+            fresh_archives: Vec::new(),
         }
     }
 }
@@ -878,6 +880,7 @@ fn compile(
         owes_miss: false,
         local_store_mode: LocalStoreMode::KeepExisting,
         discovered,
+        fresh_archives: Vec::new(),
     }))
 }
 
@@ -963,6 +966,9 @@ async fn finish_rustc_compile(
             {
                 Ok(LocalBuildResolution::Resolved(build)) => {
                     let mut build = *build;
+                    for archive in &post.fresh_archives {
+                        build.retain_original_archive(archive)?;
+                    }
                     build.compile_millis = duration_millis(post.compile_time);
                     build.replace_existing =
                         post.local_store_mode == LocalStoreMode::ReplaceExisting;
@@ -1303,6 +1309,13 @@ fn classify_invocation(
 ) -> Result<rustc_args::ParsedRustcArgs, UnparseableInvocation> {
     match rustc_args::ParsedRustcArgs::parse_in(args, cwd) {
         Ok(mut parsed) => {
+            // The daemon and the wrapper need not share a working directory.
+            // Use the same base as OutputRoots when opening the compiler's files.
+            if let (Some(out), Some(cwd)) = (&mut parsed.out_dir, cwd)
+                && out.is_relative()
+            {
+                *out = cwd.join(&*out);
+            }
             parsed.cargo_bin_name = invocation_env.cargo_bin_name;
             parsed.deployment = stow_types::node_profile::DeploymentTargets::read(|name| {
                 invocation_env.lookup_var(name)
@@ -18452,6 +18465,7 @@ mod tests {
             owes_miss: false,
             local_store_mode: super::LocalStoreMode::KeepExisting,
             discovered: None,
+            fresh_archives: Vec::new(),
         };
         let base = env_cache.base().await.expect("base");
         let built = super::finish_rustc_compile(&post, true, Some(&base), &env_cache, &ctx)

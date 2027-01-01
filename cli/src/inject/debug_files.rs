@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use stow_types::bundle::ArtifactBundleFile;
+use stow_types::bundle::{ArtifactBundleFile, STOW_RLIB_MEDIA_TYPE, STOW_STATICLIB_MEDIA_TYPE};
 use stow_types::error::{Context, Result};
 use stow_types::rustc::ParsedRustcArgs;
 use stow_types::stow_error;
@@ -28,6 +28,94 @@ fn read_verified(path: &Path, digest: &str) -> Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// A fresh Linux archive is both the source of a portable cache entry and
+/// Cargo's immediate linker input. Only the latter may name this build dir.
+pub struct FreshArchive {
+    pub(crate) source: PathBuf,
+    pub(crate) media_type: &'static str,
+    pub(crate) original: Vec<u8>,
+    pub(crate) digest: String,
+    pub(crate) installed: String,
+}
+
+impl std::fmt::Debug for FreshArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreshArchive")
+            .field("source", &self.source)
+            .field("digest", &self.digest)
+            .field("installed", &self.installed)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn linux_unpacked(parsed: &ParsedRustcArgs, host: &str) -> bool {
+    let target = parsed.target.as_deref().unwrap_or(host);
+    target.contains("-linux-")
+        && parsed.emits_link()
+        && parsed.effective_split_debuginfo(target) == "unpacked"
+}
+
+pub fn projectable(parsed: &ParsedRustcArgs, host: &str) -> bool {
+    parsed.can_restore_debug_files(host)
+        && parsed.is_restorable_artifact()
+        && parsed
+            .extra_filename
+            .strip_prefix('-')
+            .is_some_and(crate::rustc_args::is_16_lower_hex)
+}
+
+pub async fn fresh(
+    parsed: &ParsedRustcArgs,
+    host: &str,
+) -> Result<Vec<std::sync::Arc<FreshArchive>>> {
+    if !linux_unpacked(parsed, host) || !projectable(parsed, host) {
+        return Ok(Vec::new());
+    }
+    let path = parsed
+        .output_rlib_path()
+        .ok_or_else(|| stow_error!("missing unpacked rlib path"))?;
+    let native = parsed
+        .output_staticlib_path(host)
+        .map_err(stow_types::error::Error::msg)?;
+    let target = parsed.target.as_deref().unwrap_or(host).to_owned();
+    smol::unblock(move || {
+        std::iter::once((path, STOW_RLIB_MEDIA_TYPE))
+            .chain(native.map(|path| (path, STOW_STATICLIB_MEDIA_TYPE)))
+            .map(|(path, media_type)| {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| stow_error!("invalid archive path {}", path.display()))?;
+                let out = path
+                    .parent()
+                    .ok_or_else(|| stow_error!("missing debug output directory"))?;
+                let mut original = Vec::new();
+                stow_types::native_capture::open_regular_nofollow(&path)?
+                    .read_to_end(&mut original)?;
+                let digest = hex::encode(Sha256::digest(&original));
+                let installed = if media_type == STOW_STATICLIB_MEDIA_TYPE {
+                    project_static(out, &original, &digest, std::slice::from_ref(&path), true)?
+                        .digest
+                } else {
+                    // rustc has already written this crate's own sidecars.
+                    let files = sidecars(name, &original, &target, ArtifactProvenance::Local)?;
+                    let relocated = dwarf::rebase(&original, &files, out)?;
+                    place(&path, &relocated, true)?;
+                    hex::encode(Sha256::digest(&relocated))
+                };
+                Ok(std::sync::Arc::new(FreshArchive {
+                    source: path,
+                    media_type,
+                    original,
+                    digest,
+                    installed,
+                }))
+            })
+            .collect()
+    })
+    .await
 }
 
 pub(super) async fn restore_macro(
@@ -98,11 +186,12 @@ pub(super) async fn restore(
         ArtifactProvenance::Local => destination
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| stow_error!("invalid rlib destination"))?
+            .ok_or_else(|| stow_error!("invalid archive destination"))?
             .to_owned(),
         ArtifactProvenance::Remote => file.file_name.clone(),
     };
     let provenance = bundle.provenance;
+    let native = file.media_type == STOW_STATICLIB_MEDIA_TYPE;
     let source = bundle.output_source_path(file);
     let out = destination
         .parent()
@@ -116,8 +205,12 @@ pub(super) async fn restore(
         let bytes = read_verified(&source, &sha256)?;
         if !filename.starts_with(&format!("lib{crate_name}-")) {
             return Err(stow_error!(
-                "rlib name {filename} disagrees with crate {crate_name}"
+                "archive name {filename} disagrees with crate {crate_name}"
             ));
+        }
+        if native {
+            return project_static(&out, &bytes, &sha256, &destinations, true)
+                .map(|projection| Some(projection.digest));
         }
         if consumer && target.contains("-linux-") {
             let files = sidecars(&filename, &bytes, &target, provenance)?;
@@ -168,10 +261,33 @@ fn project(
     Ok(digest)
 }
 
+// A static library also embeds other crates' codegen units. Keep these
+// copies separate from the loose files rustc owns in the same directory.
+fn project_static(
+    out: &Path,
+    bytes: &[u8],
+    digest: &str,
+    destinations: &[PathBuf],
+    cargo_output: bool,
+) -> Result<Projection> {
+    let files = dwarf::static_units(bytes)?;
+    let out = out.join(format!(".stow-dwo-{digest}"));
+    super::create_plain_directory(&out, "split DWARF")?;
+    #[cfg(unix)]
+    let sidecars = files.keys().map(|name| out.join(name)).collect();
+    let digest = project(&out, bytes, files, destinations, cargo_output)?;
+    Ok(Projection {
+        digest,
+        #[cfg(unix)]
+        sidecars,
+    })
+}
+
 /// A dependency has no rustc invocation here. Inspect the archive index
 /// for its own split units before reading any of the member payloads.
 pub(super) struct Dependency {
     filename: String,
+    native: bool,
     owner: String,
     target: String,
     provenance: ArtifactProvenance,
@@ -182,11 +298,14 @@ impl Dependency {
         bundle: &CachedArtifactBundle,
         file: &ArtifactBundleFile,
     ) -> Option<Self> {
-        (file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
-            && bundle.target.contains("-linux-")
+        (matches!(
+            file.media_type.as_str(),
+            STOW_RLIB_MEDIA_TYPE | STOW_STATICLIB_MEDIA_TYPE
+        ) && bundle.target.contains("-linux-")
             && bundle.profile.debuginfo > 0)
             .then(|| Self {
                 filename: file.file_name.clone(),
+                native: file.media_type == STOW_STATICLIB_MEDIA_TYPE,
                 owner: format!("{}-", bundle.crate_name),
                 target: bundle.target.clone(),
                 provenance: bundle.provenance,
@@ -205,13 +324,19 @@ impl Dependency {
         let archive = object::read::archive::ArchiveFile::parse(&reader)?;
         for member in archive.members() {
             let name = member?.name();
-            if !name.starts_with(self.owner.as_bytes()) || !name.ends_with(b".rcgu.dwo") {
+            if (!self.native && !name.starts_with(self.owner.as_bytes()))
+                || !name.ends_with(b".rcgu.dwo")
+            {
                 continue;
             }
             let bytes = read_verified(source, digest)?;
             let out = destination
                 .parent()
                 .ok_or_else(|| stow_error!("missing closure directory"))?;
+            if self.native {
+                return project_static(out, &bytes, digest, &[destination.to_owned()], false)
+                    .map(Some);
+            }
             let files = sidecars(&self.filename, &bytes, &self.target, self.provenance)?;
             #[cfg(unix)]
             let sidecars = files.keys().map(|name| out.join(name)).collect();
@@ -278,7 +403,7 @@ fn place(path: &Path, contents: &[u8], cargo_output: bool) -> Result<()> {
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-mod tests {
+pub mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::process::Command;
@@ -298,7 +423,7 @@ mod tests {
             .collect()
     }
 
-    pub(super) fn host() -> String {
+    pub fn host() -> String {
         let host = Command::new("rustc")
             .args(["--print", "host-tuple"])
             .output()
@@ -308,12 +433,40 @@ mod tests {
         host.trim().to_owned()
     }
 
-    pub(super) fn compile(out: &Path, units: usize, flags: &[String]) {
+    pub fn compile(out: &Path, units: usize, flags: &[String]) {
         compile_source(
             out,
             units,
             flags,
             "pub fn add(value:usize)->usize{ value + 1 }",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn compile_mixed(out: &Path) {
+        let dependency = tempfile::tempdir().unwrap();
+        let deps = dependency.path().join("deps");
+        let remap = |dir: &Path| {
+            stow_types::rustc::compiler_output_remap(dir)
+                .into_string()
+                .unwrap()
+        };
+        compile_source(
+            &deps,
+            1,
+            &["--crate-name=companion".into(), remap(&deps)],
+            "pub fn next(value: usize) -> usize {value + 1}",
+        );
+        let linked = deps.join("libcompanion-0d8f40d8d8f7201c.rlib");
+        compile_source(
+            out,
+            1,
+            &[
+                "--crate-type=staticlib".into(),
+                format!("--extern=companion={}", linked.display()),
+                remap(out),
+            ],
+            "extern crate companion; pub fn add(value: usize) -> usize {companion::next(value)}",
         );
     }
 

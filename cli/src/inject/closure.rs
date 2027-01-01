@@ -93,18 +93,7 @@ impl ClosureCopies {
                 ));
             }
             for directory in [&store, &dir] {
-                match fs::create_dir(directory) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if !fs::symlink_metadata(directory)?.is_dir() {
-                            return Err(stow_types::stow_error!(
-                                "invalid closure directory {}",
-                                directory.display()
-                            ));
-                        }
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+                super::create_plain_directory(directory, "closure")?;
             }
             let existing = current(&copy)?;
             let sidecars =

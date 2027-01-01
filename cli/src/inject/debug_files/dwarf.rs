@@ -1,4 +1,4 @@
-//! In an unpacked Linux rlib the linker's input is a DWARF skeleton.
+//! In an unpacked Linux archive the linker's input is a DWARF skeleton.
 //! Extracting its .dwo doesn't update the path GDB follows from that
 //! skeleton. Rebase only this copy, never the signed object or the .dwo.
 
@@ -16,6 +16,54 @@ use object::{Endianness, Object as _, ObjectSection as _, RelocationMap, elf};
 use stow_types::error::{Context as _, Result};
 use stow_types::stow_error;
 
+/// A staticlib carries many crates, plus native objects and the allocator
+/// shim. Only a unique object paired with a split unit can be relocated.
+pub(super) fn static_units(bytes: &[u8]) -> Result<BTreeMap<&str, &[u8]>> {
+    let archive = ArchiveFile::parse(bytes)?;
+    if archive.is_thin() {
+        return Err(stow_error!("thin static archive has external members"));
+    }
+    let mut objects = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    for member in archive.members() {
+        let member = member?;
+        let name = std::str::from_utf8(member.name())?;
+        if name.contains(['/', '\\', '\0']) {
+            return Err(stow_error!("invalid static archive member {name}"));
+        }
+        if let Some(unit) = name.strip_suffix(".rcgu.o")
+            && objects.insert(unit, member.data(bytes)?).is_some()
+        {
+            return Err(stow_error!("duplicate static codegen unit {name}"));
+        }
+        if name.ends_with(".rcgu.dwo") && files.insert(name, member.data(bytes)?).is_some() {
+            return Err(stow_error!("duplicate static debug unit {name}"));
+        }
+    }
+    if files.is_empty()
+        || files.keys().any(|name| {
+            name.strip_suffix(".rcgu.dwo")
+                .is_none_or(|unit| objects.remove(unit).is_none())
+        })
+    {
+        return Err(stow_error!("missing static archive debug pair"));
+    }
+    // Dependencies may have ordinary, self-contained DWARF or no debug
+    // info. A skeleton, however, must have its own companion in the archive.
+    for (name, data) in objects {
+        let file = object::File::parse(data)?;
+        let dwarf = read_dwarf(&file, false)?;
+        let mut units = dwarf.units();
+        while let Some(header) = units.next()? {
+            let unit = dwarf.unit(header)?;
+            if unit.dwo_id.is_some() || unit.dwo_name()?.is_some() {
+                return Err(stow_error!("missing static debug unit for {name}"));
+            }
+        }
+    }
+    Ok(files)
+}
+
 pub(super) fn rebase(bytes: &[u8], files: &BTreeMap<&str, &[u8]>, out: &Path) -> Result<Vec<u8>> {
     let source = ArchiveFile::parse(bytes)?;
     let kind = match source.kind() {
@@ -29,8 +77,7 @@ pub(super) fn rebase(bytes: &[u8], files: &BTreeMap<&str, &[u8]>, out: &Path) ->
         let member = member?;
         let name = std::str::from_utf8(member.name())?;
         let data = member.data(bytes)?;
-        // Only the codegen units the bundle validator paired with a
-        // sidecar belong to this crate. Keep bundled native archives intact.
+        // Only rewrite validated pairs. Keep unrelated native objects intact.
         let data = if let Some(unit) = name.strip_suffix(".rcgu.o")
             && let Some((&dwo, debug)) = files.get_key_value(format!("{unit}.rcgu.dwo").as_str())
         {
@@ -96,7 +143,9 @@ impl gimli::Relocate for Relocations {
     }
 }
 
-fn unit(file: &object::File<'_>, split: bool) -> Result<(gimli::DwoId, usize)> {
+type DebugReader<'a> = RelocateReader<EndianSlice<'a, RunTimeEndian>, Relocations>;
+
+fn read_dwarf<'a>(file: &object::File<'a>, split: bool) -> Result<Dwarf<DebugReader<'a>>> {
     let endian = if file.is_little_endian() {
         RunTimeEndian::Little
     } else {
@@ -121,6 +170,11 @@ fn unit(file: &object::File<'_>, split: bool) -> Result<(gimli::DwoId, usize)> {
     if split {
         dwarf.file_type = gimli::DwarfFileType::Dwo;
     }
+    Ok(dwarf)
+}
+
+fn unit(file: &object::File<'_>, split: bool) -> Result<(gimli::DwoId, usize)> {
+    let dwarf = read_dwarf(file, split)?;
     let mut units = dwarf.units();
     let header = units
         .next()?
