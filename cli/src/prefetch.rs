@@ -192,23 +192,100 @@ impl PrefetchSummary {
     }
 }
 
+/// The compiler and the slices this project's verified plan can use.
+/// Predictions cannot authorize an additional target or toolchain.
+pub struct Scope {
+    pub target: String,
+    pub host: Option<String>,
+    pub rustc_version: String,
+    pub compiler: String,
+}
+
+impl Scope {
+    fn validate(&self, requests: &[PrefetchArtifact]) -> stow_types::error::Result<()> {
+        for request in requests {
+            if request.target != self.target && self.host.as_ref() != Some(&request.target) {
+                return Err(stow_types::stow_error!(
+                    "prefetch target {} outside project {} and host {:?}",
+                    request.target,
+                    self.target,
+                    self.host,
+                ));
+            }
+            if request.rustc_version != self.rustc_version {
+                return Err(stow_types::stow_error!(
+                    "prefetch rustc mismatch: expected {}, got {}",
+                    self.rustc_version,
+                    request.rustc_version
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn index(
+        &self,
+        config: &StowConfig,
+        held: &HeldSlices,
+        missing: &[PrefetchArtifact],
+        target: Option<&str>,
+    ) -> stow_types::error::Result<Option<Arc<SliceIndex>>> {
+        let Some(target) = target.filter(|t| missing.iter().any(|r| r.target == *t)) else {
+            return Ok(None);
+        };
+        let index = held
+            .cached_slice_index(config, target, &self.rustc_version)
+            .await?;
+        if let Some(index) = index {
+            if index.matches_toolchain(&self.compiler) {
+                return Ok(Some(index));
+            }
+            crate::index::drop_arc_off_worker(index);
+        }
+        Ok(None)
+    }
+}
+
+/// Both sides share the version lease, download budget and commit queue.
+struct Owners([Option<Arc<SliceIndex>>; 2]);
+
+impl Owners {
+    fn get(&self, target: &str) -> Option<&SliceIndex> {
+        self.0
+            .iter()
+            .flatten()
+            .find(|index| index.slice.index.header.target == target)
+            .map(AsRef::as_ref)
+    }
+}
+
+impl Drop for Owners {
+    fn drop(&mut self) {
+        for index in self.0.iter_mut().filter_map(Option::take) {
+            crate::index::drop_arc_off_worker(index);
+        }
+    }
+}
+
 #[tracing::instrument(name = "stow.prefetch.warm_exact_artifacts", skip_all, fields(requests = requests.len()))]
 pub async fn warm_exact_artifacts(
     config: &StowConfig,
     held: &HeldSlices,
     requests: &[PrefetchArtifact],
     budget: &CacheBudget,
+    scope: &Scope,
 ) -> stow_types::error::Result<PrefetchSummary> {
     if requests.is_empty() {
         return Ok(PrefetchSummary::default());
     }
 
+    scope.validate(requests)?;
     config.ensure_dirs().await?;
-    let (target, rustc_version) = validate_prefetch_requests(requests)?;
-    let _version_cache_lease = prepare_local_cache(config, &rustc_version).await?;
+    let rustc_version = scope.rustc_version.as_str();
+    let _version_cache_lease = prepare_local_cache(config, rustc_version).await?;
     let started = Instant::now();
     let (already_local, missing_local) =
-        partition_local_requests(config, requests, &rustc_version).await?;
+        partition_local_requests(config, requests, rustc_version).await?;
     let missing_count = missing_local.len();
     let mut summary = PrefetchSummary {
         already_local,
@@ -217,19 +294,20 @@ pub async fn warm_exact_artifacts(
     if missing_count > 0 {
         // A prediction can outlive the slice it was computed from. Only
         // download entries still named by the verified index.
-        let Some(index) = held
-            .cached_slice_index(config, &target, &rustc_version)
-            .await?
-        else {
+        let (target, host) = tokio::join!(
+            scope.index(config, held, &missing_local, Some(&scope.target)),
+            scope.index(config, held, &missing_local, scope.host.as_deref()),
+        );
+        let owners = Owners([target?, host?]);
+        if owners.0.iter().all(Option::is_none) {
             summary.misses = missing_count;
             return Ok(summary);
-        };
-        let outcome = drain_prefetch(config, &index, missing_local, budget).await;
-        crate::index::drop_arc_off_worker(index);
-        merge_summary(&mut summary, outcome?);
+        }
+        let outcome = drain_prefetch(config, &owners, missing_local, budget).await?;
+        merge_summary(&mut summary, outcome);
     }
     if summary.downloaded > 0
-        && let Err(error) = evict_entries_after_prefetch(config, &rustc_version).await
+        && let Err(error) = evict_entries_after_prefetch(config, rustc_version).await
     {
         tracing::warn!(
             error = %error,
@@ -239,7 +317,7 @@ pub async fn warm_exact_artifacts(
     }
 
     tracing::info!(
-        target = %target,
+        target = %scope.target,
         rustc_version = %rustc_version,
         total = summary.total(),
         already_local = summary.already_local,
@@ -256,34 +334,6 @@ pub async fn warm_exact_artifacts(
     );
 
     Ok(summary)
-}
-
-/// Every request in one prefetch run must share a target triple and rustc
-/// version — the artifacts are resolved and stored under exactly that pair.
-/// Returns the shared `(target, rustc_version)`.
-fn validate_prefetch_requests(
-    requests: &[PrefetchArtifact],
-) -> stow_types::error::Result<(String, String)> {
-    let first = requests
-        .first()
-        .ok_or_else(|| stow_types::stow_error!("prefetch requests cannot be empty"))?;
-    for request in requests {
-        if request.target != first.target {
-            return Err(stow_types::stow_error!(
-                "prefetch target mismatch: expected {}, got {}",
-                first.target,
-                request.target
-            ));
-        }
-        if request.rustc_version != first.rustc_version {
-            return Err(stow_types::stow_error!(
-                "prefetch rustc mismatch: expected {}, got {}",
-                first.rustc_version,
-                request.rustc_version
-            ));
-        }
-    }
-    Ok((first.target.clone(), first.rustc_version.clone()))
 }
 
 /// Split already-local artifacts from missing ones with a single indexed
@@ -373,7 +423,7 @@ async fn run_prefetch_committer(
 
 async fn drain_prefetch(
     config: &StowConfig,
-    index: &SliceIndex,
+    owners: &Owners,
     missing_local: Vec<PrefetchArtifact>,
     budget: &CacheBudget,
 ) -> stow_types::error::Result<PrefetchSummary> {
@@ -384,7 +434,12 @@ async fn drain_prefetch(
     let outcome = {
         let config_for_pulls = config.clone();
         let pulls = stream::iter(missing_local.into_iter().map(move |request| {
-            process_prefetched_artifact(config_for_pulls.clone(), index, request, commit_tx.clone())
+            process_prefetched_artifact(
+                config_for_pulls.clone(),
+                owners.get(&request.target),
+                request,
+                commit_tx.clone(),
+            )
         }))
         .buffer_unordered(PREFETCH_CONCURRENCY);
 
@@ -566,10 +621,13 @@ async fn await_coexisting_inflight(
 
 async fn process_prefetched_artifact(
     config: StowConfig,
-    index: &SliceIndex,
+    index: Option<&SliceIndex>,
     request: PrefetchArtifact,
     commit_tx: tokio::sync::mpsc::Sender<PrefetchCommitJob>,
 ) -> stow_types::error::Result<PrefetchOutcome> {
+    let Some(index) = index else {
+        return Ok(PrefetchOutcome::Absent);
+    };
     let mut rows = index
         .exact_rows(&request.c_metadata)
         .filter(|row| row.bundle_digest == request.bundle_digest);

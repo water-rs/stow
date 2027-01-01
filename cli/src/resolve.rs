@@ -118,6 +118,8 @@ pub struct PrefetchArtifactRow {
     pub c_metadata: CMetadata,
     /// `sha256:…` digest of the bundle blob in the OCI registry.
     pub bundle_digest: String,
+    /// The slice that owns this compiler output.
+    pub side: UnitSide,
     /// Number of dependency layers below this artifact. Leaves come first.
     pub depth: usize,
     /// The graph validated this target artifact as the serving feature superset.
@@ -298,8 +300,8 @@ pub fn analyze_dependency_graph(
 /// [`analyze_dependency_graph`] excluding per-package `non_additive` features
 /// from superset selection (stow#1668).
 #[allow(clippy::too_many_arguments)]
-pub fn analyze_dependency_graph_with_non_additive(
-    rows: &[ArtifactIndexRow],
+pub fn analyze_dependency_graph_with_non_additive<'a>(
+    rows: impl IntoIterator<Item = &'a ArtifactIndexRow>,
     entries: &[DirectUnit],
     expanded_entries: &[ResolvedDependencyGraphEntry],
     target: &str,
@@ -337,7 +339,8 @@ pub fn analyze_dependency_graph_with_non_additive(
     }
     let mut rows_by_crate =
         HashMap::<&str, Vec<&ArtifactIndexRow>>::with_capacity(needed_crates.len());
-    for row in rows {
+    let rows: Vec<_> = rows.into_iter().collect();
+    for &row in &rows {
         if needed_crates.contains(row.crate_name.as_str()) {
             rows_by_crate
                 .entry(row.crate_name.as_str())
@@ -366,7 +369,7 @@ pub fn analyze_dependency_graph_with_non_additive(
         })
         .collect::<BTreeMap<_, _>>();
     let plan = cached_artifacts(
-        rows,
+        &rows,
         &rows_by_crate,
         &mut canonical_cache,
         &exact_graph,
@@ -622,7 +625,7 @@ struct CachedArtifacts {
 /// pass over the slice.
 #[allow(clippy::too_many_arguments)]
 fn cached_artifacts<'a>(
-    rows: &'a [ArtifactIndexRow],
+    rows: &[&'a ArtifactIndexRow],
     rows_by_crate: &HashMap<&'a str, Vec<&'a ArtifactIndexRow>>,
     canonical_cache: &mut HashMap<*const ArtifactIndexRow, bool>,
     graph: &ExactExpandedGraph,
@@ -645,10 +648,9 @@ fn cached_artifacts<'a>(
         });
     }
 
-    let row_refs: Vec<&'a ArtifactIndexRow> = rows.iter().collect();
     let reachable = resolve_reachable_cached_row_refs(
         requests,
-        &row_refs,
+        rows,
         Some(rows_by_crate),
         canonical_cache,
         local_programs,
@@ -692,12 +694,12 @@ fn cached_artifacts<'a>(
     // real download: rerun the same reachability over only the rows this
     // host can `dlopen` when any row is excluded by `host_glibc`, so an
     // unservable candidate or chain member never joins the fetch set.
-    let all_rows_servable = rows.iter().all(&servable);
+    let all_rows_servable = rows.iter().copied().all(&servable);
     let prefetch = if all_rows_servable {
         downloads.select(&reachable)?
     } else {
         let servable_rows: Vec<&ArtifactIndexRow> =
-            rows.iter().filter(|row| servable(row)).collect();
+            rows.iter().copied().filter(|row| servable(row)).collect();
         let servable_reachable = resolve_reachable_cached_row_refs(
             requests,
             &servable_rows,

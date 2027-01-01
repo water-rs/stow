@@ -1326,6 +1326,27 @@ pub struct ProjectFacts {
 }
 
 impl ProjectFacts {
+    /// Only this builder's host slice can close the target graph, and only
+    /// the actual compiler host can consume the libraries it owns.
+    fn cache_host(&self) -> Option<&str> {
+        stow_types::api::runner_family(&self.target)
+            .map(stow_types::api::RunnerFamily::host_triple)
+            .filter(|host| *host == self.host_target)
+    }
+
+    fn separate_cache_host(&self) -> Option<&str> {
+        self.cache_host().filter(|host| *host != self.target)
+    }
+
+    pub(crate) fn prefetch_scope(&self) -> prefetch::Scope {
+        prefetch::Scope {
+            target: self.target.clone(),
+            host: self.separate_cache_host().map(str::to_owned),
+            rustc_version: self.rustc_version.clone(),
+            compiler: self.rustc_full_version.clone(),
+        }
+    }
+
     fn current_dir(&self) -> &Path {
         &self.current_dir
     }
@@ -1876,11 +1897,9 @@ async fn probe_lite_prediction_inputs(
     env: &SessionEnv,
     config: &StowConfig,
 ) -> stow_types::error::Result<LitePredictionProbe> {
-    let host_target = stow_types::api::runner_family(&project.target)
-        .map(|family| family.host_triple().to_owned())
-        .filter(|host| *host != project.target);
+    let host_target = project.separate_cache_host();
     let host_digest_fut = async {
-        match host_target.as_deref() {
+        match host_target {
             Some(target) => {
                 index::cached_slice_pointer_digest(config, target, &project.rustc_version)
                     .await
@@ -1891,7 +1910,7 @@ async fn probe_lite_prediction_inputs(
         }
     };
     let host_pending_fut = async {
-        match host_target.as_deref() {
+        match host_target {
             Some(target) => index::slice_fetch_pending(config, target, &project.rustc_version)
                 .await
                 .unwrap_or(false),
@@ -2023,7 +2042,7 @@ fn prediction_cache_key(
     project: &ProjectFacts,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"stow-prediction-cache-v5:");
+    hasher.update(b"stow-prediction-cache-v6:");
     hasher.update(expanded_cache_key.as_bytes());
     hasher.update(&[0]);
     hasher.update(&graph_inserted_at.to_le_bytes());
@@ -2285,6 +2304,29 @@ fn lockfile_serve_packages(
     }
 }
 
+/// Host keys live on the builder's host. Target rows in that slice
+/// belong to an unrelated native build, even for an identical package.
+fn prediction_rows<'a>(
+    project: &ProjectFacts,
+    consumer: &'a [stow_types::index::ArtifactIndexRow],
+    host: Option<&'a index::IndexSlice>,
+) -> impl Iterator<Item = &'a stow_types::index::ArtifactIndexRow> {
+    use stow_types::public_cache::UnitSide;
+    let native = project.cache_host() == Some(project.target.as_str());
+    let separate = project.separate_cache_host();
+    let host = host
+        .filter(|slice| Some(slice.index.header.target.as_str()) == separate)
+        .and_then(|slice| slice.compatible_index(&project.rustc_full_version));
+    consumer
+        .iter()
+        .filter(move |row| native || row.unit_shape.side == UnitSide::Target)
+        .chain(
+            host.into_iter()
+                .flat_map(|slice| &slice.rows)
+                .filter(|row| row.unit_shape.side == UnitSide::Host),
+        )
+}
+
 /// [`analyze_workspace_prediction_from`]'s synchronous half: the lockfile
 /// read, the serve map's set algebra, the dependency-graph resolve and
 /// the bookkeeping over its answer.
@@ -2353,7 +2395,7 @@ fn predict_from_inputs(
         .collect::<stow_types::error::Result<Vec<_>>>()?;
     let non_additive = expanded.non_additive_features();
     let analysis = resolve::analyze_dependency_graph_with_non_additive(
-        rows,
+        prediction_rows(project, rows, host_slice.as_ref()),
         &entries,
         expanded_in,
         &project.target,
@@ -2380,11 +2422,8 @@ fn predict_from_inputs(
     // analysis path (stow#551).
     let parents_by_package = workspace_deps::parents_by_package(&expanded.entries);
     rank_upgrade_candidates(&mut candidates, &parents_by_package);
-    let (prefetch_artifacts, cache_policy_entries) = prediction_fetch_lists(
-        &project.target,
-        &project.rustc_version,
-        analysis.prefetch_artifacts,
-    );
+    let (prefetch_artifacts, cache_policy_entries) =
+        prediction_fetch_lists(project, analysis.prefetch_artifacts);
     let servable_units = servable_units.map(|mut map| {
         prefetch_servable_wildcards(&mut map, &prefetch_artifacts);
         map
@@ -2530,8 +2569,6 @@ fn overlay_local_units_on_serve_map(
         return;
     };
     let (consumer_local, host_local) = unit_node_local_known_pairs(unit_nodes);
-    let host_target = stow_types::api::runner_family(&project.target)
-        .map(|family| family.host_triple().to_owned());
     let mut target: BTreeSet<(String, String)> = map.target.iter().cloned().collect();
     let mut host: BTreeSet<(String, String)> = map.host.iter().cloned().collect();
     insert_local_units_into_serve_map_sets(
@@ -2539,7 +2576,7 @@ fn overlay_local_units_on_serve_map(
         &mut host,
         project.target_given,
         &project.target,
-        host_target.as_deref(),
+        &project.host_target,
         local_units,
         &consumer_local,
         &host_local,
@@ -2554,7 +2591,7 @@ fn insert_local_units_into_serve_map_sets(
     host: &mut BTreeSet<(String, String)>,
     consumer_spelled: bool,
     project_target: &str,
-    host_target: Option<&str>,
+    host_target: &str,
     local_units: &[(String, String, String)],
     consumer_local: &BTreeSet<(String, String)>,
     host_local: &BTreeSet<(String, String)>,
@@ -2581,7 +2618,7 @@ fn insert_local_units_into_serve_map_sets(
                 dest.insert((name.clone(), "*".to_owned()));
             }
         }
-        if Some(unit_target.as_str()) == host_target {
+        if unit_target == host_target {
             if host_local.contains(&pair) {
                 host.insert(pair);
             }
@@ -2619,9 +2656,8 @@ fn build_serve_map(
     // Unspelled units look up the slice for the build's own host triple:
     // the consumer slice on a native build, the fetched host slice on a
     // `--target` build — and none when no host slice was fetched.
-    let host_target = stow_types::api::runner_family(&project.target)
-        .map(|family| family.host_triple().to_owned());
-    let host_shares_consumer = host_target.as_deref() == Some(project.target.as_str());
+    let host_target = project.cache_host();
+    let host_shares_consumer = host_target == Some(project.target.as_str());
     let (consumer_index_pairs, consumer_index_names_owned) =
         scan_known_index_rows(consumer_rows, &consumer_known_names, host_glibc);
     let (host_index_pairs, host_index_names_owned) = if host_shares_consumer {
@@ -2671,7 +2707,7 @@ fn build_serve_map(
         &mut host,
         consumer_spelled,
         &project.target,
-        host_target.as_deref(),
+        &project.host_target,
         local_units,
         &known.consumer_local,
         &known.host_local,
@@ -2799,11 +2835,9 @@ async fn ensure_consumer_slices(
     project: &ProjectFacts,
     slices: &index::SliceFetches,
 ) -> Result<(index::IndexSlice, Option<index::IndexSlice>), index::SliceFetchError> {
-    let host_target = stow_types::api::runner_family(&project.target)
-        .map(|family| family.host_triple().to_owned())
-        .filter(|host| *host != project.target);
+    let host_target = project.separate_cache_host();
     let host_fetch = async {
-        match host_target.as_deref() {
+        match host_target {
             Some(target) => slices
                 .ensure(config, target, &project.rustc_version)
                 .await
@@ -2842,12 +2876,9 @@ async fn cached_consumer_slices(
     project: &ProjectFacts,
     slices: &index::SliceFetches,
 ) -> stow_types::error::Result<(Option<index::IndexSlice>, Option<index::IndexSlice>, bool)> {
-    let host_target = stow_types::api::runner_family(&project.target)
-        .map(|family| family.host_triple().to_owned())
-        .filter(|host| *host != project.target);
-    let host_slice_expected = host_target.is_some();
+    let host_target = project.separate_cache_host();
     let host_fetch = async {
-        match host_target.as_deref() {
+        match host_target {
             Some(target) => slices.cached(config, target, &project.rustc_version).await,
             None => Ok(None),
         }
@@ -2880,8 +2911,8 @@ async fn cached_consumer_slices(
     // answer replaces it.
     let pending = index::slice_fetch_pending(config, &project.target, &project.rustc_version)
         .await?
-        || match host_target.as_deref() {
-            Some(target) if host_slice_expected => {
+        || match host_target {
+            Some(target) => {
                 index::slice_fetch_pending(config, target, &project.rustc_version).await?
             }
             _ => false,
@@ -3424,8 +3455,7 @@ fn rank_upgrade_candidates(
 /// The prefetch-artifact and cache-policy lists the prediction carries,
 /// preserving the resolver's dependency order for downloads.
 fn prediction_fetch_lists(
-    target: &str,
-    rustc_version: &str,
+    project: &ProjectFacts,
     prefetch_artifacts: Vec<resolve::PrefetchArtifactRow>,
 ) -> (Vec<PrefetchArtifact>, Vec<CachePolicyEntry>) {
     let artifacts = prefetch_artifacts
@@ -3434,8 +3464,11 @@ fn prediction_fetch_lists(
             crate_name: artifact.crate_name.as_str().to_owned(),
             c_metadata: artifact.c_metadata.as_str().to_owned(),
             bundle_digest: artifact.bundle_digest.clone(),
-            target: target.to_owned(),
-            rustc_version: rustc_version.to_owned(),
+            target: match artifact.side {
+                stow_types::public_cache::UnitSide::Target => project.target.clone(),
+                stow_types::public_cache::UnitSide::Host => project.host_target.clone(),
+            },
+            rustc_version: project.rustc_version.clone(),
             depth: artifact.depth,
             superset: artifact.superset,
         })
@@ -3443,7 +3476,9 @@ fn prediction_fetch_lists(
     let mut cache_policy_entries = prefetch_artifacts
         .into_iter()
         .map(|artifact| CachePolicyEntry {
-            target: target.to_owned(),
+            // The lookup policy is scoped to the project even for an
+            // unspelled host invocation. Downloads use the owning slice.
+            target: project.target.clone(),
             crate_name: artifact.crate_name.into_inner(),
         })
         .collect::<Vec<_>>();
@@ -3457,7 +3492,7 @@ fn prediction_fetch_lists(
     (artifacts, cache_policy_entries)
 }
 
-const PINNED_RESOLVER_STAMP_VERSION: u32 = 8;
+const PINNED_RESOLVER_STAMP_VERSION: u32 = 9;
 const MAX_PINNED_STAMPS_PER_WORKSPACE: usize = 16;
 
 /// Number of closure-verified, host-servable units proven by `analysis`.
@@ -5200,9 +5235,10 @@ async fn prefetch_graph_artifacts(
     held: &index::HeldSlices,
     artifacts: &[PrefetchArtifact],
     env: &SessionEnv,
+    scope: &prefetch::Scope,
 ) {
     let budget = CacheBudget::for_covered_units(artifacts.len(), env);
-    match prefetch::warm_exact_artifacts(config, held, artifacts, &budget).await {
+    match prefetch::warm_exact_artifacts(config, held, artifacts, &budget, scope).await {
         Ok(summary) if summary.failed > 0 => tracing::warn!(
             failed = summary.failed,
             total = summary.total(),
@@ -6962,10 +6998,11 @@ pub fn spawn_seeded_prefetch(
     env: SessionEnv,
     slices: index::HeldSlices,
     artifacts: Vec<PrefetchArtifact>,
+    scope: prefetch::Scope,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn(
         async move {
-            prefetch_graph_artifacts(&config, &slices, &artifacts, &env).await;
+            prefetch_graph_artifacts(&config, &slices, &artifacts, &env, &scope).await;
         }
         .instrument(span),
     )
@@ -7091,6 +7128,7 @@ async fn run_build_enrichment(mut work: BuildEnrichment) -> stow_types::error::R
         &work.slices,
         &analysis.prefetch_artifacts,
         &work.env,
+        &work.project.prefetch_scope(),
     )
     .await;
     Ok(())
@@ -9137,6 +9175,16 @@ mod tests {
         );
     }
 
+    fn overlay_manifest(dir: &Path) -> PathBuf {
+        let manifest = dir.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+        manifest
+    }
+
     fn overlay_test_unit_graph(dir: &Path, platform_json: &str) -> String {
         let root_url = url::Url::from_file_path(dir).expect("root url");
         let src_path = serde_json::to_string(&dir.join("src/lib.rs")).expect("src_path json");
@@ -9280,15 +9328,162 @@ mod tests {
         );
     }
 
+    fn cross_target_slice(
+        project: &ProjectFacts,
+        owner: &str,
+        rows: Vec<stow_types::index::ArtifactIndexRow>,
+    ) -> crate::index::IndexSlice {
+        let mut slice = slice_for(rows);
+        let header = &mut std::sync::Arc::make_mut(&mut slice.index).header;
+        header.target = stow_types::identity::TargetTriple::parse(owner).unwrap();
+        header.rustc_full_version = Some(project.rustc_full_version.clone());
+        slice
+    }
+
+    #[test]
+    fn cross_target_prediction_keeps_download_owners_and_one_project_policy() {
+        use stow_types::identity::{FeaturesJson, WireRustcVersion};
+        use stow_types::public_cache::{UnitInvocation, UnitSide};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectFacts {
+            manifest_path: overlay_manifest(dir.path()),
+            target: "wasm32-unknown-unknown".to_owned(),
+            target_given: true,
+            host_target: "x86_64-unknown-linux-gnu".to_owned(),
+            ..project_facts()
+        };
+        let target = &project.target;
+        let host = &project.host_target;
+        let graph = overlay_test_unit_graph(dir.path(), &serde_json::to_string(target).unwrap());
+        let expanded = crate::workspace_deps::expanded_dependency_graph(
+            graph.as_bytes(),
+            Some(target),
+            host,
+            &WireRustcVersion::parse(&project.rustc_version).unwrap(),
+        )
+        .unwrap();
+        let row = |name: &str, metadata| {
+            let entry = expanded
+                .entries
+                .iter()
+                .find(|e| e.crate_name.as_str() == name)
+                .unwrap();
+            let mut row = crate::index::index_test_row(metadata);
+            row.crate_name = entry.crate_name.clone();
+            row.version = stow_types::identity::CrateVersion::new(entry.version.clone());
+            row.features_json = FeaturesJson::canonicalize(entry.features.clone()).unwrap();
+            row.node_profile = entry.profile.clone();
+            row.unit_shape.invocation = UnitInvocation::Target;
+            if entry.host_side {
+                row.unit_shape.side = UnitSide::Host;
+            }
+            row
+        };
+        let library = row("serde", "aaaaaaaaaaaaaaaa");
+        let program = row("proc-macro2", "bbbbbbbbbbbbbbbb");
+        let native_twin = row("serde", "cccccccccccccccc");
+        let host_slice = cross_target_slice(&project, host, vec![program, native_twin]);
+        let predict = |facts: &ProjectFacts, host_slice| {
+            super::predict_from_inputs(
+                facts,
+                super::AnalysisInputs {
+                    slice: Some(cross_target_slice(facts, target, vec![library.clone()])),
+                    host_slice,
+                    expanded: Some(expanded.clone()),
+                    slice_pending: false,
+                },
+                &[],
+            )
+            .unwrap()
+        };
+        let plan = predict(&project, Some(host_slice.clone()));
+        assert_eq!(plan.verified_units, 2);
+        let downloads = plan
+            .prefetch_artifacts
+            .iter()
+            .map(|r| (r.c_metadata.as_str(), r.target.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            downloads,
+            [
+                ("bbbbbbbbbbbbbbbb", host.as_str()),
+                ("aaaaaaaaaaaaaaaa", target.as_str())
+            ]
+        );
+        assert_eq!(plan.cache_policy_entries.len(), 2);
+        assert!(
+            plan.cache_policy_entries
+                .iter()
+                .all(|entry| &entry.target == target)
+        );
+
+        let mut other_host = project.clone();
+        other_host.host_target = project_facts().host_target;
+        let mut patched = project.clone();
+        patched.rustc_full_version.push_str(" patched");
+        for miss in [
+            predict(&project, None),
+            predict(&other_host, Some(host_slice.clone())),
+            predict(&patched, Some(host_slice)),
+        ] {
+            assert_eq!(miss.verified_units, 1);
+            assert_eq!(miss.prefetch_artifacts.len(), 1);
+            assert_eq!(miss.prefetch_artifacts[0].target, *target);
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_target_prefetch_accepts_only_the_project_host_and_compiler() {
+        use crate::{budget::CacheBudget, index, prefetch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let held = index::HeldSlices::default();
+        let budget = CacheBudget::for_covered_units(2, &project_context().env);
+        let project = ProjectFacts {
+            target: "aarch64-apple-ios".to_owned(),
+            target_given: true,
+            ..project_facts()
+        };
+        let scope = project.prefetch_scope();
+        let mut requests = prefetch_ledger(2);
+        requests[1].target.clone_from(&project.target);
+        let warm =
+            |requests| prefetch::warm_exact_artifacts(&config, &held, requests, &budget, &scope);
+        let mut wrong = requests.clone();
+        wrong[0].target = "wasm32-unknown-unknown".to_owned();
+        assert!(warm(&wrong).await.is_err());
+        let mut wrong_version = requests.clone();
+        wrong_version[1].rustc_version = "1.91.0".to_owned();
+        assert!(warm(&wrong_version).await.is_err());
+        let missing = warm(&requests).await.unwrap();
+        assert_eq!((missing.misses, missing.total()), (2, 2));
+
+        // Even a matching digest from a different compiler cannot start a pull.
+        let mut patched = project.clone();
+        patched.rustc_full_version.push_str(" patched");
+        for request in &requests {
+            let row = index::index_test_row(&request.c_metadata);
+            assert_eq!(row.bundle_digest, request.bundle_digest);
+            let slice = cross_target_slice(&patched, &request.target, vec![row]);
+            index::write_cached_test_slice(
+                &config,
+                &request.target,
+                &request.rustc_version,
+                &slice.index,
+            )
+            .await
+            .unwrap();
+        }
+        let refused = warm(&requests).await.unwrap();
+        assert_eq!((refused.misses, refused.total()), (2, 2));
+    }
+
     #[tokio::test]
     async fn prediction_cache_overlay_matches_fresh_predict_from_inputs() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let manifest = dir.path().join("Cargo.toml");
-        std::fs::write(
-            &manifest,
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .expect("write manifest");
+        let manifest = overlay_manifest(dir.path());
         let config = test_config(&dir.path().join("cache"));
         let rustc = stow_types::identity::WireRustcVersion::parse("1.91.1").expect("rustc");
 

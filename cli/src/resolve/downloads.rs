@@ -216,6 +216,7 @@ fn depth<'a>(
             crate_name: row.crate_name.clone(),
             c_metadata: row.c_metadata.clone(),
             bundle_digest: row.bundle_digest.clone(),
+            side: row.unit_shape.side,
             depth: level,
             superset: slot.requested && slot.superset,
         });
