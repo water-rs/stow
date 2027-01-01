@@ -416,7 +416,7 @@ pub fn blake3_file_uncached(path: &Path) -> std::io::Result<[u8; 32]> {
     hash_reader(std::fs::File::open(path)?)
 }
 
-fn hash_reader(file: std::fs::File) -> std::io::Result<[u8; 32]> {
+pub fn hash_reader(file: std::fs::File) -> std::io::Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(file)?;
     Ok(*hasher.finalize().as_bytes())
