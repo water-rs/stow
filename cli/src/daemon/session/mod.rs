@@ -1230,6 +1230,7 @@ fn spawn_session_background(bg: SessionBackground<'_>) -> Option<tokio::task::Jo
         bg.env,
         bg.slices,
         artifacts.clone(),
+        bg.driver?.project.prefetch_scope(),
     ))
 }
 
