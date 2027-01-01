@@ -13,7 +13,38 @@ use tokio::sync::Mutex;
 
 use crate::toolchain::FileStatKey;
 
-type CopySlot = Arc<Mutex<Option<FileStatKey>>>;
+use super::debug_files::{Dependency, Projection};
+
+#[derive(Debug)]
+struct CopyProof {
+    stamp: Option<FileStatKey>,
+    projection: Option<Projection>,
+    sidecars: Option<Vec<FileStatKey>>,
+}
+
+type CopySlot = Arc<Mutex<Option<CopyProof>>>;
+
+fn current(path: &Path) -> Result<Option<FileStatKey>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+            Ok(FileStatKey::settled_from_path(path)?)
+        }
+        Ok(_) => Err(stow_types::stow_error!(
+            "invalid closure file {}",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn debug_stamps(projection: Option<&Projection>) -> Result<Option<Vec<FileStatKey>>> {
+    projection
+        .into_iter()
+        .flat_map(|p| &p.sidecars)
+        .map(|path| current(path))
+        .collect()
+}
 
 /// Per-profile aliases share a copy. Remember a verification only if the
 /// copy already had a settled change stamp before its bytes were read.
@@ -30,7 +61,8 @@ impl ClosureCopies {
         alias: &Path,
         compile_key: &str,
         expected: &str,
-    ) -> Result<()> {
+        debug: Option<Dependency>,
+    ) -> Result<String> {
         let name = alias.file_name().expect("closure output file name");
         let mut hash = blake3::Hasher::new_derive_key("stow.closure-copy.v1");
         hash.update(compile_key.as_bytes());
@@ -45,7 +77,7 @@ impl ClosureCopies {
             .entry(copy.clone())
             .or_default()
             .clone();
-        let mut stamp = slot.lock_owned().await;
+        let mut proof = slot.lock_owned().await;
         let source = source.to_owned();
         let alias = alias.to_owned();
         let expected = expected.to_owned();
@@ -74,38 +106,43 @@ impl ClosureCopies {
                     Err(error) => return Err(error.into()),
                 }
             }
-            let current = match fs::symlink_metadata(&copy) {
-                Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
-                    FileStatKey::settled_from_path(&copy)?
-                }
-                Ok(_) => {
-                    return Err(stow_types::stow_error!(
-                        "invalid closure file {}",
-                        copy.display()
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            if current.is_none() || *stamp != current {
-                let served = super::serve_output(
-                    &copy,
-                    |found| Ok(super::sha256_open_file(found, &copy)? == expected),
-                    || {
-                        let staged = super::stage_clone(&source, &copy)?;
-                        if super::sha256_file(staged.path())? != expected {
-                            return Err(stow_types::stow_error!(
-                                "closure digest mismatch for {}",
-                                source.display()
-                            ));
-                        }
-                        Ok(staged)
-                    },
-                )?;
-                *stamp = match served {
-                    super::Served::Kept(_) => current,
-                    super::Served::Placed(_) => None,
+            let existing = current(&copy)?;
+            let sidecars =
+                debug_stamps(proof.as_ref().and_then(|entry| entry.projection.as_ref()))?;
+            let verified = proof.as_ref().is_some_and(|entry| {
+                existing.is_some()
+                    && existing == entry.stamp
+                    && sidecars.is_some()
+                    && sidecars == entry.sidecars
+            });
+            if !verified {
+                let projection = match debug {
+                    Some(debug) => debug.restore(&source, &copy, &expected)?,
+                    None => None,
                 };
+                if projection.is_none() {
+                    super::serve_output(
+                        &copy,
+                        |found| Ok(super::sha256_open_file(found, &copy)? == expected),
+                        || {
+                            let staged = super::stage_clone(&source, &copy)?;
+                            if super::sha256_file(staged.path())? != expected {
+                                return Err(stow_types::stow_error!(
+                                    "closure digest mismatch for {}",
+                                    source.display()
+                                ));
+                            }
+                            Ok(staged)
+                        },
+                    )?;
+                }
+                // Only a stamp observed before verification can be trusted.
+                // A changed file will miss on the next lookup.
+                *proof = Some(CopyProof {
+                    stamp: existing,
+                    projection,
+                    sidecars,
+                });
             }
             let target = pathdiff::diff_paths(&copy, out).expect("same profile");
             if fs::read_link(&alias).as_ref().ok() != Some(&target) {
@@ -117,7 +154,10 @@ impl ClosureCopies {
                     .map_err(|e| e.error)
                     .wrap_err_with(|| format!("place closure alias {}", alias.display()))?;
             }
-            Ok(())
+            Ok(proof
+                .as_ref()
+                .and_then(|entry| entry.projection.as_ref())
+                .map_or(expected, |projected| projected.digest.clone()))
         })
         .await
     }

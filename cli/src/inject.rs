@@ -49,14 +49,26 @@ pub async fn write_artifacts(
     bundle: &CachedArtifactBundle,
     host: &str,
 ) -> stow_types::error::Result<()> {
-    write_artifacts_with_tracked_files_gated(
+    // A builder consumes the original compiler inputs. Rebasing an
+    // extern into its ephemeral output directory would change those bytes.
+    write_outputs(
         parsed,
         bundle,
         host,
         None,
         &crate::wrapper_shim::ExecWriteGate::default(),
+        false,
     )
     .await
+    .map(|_| ())
+}
+
+/// Receipts describe the exact bytes placed at each destination. The
+/// dependency instance still comes from the verified bundle.
+#[derive(Debug)]
+pub struct Materialized {
+    pub metadata: String,
+    pub paths: Vec<(std::path::PathBuf, String)>,
 }
 
 /// Materialize a cached bundle's outputs, per-entry-key stable aliases, and
@@ -71,7 +83,18 @@ pub async fn write_artifacts_with_tracked_files_gated(
     host: &str,
     tracked_files: Option<&[std::path::PathBuf]>,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<Materialized> {
+    write_outputs(parsed, bundle, host, tracked_files, exec_write_gate, true).await
+}
+
+async fn write_outputs(
+    parsed: &ParsedRustcArgs,
+    bundle: &CachedArtifactBundle,
+    host: &str,
+    tracked_files: Option<&[std::path::PathBuf]>,
+    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
+    consumer: bool,
+) -> stow_types::error::Result<Materialized> {
     let out_dir = parsed
         .out_dir
         .as_ref()
@@ -101,29 +124,38 @@ pub async fn write_artifacts_with_tracked_files_gated(
     )? {
         debug_files::restore_macro(parsed, bundle, files, host).await?;
     }
-    let mut materialized_outputs = BTreeSet::new();
+    let metadata = stable_c_metadata_for_compile_key(&bundle.compile_key)?;
+    let alias = parsed_with_stable_identity(
+        parsed,
+        &metadata,
+        &format!("-{}", bundle.stable_alias_identity()?),
+    );
+    let mut paths = Vec::new();
     for file in requested_outputs(parsed, bundle) {
-        let output_path = expected_output_path(parsed, out_dir, file, host)?;
-        if materialized_outputs.insert(output_path.clone()) {
-            if file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
-                && parsed.can_restore_debug_files(host)
-            {
-                debug_files::restore(parsed, bundle, file, &output_path).await?;
+        let output = expected_output_path(parsed, out_dir, file, host)?;
+        let stable = expected_output_path(&alias, out_dir, file, host)?;
+        let mut destinations = vec![output];
+        if stable != destinations[0] {
+            destinations.push(stable);
+        }
+        let projected = if file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
+            && parsed.can_restore_debug_files(host)
+        {
+            debug_files::restore(parsed, bundle, file, &destinations, consumer).await?
+        } else {
+            None
+        };
+        for path in destinations {
+            // Each unmodified alias uses the immutable cache entry, keeping
+            // the source outside the virtual CoW mount (stow#1935).
+            if projected.is_none() {
+                write_artifact_file(&path, file, bundle, exec_write_gate).await?;
             }
-            write_artifact_file(&output_path, file, bundle, exec_write_gate).await?;
+            paths.push((path, projected.as_ref().unwrap_or(&file.sha256).clone()));
         }
     }
-    materialize_cached_bundle_stable_aliases(
-        parsed,
-        out_dir,
-        bundle,
-        host,
-        exec_write_gate,
-        &mut materialized_outputs,
-    )
-    .await?;
     write_dep_info(parsed, tracked_files, &bundle.env_deps).await?;
-    Ok(())
+    Ok(Materialized { metadata, paths })
 }
 
 async fn write_artifact_file(
@@ -183,7 +215,8 @@ pub async fn materialize_original_outputs_gated(
     bundle: &CachedArtifactBundle,
     #[cfg(unix)] copies: Option<&closure::ClosureCopies>,
     exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
-) -> stow_types::error::Result<()> {
+) -> stow_types::error::Result<Materialized> {
+    let mut paths = Vec::new();
     for file in closure_outputs(bundle) {
         let source_path = bundle.output_source_path(file);
         if !source_path.exists() {
@@ -193,22 +226,37 @@ pub async fn materialize_original_outputs_gated(
             ));
         }
         let original_path = closure_output_path(out_dir, bundle, file)?;
+        let debug = debug_files::Dependency::candidate(bundle, file);
         #[cfg(unix)]
         if let Some(copies) = copies
             && !is_build_script(file)
             && let Ok(unit) = stow_types::cargo_layout::UnitDir::new(out_dir)
             && unit.layout() == stow_types::cargo_layout::Layout::BuildUnit
         {
-            copies
+            let digest = copies
                 .materialize(
                     unit.profile_dir(),
                     &source_path,
                     &original_path,
                     &bundle.compile_key,
                     &file.sha256,
+                    debug,
                 )
                 .await?;
+            paths.push((original_path, digest));
             continue;
+        }
+        if let Some(debug) = debug {
+            async_fs::create_dir_all(out_dir).await?;
+            let source = source_path.clone();
+            let destination = original_path.clone();
+            let sha = file.sha256.clone();
+            if let Some(projection) =
+                smol::unblock(move || debug.restore(&source, &destination, &sha)).await?
+            {
+                paths.push((original_path, projection.digest));
+                continue;
+            }
         }
         write_cached_output_gated(
             &source_path,
@@ -218,8 +266,12 @@ pub async fn materialize_original_outputs_gated(
             exec_write_gate,
         )
         .await?;
+        paths.push((original_path, file.sha256.clone()));
     }
-    Ok(())
+    Ok(Materialized {
+        metadata: bundle.c_metadata.clone(),
+        paths,
+    })
 }
 
 pub async fn materialize_local_build_stable_aliases(
@@ -292,33 +344,6 @@ pub async fn materialize_local_build_stable_aliases(
         exec_write_gate,
     )
     .await?;
-    Ok(())
-}
-
-/// Materialize per-entry-key stable aliases directly from the immutable files in
-/// `bundle` rather than cloning the already-materialized `out_dir` outputs
-/// (`stow#1935`). Cloning from `bundle.output_source_path(file)` keeps the
-/// source outside the Linux FUSE `build-dir` mountpoint so virtual `CoW` handles
-/// every alias in zero bytes and checks it against the bundle digest.
-async fn materialize_cached_bundle_stable_aliases(
-    parsed: &ParsedRustcArgs,
-    out_dir: &std::path::Path,
-    bundle: &CachedArtifactBundle,
-    host: &str,
-    exec_write_gate: &crate::wrapper_shim::ExecWriteGate,
-    materialized_outputs: &mut BTreeSet<std::path::PathBuf>,
-) -> stow_types::error::Result<()> {
-    let stable_c_metadata = stable_c_metadata_for_compile_key(&bundle.compile_key)?;
-    let alias_id = bundle.stable_alias_identity()?;
-    let stable_parsed =
-        parsed_with_stable_identity(parsed, &stable_c_metadata, &format!("-{alias_id}"));
-
-    for file in requested_outputs(parsed, bundle) {
-        let alias_path = expected_output_path(&stable_parsed, out_dir, file, host)?;
-        if materialized_outputs.insert(alias_path.clone()) {
-            write_artifact_file(&alias_path, file, bundle, exec_write_gate).await?;
-        }
-    }
     Ok(())
 }
 
@@ -1587,7 +1612,8 @@ pub mod tests {
         std::fs::write(&source, b"bad").unwrap();
         let expected = hex::encode(sha2::Sha256::digest(b"good"));
         let copies = super::closure::ClosureCopies::default();
-        let serve = || copies.materialize(&profile, &source, &alias, "compile-key", &expected);
+        let serve =
+            || copies.materialize(&profile, &source, &alias, "compile-key", &expected, None);
         assert!(
             serve()
                 .await

@@ -2,8 +2,10 @@
 //! link requesting this library owns its debug outputs. A closure alias
 //! is a search path for rustc, not another request to build that crate.
 
+mod dwarf;
+
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use stow_types::bundle::ArtifactBundleFile;
@@ -77,7 +79,7 @@ pub(super) async fn restore_macro(
                 .ok_or_else(|| stow_error!("invalid Cargo PDB name"))?;
             outputs.insert(alias.to_owned(), &debug);
         }
-        write_files(out, outputs)
+        write_files(out, outputs, true)
     })
     .await
 }
@@ -86,8 +88,10 @@ pub(super) async fn restore(
     parsed: &ParsedRustcArgs,
     bundle: &CachedArtifactBundle,
     file: &ArtifactBundleFile,
-    destination: &Path,
-) -> Result<()> {
+    destinations: &[PathBuf],
+    consumer: bool,
+) -> Result<Option<String>> {
+    let destination = &destinations[0];
     // Local entries store a stable alias for the original Cargo output.
     // Public archives were compiled under the signed stable filename.
     let filename = match bundle.provenance {
@@ -107,6 +111,7 @@ pub(super) async fn restore(
     let target = bundle.target.clone();
     let sha256 = file.sha256.clone();
     let crate_name = parsed.crate_name.clone();
+    let destinations = destinations.to_owned();
     smol::unblock(move || {
         let bytes = read_verified(&source, &sha256)?;
         if !filename.starts_with(&format!("lib{crate_name}-")) {
@@ -114,9 +119,27 @@ pub(super) async fn restore(
                 "rlib name {filename} disagrees with crate {crate_name}"
             ));
         }
-        materialize(&out, &filename, &bytes, &target, provenance)
+        if consumer && target.contains("-linux-") {
+            let files = sidecars(&filename, &bytes, &target, provenance)?;
+            return project(&out, &bytes, files, &destinations, true).map(Some);
+        }
+        materialize(&out, &filename, &bytes, &target, provenance)?;
+        Ok(None)
     })
     .await
+}
+
+fn sidecars<'a>(
+    filename: &str,
+    bytes: &'a [u8],
+    target: &str,
+    provenance: ArtifactProvenance,
+) -> Result<std::collections::BTreeMap<&'a str, &'a [u8]>> {
+    use stow_types::rustc::debug_files;
+    match provenance {
+        ArtifactProvenance::Remote => debug_files::unpacked(filename, bytes, target),
+        ArtifactProvenance::Local => debug_files::unpacked_local(filename, bytes, target),
+    }
 }
 
 fn materialize(
@@ -126,40 +149,130 @@ fn materialize(
     target: &str,
     provenance: ArtifactProvenance,
 ) -> Result<()> {
-    use stow_types::rustc::debug_files;
-    let files = match provenance {
-        ArtifactProvenance::Remote => debug_files::unpacked(filename, bytes, target)?,
-        ArtifactProvenance::Local => debug_files::unpacked_local(filename, bytes, target)?,
-    };
-    write_files(out, files)
+    write_files(out, sidecars(filename, bytes, target, provenance)?, true)
+}
+
+fn project(
+    out: &Path,
+    bytes: &[u8],
+    files: std::collections::BTreeMap<&str, &[u8]>,
+    destinations: &[PathBuf],
+    cargo_output: bool,
+) -> Result<String> {
+    let relocated = dwarf::rebase(bytes, &files, out)?;
+    let digest = hex::encode(Sha256::digest(&relocated));
+    write_files(out, files, cargo_output)?;
+    for path in destinations {
+        place(path, &relocated, cargo_output)?;
+    }
+    Ok(digest)
+}
+
+/// A dependency has no rustc invocation here. Inspect the archive index
+/// for its own split units before reading any of the member payloads.
+pub(super) struct Dependency {
+    filename: String,
+    owner: String,
+    target: String,
+    provenance: ArtifactProvenance,
+}
+
+impl Dependency {
+    pub(super) fn candidate(
+        bundle: &CachedArtifactBundle,
+        file: &ArtifactBundleFile,
+    ) -> Option<Self> {
+        (file.media_type == stow_types::bundle::STOW_RLIB_MEDIA_TYPE
+            && bundle.target.contains("-linux-")
+            && bundle.profile.debuginfo > 0)
+            .then(|| Self {
+                filename: file.file_name.clone(),
+                owner: format!("{}-", bundle.crate_name),
+                target: bundle.target.clone(),
+                provenance: bundle.provenance,
+            })
+    }
+
+    pub(super) fn restore(
+        &self,
+        source: &Path,
+        destination: &Path,
+        digest: &str,
+    ) -> Result<Option<Projection>> {
+        let reader = object::read::ReadCache::new(
+            stow_types::native_capture::open_regular_nofollow(source)?,
+        );
+        let archive = object::read::archive::ArchiveFile::parse(&reader)?;
+        for member in archive.members() {
+            let name = member?.name();
+            if !name.starts_with(self.owner.as_bytes()) || !name.ends_with(b".rcgu.dwo") {
+                continue;
+            }
+            let bytes = read_verified(source, digest)?;
+            let out = destination
+                .parent()
+                .ok_or_else(|| stow_error!("missing closure directory"))?;
+            let files = sidecars(&self.filename, &bytes, &self.target, self.provenance)?;
+            #[cfg(unix)]
+            let sidecars = files.keys().map(|name| out.join(name)).collect();
+            let digest = project(
+                out,
+                &bytes,
+                files,
+                std::slice::from_ref(&destination.to_owned()),
+                false,
+            )?;
+            return Ok(Some(Projection {
+                digest,
+                #[cfg(unix)]
+                sidecars,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Projection {
+    pub digest: String,
+    #[cfg(unix)]
+    pub sidecars: Vec<PathBuf>,
 }
 
 fn write_files<'a>(
     out: &Path,
     files: impl IntoIterator<Item = (impl AsRef<Path>, &'a [u8])>,
+    cargo_output: bool,
 ) -> Result<()> {
     for (name, contents) in files {
-        let path = out.join(name);
-        let served = serve_output(
-            &path,
-            |mut file| {
-                if file.metadata()?.len() != contents.len() as u64 {
-                    return Ok(false);
-                }
-                let mut same_len = vec![0; contents.len()];
-                file.read_exact(&mut same_len)?;
-                Ok(same_len == contents)
-            },
-            || {
-                let mut staged = tempfile::NamedTempFile::new_in(out)?;
-                staged.write_all(contents)?;
-                stamp_materialized_mtime(staged.as_file(), &path)?;
-                Ok(staged)
-            },
-        )?;
-        if let Served::Kept(file) = served {
-            stamp_materialized_mtime(&file, &path)?;
-        }
+        place(&out.join(name), contents, cargo_output)?;
+    }
+    Ok(())
+}
+
+fn place(path: &Path, contents: &[u8], cargo_output: bool) -> Result<()> {
+    let out = path
+        .parent()
+        .ok_or_else(|| stow_error!("missing debug output directory"))?;
+    let served = serve_output(
+        path,
+        |mut file| {
+            if file.metadata()?.len() != contents.len() as u64 {
+                return Ok(false);
+            }
+            let mut same_len = vec![0; contents.len()];
+            file.read_exact(&mut same_len)?;
+            Ok(same_len == contents)
+        },
+        || {
+            let mut staged = tempfile::NamedTempFile::new_in(out)?;
+            staged.write_all(contents)?;
+            stamp_materialized_mtime(staged.as_file(), path)?;
+            Ok(staged)
+        },
+    )?;
+    if cargo_output && let Served::Kept(file) = served {
+        stamp_materialized_mtime(&file, path)?;
     }
     Ok(())
 }
@@ -185,40 +298,50 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn unpacked_debug_outputs_match_native_rustc_and_reject_forged_members() {
-        let temp = tempfile::tempdir().unwrap();
-        let src = temp.path().join("unpacked.rs");
-        fs::write(&src, "pub fn add(value:usize)->usize{ value + 1 }").unwrap();
+    pub(super) fn host() -> String {
         let host = Command::new("rustc")
             .args(["--print", "host-tuple"])
             .output()
             .unwrap();
         assert!(host.status.success());
         let host = String::from_utf8(host.stdout).unwrap();
-        let target = host.trim();
+        host.trim().to_owned()
+    }
+
+    pub(super) fn compile(out: &Path, units: usize, flags: &[String]) {
+        let src = out.parent().unwrap().join("unpacked.rs");
+        fs::write(&src, "pub fn add(value:usize)->usize{ value + 1 }").unwrap();
+        fs::create_dir(out).unwrap();
+        assert!(
+            Command::new("rustc")
+                .arg(&src)
+                .args([
+                    "--crate-type=rlib",
+                    "-Cextra-filename=-0d8f40d8d8f7201c",
+                    "-Cmetadata=0d8f40d8d8f7201c",
+                    "-Cdebuginfo=1",
+                    "-Csplit-debuginfo=unpacked",
+                    "-Cembed-bitcode=no"
+                ])
+                .arg(format!("-Ccodegen-units={units}"))
+                .arg("--out-dir")
+                .arg(out)
+                .args(flags)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn unpacked_debug_outputs_match_native_rustc_and_reject_forged_members() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = host();
+        let target = host.as_str();
         for units in [1, 16] {
             let out = temp.path().join(units.to_string());
             let restored = out.join("served");
-            fs::create_dir(&out).unwrap();
-            assert!(
-                Command::new("rustc")
-                    .arg(&src)
-                    .args([
-                        "--crate-type=rlib",
-                        "-Cextra-filename=-0d8f40d8d8f7201c",
-                        "-Cmetadata=0d8f40d8d8f7201c",
-                        "-Cdebuginfo=1",
-                        "-Csplit-debuginfo=unpacked",
-                        "-Cembed-bitcode=no"
-                    ])
-                    .arg(format!("-Ccodegen-units={units}"))
-                    .arg("--out-dir")
-                    .arg(&out)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            compile(&out, units, &[]);
             let remote = |filename, bytes: &[u8]| {
                 materialize(
                     &restored,

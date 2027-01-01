@@ -65,6 +65,8 @@ sha2 = "0.11"
 base64 = "0.23"
 blake3.workspace = true
 object = { version = "0.41.1", default-features = false, features = ["read", "std"] }
+ar_archive_writer = { version = "0.5.5", default-features = false }
+gimli = { version = "0.34.1", default-features = false, features = ["read", "std"] }
 hex.workspace = true
 tar = "0.4"
 flate2.workspace = true

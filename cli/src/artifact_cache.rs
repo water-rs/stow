@@ -2944,77 +2944,20 @@ async fn record_local_entry_metadata(
     .await
 }
 
+/// Bind the actual output and alias digests to the instance of the
+/// verified inputs. Relocated debug paths affect the former only.
 pub async fn record_materialized_bundle_outputs(
     config: &StowConfig,
-    parsed: &ParsedRustcArgs,
     bundle: &CachedArtifactBundle,
-    host: &str,
-) -> stow_types::error::Result<()> {
-    let out_dir = parsed.out_dir.as_ref().ok_or_else(|| {
-        stow_types::stow_error!("materialized bundle outputs require rustc --out-dir")
-    })?;
-    let connection = config.state_db_pool().await?;
-    let updated_at_ms: i64 = db_int(now_millis(), "materialized output timestamp")?;
-    let stable_c_metadata = stable_c_metadata_for_compile_key(&bundle.compile_key)?;
-    let dependency_identity = stable_c_metadata.as_str();
-    let alias_id = bundle.stable_alias_identity()?;
-    let stable_extra_filename = format!("-{alias_id}");
-    let instance =
-        outputs_instance_digest(bundle.outputs.iter().map(|output| output.sha256.as_str()));
-    // The entry's own reach: a served local-only bundle keeps marking
-    // its materialized outputs local-only, so its consumers fold to
-    // `LocalOnly` exactly as if it had compiled here (stow#1006).
-    let reach = bundle.reach;
-    let stable_parsed =
-        parsed_with_stable_identity(parsed, &stable_c_metadata, &stable_extra_filename);
-
-    let mut paths = Vec::with_capacity(bundle.outputs.len() * 3);
-    for file in crate::inject::requested_outputs(parsed, bundle) {
-        let output_path = crate::inject::expected_output_path(parsed, out_dir, file, host)?;
-        let original_path = crate::inject::closure_output_path(out_dir, bundle, file)?;
-        let stable_output_path =
-            crate::inject::expected_output_path(&stable_parsed, out_dir, file, host)?;
-        for path in [output_path, original_path, stable_output_path] {
-            paths.push((path, file.sha256.as_str()));
-        }
-    }
-
-    record_materialized_outputs(
-        &connection,
-        &paths,
-        dependency_identity,
-        &instance,
-        reach,
-        updated_at_ms,
-    )
-    .await
-}
-
-/// Record `materialized_outputs` rows for a closure dependency's
-/// original-named outputs — the files
-/// `inject::materialize_original_outputs_gated` writes into the served unit's
-/// out dir. The closure walk is the one materialization that used to
-/// leave no rows behind; a later dependent resolving an `--extern` at one
-/// of these paths needs the instance the bytes carry (stow#836).
-pub async fn record_materialized_closure_outputs(
-    config: &StowConfig,
-    out_dir: &Path,
-    bundle: &CachedArtifactBundle,
+    written: crate::inject::Materialized,
 ) -> stow_types::error::Result<()> {
     let connection = config.state_db_pool().await?;
     let updated_at_ms: i64 = db_int(now_millis(), "materialized output timestamp")?;
-    let instance =
-        outputs_instance_digest(bundle.outputs.iter().map(|output| output.sha256.as_str()));
-    let mut paths = Vec::with_capacity(bundle.outputs.len());
-    for file in crate::inject::closure_outputs(bundle) {
-        let path = crate::inject::closure_output_path(out_dir, bundle, file)?;
-        paths.push((path, file.sha256.as_str()));
-    }
     record_materialized_outputs(
         &connection,
-        &paths,
-        bundle.c_metadata.as_str(),
-        &instance,
+        &written.paths,
+        &written.metadata,
+        &bundle.instance(),
         bundle.reach,
         updated_at_ms,
     )
@@ -3468,7 +3411,7 @@ const MATERIALIZED_OUTPUT_BATCH_SIZE: usize = 100;
 
 async fn record_materialized_outputs(
     connection: &sqlx::SqlitePool,
-    paths: &[(PathBuf, &str)],
+    paths: &[(PathBuf, impl AsRef<str> + Sync)],
     c_metadata: &str,
     instance: &str,
     reach: stow_types::public_cache::Reach,
@@ -3477,13 +3420,14 @@ async fn record_materialized_outputs(
     if paths.is_empty() {
         return Ok(());
     }
-    // Store the digest that made the instance. Reading the path here
-    // could bind a concurrent replacement to the previous instance.
+    // Store the digest computed when placing the output. Reading the
+    // path here could bind a concurrent replacement to the previous instance.
     let mut unique = BTreeMap::new();
     for (path, digest) in paths {
         let key = path_to_string(path)?;
-        if let Some(previous) = unique.insert(key, (*digest).to_owned())
-            && previous != *digest
+        let digest = digest.as_ref();
+        if let Some(previous) = unique.insert(key, digest.to_owned())
+            && previous != digest
         {
             return Err(stow_types::stow_error!(
                 "conflicting output digests for {}",
@@ -8595,9 +8539,14 @@ pub mod tests {
         run_async(async {
             super::record_materialized_bundle_outputs(
                 &config,
-                &dependency,
                 &bundle,
-                "aarch64-apple-darwin",
+                crate::inject::Materialized {
+                    metadata: bundle.c_metadata.clone(),
+                    paths: vec![(
+                        dependency.output_rmeta_path().unwrap(),
+                        bundle.outputs[0].sha256.clone(),
+                    )],
+                },
             )
             .await
             .expect("record bundle outputs");
@@ -8678,9 +8627,14 @@ pub mod tests {
             .expect("record local build outputs");
             super::record_materialized_bundle_outputs(
                 &config,
-                &served,
                 &bundle,
-                "aarch64-apple-darwin",
+                crate::inject::Materialized {
+                    metadata: bundle.c_metadata.clone(),
+                    paths: vec![(
+                        served.output_rmeta_path().unwrap(),
+                        bundle.outputs[0].sha256.clone(),
+                    )],
+                },
             )
             .await
             .expect("record bundle outputs");
@@ -9167,10 +9121,16 @@ pub mod tests {
             .await
             .expect("load served bundle")
             .expect("served entry present");
-        crate::inject::write_artifacts(parsed, &bundle, "aarch64-apple-darwin")
-            .await
-            .expect("materialize served bundle");
-        super::record_materialized_bundle_outputs(config, parsed, &bundle, "aarch64-apple-darwin")
+        let written = crate::inject::write_artifacts_with_tracked_files_gated(
+            parsed,
+            &bundle,
+            "aarch64-apple-darwin",
+            None,
+            &config.exec_write_gate,
+        )
+        .await
+        .expect("materialize served bundle");
+        super::record_materialized_bundle_outputs(config, &bundle, written)
             .await
             .expect("record served outputs");
     }
@@ -11190,7 +11150,7 @@ pub mod tests {
         }
     }
 
-    fn test_config(root: &std::path::Path) -> StowConfig {
+    pub fn test_config(root: &std::path::Path) -> StowConfig {
         StowConfig {
             cache: crate::config::CacheLayers::default(),
             edge_url: "http://127.0.0.1:8787".to_owned(),
