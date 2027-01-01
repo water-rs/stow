@@ -11,17 +11,25 @@ name: Index publish cron
 # per-completion trigger would fire thousands of superseded
 # `index-publish-cron` runs and 3-6 ignored Worker webhook deliveries per
 # build completion. Instead, each periodic tick dispatches `index-publish.yml`
-# for the current stable rustc plus every distinct rustc whose
-# `build-crate.yml` run succeeded in the trailing 30 minutes (covering
-# pre-release provisional waves and on-demand older-rustc builds).
+# for stable and each compiler that may have new records. One member of
+# a signed rebuild can publish even if another fails or the run is cancelled.
 
 on:
   workflow_dispatch:
+    inputs:
+      completed_within:
+        description: Completion window overlapping successive index ticks
+        default: 30m
+        type: string
+      created_within:
+        description: Creation window including queue, compile and publish time
+        default: 6h
+        type: string
 
 permissions:
   contents: read
-  # Dispatch with the run's own GITHUB_TOKEN.
-  actions: write
+  packages: read # Verify the release's stow-admin.
+  actions: write # Dispatch the signed index fold.
 
 # Keep one active tick at a time.
 concurrency:
@@ -33,6 +41,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - uses: ./.github/actions/stow-toolchain
+        with:
+          sha: ${{ github.sha }}
+          binaries: stow-admin
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       # A configured edge URL turns the publish run's `report` on: it
       # reports each slice to the scheduler; unset, it publishes the
       # index and skips reporting — the workflow never probes.
@@ -41,6 +58,8 @@ jobs:
       # `resolve-rustc` job on every cron dispatch.
       - name: Dispatch index-publish on the release tag
         env:
+          COMPLETED_WITHIN: ${{ inputs.completed_within }}
+          CREATED_WITHIN: ${{ inputs.created_within }}
           GH_TOKEN: ${{ github.token }}
           STOW_EDGE_URL: ${{ vars.STOW_EDGE_URL }}
         run: |
@@ -49,41 +68,8 @@ jobs:
           trap 'rm -f "$manifest"' EXIT
           curl -fsS --connect-timeout 15 --max-time 60 --retry 10 --retry-connrefused --retry-max-time 300 --output "$manifest" https://static.rust-lang.org/dist/channel-rust-stable.toml
           stable_rustc="$(python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["pkg"]["rust"]["version"].split()[0])' < "$manifest")"
-          read -r completed_since created_cutoff < <(python3 -c 'from datetime import datetime, timedelta, timezone; now = datetime.now(timezone.utc); fmt = "%Y-%m-%dT%H:%M:%SZ"; print((now - timedelta(minutes=30)).strftime(fmt), (now - timedelta(hours=6)).strftime(fmt))')
-          found_rustcs="$stable_rustc"
-          # GitHub Actions caps one workflow-runs listing at 1,000 rows
-          # (10 pages × 100; page 11 returns empty, stow#555). Filtering
-          # `status=success` keeps failed/cancelled runs out of the cap,
-          # and paging stops early once a page is short (<100) or every
-          # run on the page predates both `created_cutoff` (6h, covering
-          # max build+publish duration plus queue slack) and
-          # `completed_since`.
-          for page in $(seq 1 10); do
-            page_json="$(gh api -X GET \
-              "repos/$GITHUB_REPOSITORY/actions/workflows/build-crate.yml/runs?status=success&per_page=100&page=$page")"
-            page_rustcs="$(jq -r --arg since "$completed_since" '
-              (.workflow_runs // [])[]
-              | select(.conclusion == "success" and (.updated_at // "") >= $since)
-              | .display_title
-              | select(type == "string")
-              | split("-")[0]
-              | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
-            ' <<< "$page_json")"
-            if [ -n "$page_rustcs" ]; then
-              found_rustcs+=$'\n'"$page_rustcs"
-            fi
-            stop="$(jq -e -r --arg since "$completed_since" --arg created_cutoff "$created_cutoff" '
-              (.workflow_runs // []) as $runs
-              | if ($runs | length) < 100 then "yes"
-                elif ($runs | all(((.created_at // "") != "" and .created_at < $created_cutoff) and (.updated_at // "") < $since)) then "yes"
-                else "no"
-                end
-            ' <<< "$page_json")"
-            if [ "$stop" = yes ]; then
-              break
-            fi
-          done
-          rustcs="$(printf '%s\n' "$found_rustcs" | LC_ALL=C sort -u)"
+          recent="$(stow-admin index recent-rustcs --completed-within "$COMPLETED_WITHIN" --created-within "$CREATED_WITHIN")"
+          rustcs="$(printf '%s\n' "$stable_rustc" "$recent" | LC_ALL=C sort -u)"
           while IFS= read -r rustc; do
             [ -n "$rustc" ] || continue
             args=(--method POST -f "ref=$GITHUB_REF_NAME" -f "inputs[rustc_version]=$rustc")

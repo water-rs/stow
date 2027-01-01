@@ -770,6 +770,30 @@ impl RunRow for WorkflowRunRow {
     }
 }
 
+/// Workflow timing and outcome for the watchdog and index publication.
+#[derive(Debug, serde::Deserialize)]
+pub struct RunStamp {
+    pub(crate) id: u64,
+    pub(crate) html_url: String,
+    /// The run-name (`operations.yml` sets one carrying its argv); the
+    /// workflow's name otherwise.
+    #[serde(default)]
+    pub(crate) display_title: String,
+    /// `success`, `failure`, … once completed.
+    #[serde(default)]
+    pub(crate) conclusion: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(crate) created_at: time::OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(crate) updated_at: time::OffsetDateTime,
+}
+
+impl RunRow for RunStamp {
+    fn run_id(&self) -> u64 {
+        self.id
+    }
+}
+
 /// One closed `created` window, `[start..end]` inclusive at the second
 /// precision GitHub's `created` filter works at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
