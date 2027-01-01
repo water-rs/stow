@@ -7351,7 +7351,9 @@ async fn materialize_local_cached_bundle(
     )
     .await
     {
-        Ok(()) => finish_local_serve(config, parsed, request, cached_bundle, tally).await,
+        Ok(written) => {
+            finish_local_serve(config, parsed, request, cached_bundle, written, tally).await
+        }
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -7385,11 +7387,10 @@ async fn finish_local_serve(
     parsed: &rustc_args::ParsedRustcArgs,
     request: &FetchRequest<'_>,
     cached_bundle: artifact_cache::CachedArtifactBundle,
+    written: inject::Materialized,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
-    if let Err(error) =
-        record_materialized_bundle_outputs(config, parsed, &cached_bundle, request.target).await
-    {
+    if let Err(error) = record_materialized_bundle_outputs(config, &cached_bundle, written).await {
         tracing::warn!(
             error = %error,
             crate_name = %parsed.crate_name,
@@ -8188,7 +8189,7 @@ async fn prune_materialized_aliases_for_closure_bundle(
                 "missing prefetched cached bundle for compile key {compile_key}"
             )
         })?;
-        inject::materialize_original_outputs_gated(
+        let written = inject::materialize_original_outputs_gated(
             out_dir,
             dependency_bundle,
             #[cfg(unix)]
@@ -8199,8 +8200,7 @@ async fn prune_materialized_aliases_for_closure_bundle(
         // The closure materialization wrote dep outputs without a row
         // before; a dependent compiled against these paths resolves its
         // externs — and their instances — through them (stow#836).
-        artifact_cache::record_materialized_closure_outputs(config, out_dir, dependency_bundle)
-            .await?;
+        record_materialized_bundle_outputs(config, dependency_bundle, written).await?;
     }
 
     if let Some(cache) = closure.env_cache
@@ -8968,7 +8968,7 @@ async fn materialize_semantic_cached_bundle(
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
-    if let Err(error) = inject::write_artifacts_with_tracked_files_gated(
+    let written = match inject::write_artifacts_with_tracked_files_gated(
         parsed,
         &cached_bundle,
         &semantic_request.target,
@@ -8977,21 +8977,21 @@ async fn materialize_semantic_cached_bundle(
     )
     .await
     {
-        record_semantic_serve_failure(
-            parsed,
-            semantic_request,
-            &cached_bundle,
-            tally,
-            ServeStage::Materialize,
-            &error,
-            "failed to materialize local semantic stow artifact cache entry",
-        );
-        return None;
-    }
-    if let Err(error) =
-        record_materialized_bundle_outputs(config, parsed, &cached_bundle, &semantic_request.target)
-            .await
-    {
+        Ok(written) => written,
+        Err(error) => {
+            record_semantic_serve_failure(
+                parsed,
+                semantic_request,
+                &cached_bundle,
+                tally,
+                ServeStage::Materialize,
+                &error,
+                "failed to materialize local semantic stow artifact cache entry",
+            );
+            return None;
+        }
+    };
+    if let Err(error) = record_materialized_bundle_outputs(config, &cached_bundle, written).await {
         record_semantic_serve_failure(
             parsed,
             semantic_request,
@@ -9198,7 +9198,9 @@ async fn materialize_downloaded_bundle(
     )
     .await
     {
-        Ok(()) => finish_downloaded_serve(env, parsed, request, cached_bundle, tally).await,
+        Ok(written) => {
+            finish_downloaded_serve(env, parsed, request, cached_bundle, written, tally).await
+        }
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -9236,12 +9238,11 @@ async fn finish_downloaded_serve(
     parsed: &rustc_args::ParsedRustcArgs,
     request: &FetchRequest<'_>,
     cached_bundle: artifact_cache::CachedArtifactBundle,
+    written: inject::Materialized,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
     let config = &env.env_base.config;
-    if let Err(error) =
-        record_materialized_bundle_outputs(config, parsed, &cached_bundle, request.target).await
-    {
+    if let Err(error) = record_materialized_bundle_outputs(config, &cached_bundle, written).await {
         tracing::warn!(
             error = %error,
             crate_name = %parsed.crate_name,
