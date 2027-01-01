@@ -7,7 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use stow_types::eligibility::InputInstance;
 use stow_types::error::Result;
 
-fn current_bindings(slices: &[SliceExport<()>]) -> BTreeMap<String, BTreeSet<InputInstance>> {
+#[derive(Default)]
+struct Bindings(BTreeMap<InputInstance, BTreeSet<String>>);
+
+impl Bindings {
+    fn contains(&self, input: &InputInstance, bundle: Option<&str>) -> bool {
+        self.0
+            .get(input)
+            .is_some_and(|digests| bundle.is_none_or(|d| digests.contains(d)))
+    }
+}
+
+fn current_bindings(slices: &[SliceExport<()>]) -> BTreeMap<String, Bindings> {
     let mut wanted = BTreeMap::new();
     for slice in slices {
         for proof in slice.index.outputs.local_builds.values() {
@@ -24,7 +35,7 @@ fn current_bindings(slices: &[SliceExport<()>]) -> BTreeMap<String, BTreeSet<Inp
             }
         }
     }
-    let mut by_compiler = BTreeMap::<_, BTreeSet<InputInstance>>::new();
+    let mut by_compiler = BTreeMap::<_, Bindings>::new();
     for slice in slices {
         if wanted.is_empty() {
             break;
@@ -35,15 +46,15 @@ fn current_bindings(slices: &[SliceExport<()>]) -> BTreeMap<String, BTreeSet<Inp
         for row in slice.index.rows.iter().chain(&slice.index.build_scripts) {
             if let Some(instance) = row.output_instance.as_deref()
                 && let Some(input) =
-                    wanted.remove(&(full, &slice.target, row.compile_key.as_str(), instance))
+                    wanted.get(&(full, &slice.target, row.compile_key.as_str(), instance))
             {
                 by_compiler
                     .entry(full.to_owned())
                     .or_default()
-                    .insert(input.clone());
-                if wanted.is_empty() {
-                    break;
-                }
+                    .0
+                    .entry((*input).clone())
+                    .or_default()
+                    .insert(row.bundle_digest.clone());
             }
         }
     }
@@ -61,8 +72,9 @@ pub(super) fn project(slices: &mut [SliceExport<()>]) -> Result<()> {
                 return Err(stow_types::stow_error!("cross-slice evidence for {task}"));
             }
             let bindings = by_compiler.get(&proof.rustc_full_version);
-            if proof.applies(&task, |i| bindings.is_some_and(|set| set.contains(i)))?
-                && index.header.rustc_full_version.as_ref() == Some(&proof.rustc_full_version)
+            if proof.applies(&task, |i, digest| {
+                bindings.is_some_and(|set| set.contains(i, digest))
+            })? && index.header.rustc_full_version.as_ref() == Some(&proof.rustc_full_version)
             {
                 local.insert(task.clone());
                 index.outputs.local_builds.insert(task, proof);
@@ -134,10 +146,9 @@ pub(super) fn project(slices: &mut [SliceExport<()>]) -> Result<()> {
         for slice in slices {
             slice.index.outputs.local_builds.retain(|_, proof| {
                 let bindings = remaining.get(&proof.rustc_full_version);
-                proof
-                    .inputs
-                    .iter()
-                    .all(|input| bindings.is_some_and(|set| set.contains(input)))
+                proof.inputs.iter().all(|input| {
+                    bindings.is_some_and(|set| set.contains(input, proof.input_bundle()))
+                })
             });
         }
     }

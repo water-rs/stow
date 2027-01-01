@@ -4392,10 +4392,10 @@ mod tests {
             ] {
                 let proof = path_proof(&index, side, invocation);
                 let id = proof.task_id().unwrap();
-                assert!(proof.applies(&id, |_| true).unwrap());
+                assert!(proof.applies(&id, |_, _| true).unwrap());
                 let old = previous_path_proof(&proof);
                 assert_eq!(
-                    old.applies(&id, |_| true).unwrap(),
+                    old.applies(&id, |_, _| true).unwrap(),
                     !expires,
                     "{target} {side:?} {invocation:?}"
                 );
@@ -4555,6 +4555,101 @@ mod tests {
                     .verify_evidence(&index.header.target, &index.header.rustc_version, true)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn dependency_evidence_expires_on_republication_even_with_the_same_output_instance() {
+        use stow_types::api::{SubgraphNode, TaskSubgraph};
+        use stow_types::eligibility::{GeneratedConflict, InputInstance, Observation};
+        let full = "rustc 1.88.0 (04b871bb4 2026-01-01)";
+        let mut dependency = record_to_index_row(&record("11111111"));
+        dependency.compile_key = "1".repeat(64);
+        let mut index = prev_index(Vec::new(), 1);
+        index.header.rustc_full_version = Some(full.to_owned());
+        let mut consumer = record_to_index_row(&record("22222222"));
+        consumer.crate_name = CrateName::parse("consumer").unwrap();
+        consumer.dependency_task_ids = vec![index.row_task_id(&dependency).unwrap()];
+        let mut task = evidence_task(&index, &consumer);
+        task.dependency_subgraph = TaskSubgraph {
+            root_deps: vec![0],
+            nodes: vec![SubgraphNode {
+                crate_name: dependency.crate_name.clone(),
+                version: dependency.version.clone(),
+                features_json: dependency.features_json.clone(),
+                host_side: false,
+                profile: dependency.node_profile.clone(),
+                keys_apart: false,
+                deps: vec![],
+            }],
+        };
+        let proof = GeneratedConflict::from_observation(
+            &task,
+            full,
+            UnitInvocation::Native,
+            BTreeSet::from([InputInstance {
+                target: task.target.clone(),
+                compile_key: dependency.compile_key.clone(),
+                output_instance: dependency.output_instance.clone().unwrap(),
+            }]),
+            Some("6".repeat(64)),
+            Observation::Dependency {
+                bundle_digest: dependency.bundle_digest.clone(),
+                file_sha256: ["7".repeat(64), "8".repeat(64)],
+            },
+        )
+        .unwrap();
+        let options = ExportOptions {
+            rustc_full_version: full,
+            ..Default::default()
+        };
+        let mut unrelated = record_to_index_row(&record("33333333"));
+        unrelated.crate_name = CrateName::parse("unrelated").unwrap();
+        let tag = records_tag(RUSTC, &task.task_id, BUILD);
+        for replaced in [false, true] {
+            let mut prior = index.clone();
+            if replaced {
+                dependency.bundle_digest =
+                    stow_types::registry::sha256_digest(b"new configuration");
+            }
+            prior.rows = vec![dependency.clone(), consumer.clone(), unrelated.clone()];
+            prior.header.row_count = 3;
+            let mut delta = FoldedDelta::default();
+            delta
+                .fold(
+                    &tag,
+                    BuildRecords {
+                        local_build: Some(proof.clone()),
+                        rustc_full_version: Some(full.to_owned()),
+                        ..Default::default()
+                    },
+                    false,
+                    options,
+                )
+                .unwrap();
+            let key = (task.target.clone(), task.rustc_version.clone());
+            let exports = merge_exports(
+                BTreeMap::from([(key, previous(prior, BTreeSet::new()))]),
+                &BTreeSet::new(),
+                delta.new_rows,
+                &delta.new_programs,
+                &delta.new_folded,
+                &task.rustc_version,
+                options,
+            )
+            .unwrap();
+            let slice = exports
+                .into_iter()
+                .find(|s| s.target == task.target)
+                .unwrap();
+            assert!(slice.index.rows.contains(&dependency));
+            assert!(slice.index.rows.contains(&unrelated));
+            assert_eq!(slice.index.rows.contains(&consumer), replaced);
+            assert_eq!(
+                slice.index.outputs.local_builds.contains_key(&task.task_id),
+                !replaced
+            );
+            assert!(slice.folded.contains(&tag));
         }
     }
 

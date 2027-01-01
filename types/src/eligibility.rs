@@ -49,6 +49,14 @@ pub enum Observation {
         /// Compile keys in the same order.
         compile_keys: [String; 2],
     },
+    /// A dependency's generated input differed from the signed input in
+    /// two independent captures of the dispatched consumer.
+    Dependency {
+        /// Bundle containing the original input declaration.
+        bundle_digest: String,
+        /// Signed and independently reproduced file digests, respectively.
+        file_sha256: [String; 2],
+    },
     /// A repeated invocation produced different Rust metadata.
     Metadata {
         /// Digests of both files in ascending order.
@@ -186,7 +194,7 @@ impl GeneratedConflict {
     #[must_use]
     pub const fn compile_keys(&self) -> &[String] {
         match &self.observation {
-            Observation::LinkedOutputs { .. } => &[],
+            Observation::LinkedOutputs { .. } | Observation::Dependency { .. } => &[],
             Observation::Divergent { compile_keys, .. } => compile_keys,
             Observation::Embedded { compile_key, .. }
             | Observation::Metadata { compile_key, .. } => std::slice::from_ref(compile_key),
@@ -199,6 +207,7 @@ impl GeneratedConflict {
         match &self.observation {
             Observation::LinkedOutputs { .. } => &[],
             Observation::Divergent { file_sha256, .. }
+            | Observation::Dependency { file_sha256, .. }
             | Observation::Metadata { file_sha256, .. } => file_sha256,
             Observation::Embedded { output_sha256, .. } => std::slice::from_ref(output_sha256),
         }
@@ -276,6 +285,16 @@ impl GeneratedConflict {
                             )
                         })
                 }
+                Observation::Dependency {
+                    bundle_digest,
+                    file_sha256,
+                } => {
+                    self.inputs.len() == 1
+                        && !self.dependency_task_ids.is_empty()
+                        && crate::registry::is_sha256_digest(bundle_digest)
+                        && file_sha256[0] != file_sha256[1]
+                        && self.path_sha256.as_deref().is_some_and(hash)
+                }
                 _ => self.path_sha256.as_deref().is_some_and(hash),
             }
             || !self
@@ -317,14 +336,32 @@ impl GeneratedConflict {
             }
     }
 
+    /// The exact signed configuration required by this proof, when
+    /// matching the dependency's output bytes alone would be insufficient.
+    #[must_use]
+    pub fn input_bundle(&self) -> Option<&str> {
+        match &self.observation {
+            Observation::Dependency { bundle_digest, .. } => Some(bundle_digest),
+            _ => None,
+        }
+    }
+
     /// Only a current proof whose dependencies are still published can
     /// suppress the exact task. The lookup must come from verified slices.
     ///
     /// # Errors
     /// Reject a malformed signed record before consulting input bindings.
-    pub fn applies(&self, task_id: &str, current: impl Fn(&InputInstance) -> bool) -> Result<bool> {
+    pub fn applies(
+        &self,
+        task_id: &str,
+        current: impl Fn(&InputInstance, Option<&str>) -> bool,
+    ) -> Result<bool> {
         self.validate(task_id)?;
-        Ok(self.is_current() && self.inputs.iter().all(current))
+        Ok(self.is_current()
+            && self
+                .inputs
+                .iter()
+                .all(|input| current(input, self.input_bundle())))
     }
 }
 
@@ -371,17 +408,39 @@ mod tests {
                 compile_keys: ["1".repeat(64), "2".repeat(64)],
             },
         };
-        assert!(record.applies(&id, |i| i == &input).unwrap());
+        assert!(
+            record
+                .applies(&id, |i, b| i == &input && b.is_none())
+                .unwrap()
+        );
+        let mut consumed = record.clone();
+        let digest = crate::registry::sha256_digest(b"dependency");
+        consumed.observation = Observation::Dependency {
+            bundle_digest: digest.clone(),
+            file_sha256: ["f".repeat(64), "1".repeat(64)],
+        };
+        assert!(
+            consumed
+                .applies(&id, |i, b| i == &input && b == Some(digest.as_str()))
+                .unwrap()
+        );
+        assert!(
+            !consumed
+                .applies(&id, |i, b| i == &input && b.is_none())
+                .unwrap()
+        );
+        consumed.inputs.clear();
+        assert!(consumed.validate(&id).is_err());
         let replaced = InputInstance {
             output_instance: "3".repeat(64),
             ..input
         };
-        assert!(!record.applies(&id, |i| i == &replaced).unwrap());
+        assert!(!record.applies(&id, |i, _| i == &replaced).unwrap());
         record.verifier += 1;
-        assert!(!record.applies(&id, |_| true).unwrap());
+        assert!(!record.applies(&id, |_, _| true).unwrap());
         record.verifier -= 1;
         record.dependency_task_ids.clear();
-        assert!(record.applies(&id, |_| true).is_err());
+        assert!(record.applies(&id, |_, _| true).is_err());
         let leaf = record.node.task_id(&DependencyIdentity::leaf().unwrap());
         let Observation::Divergent { file_sha256, .. } = &mut record.observation else {
             unreachable!()
