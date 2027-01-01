@@ -18,7 +18,6 @@ use stow_types::api::{BuildTaskPayload, EnqueueRequest};
 use stow_types::identity::WireRustcVersion;
 use tempfile::TempDir;
 
-use crate::capture::CaptureCollector;
 use crate::task::{
     self, BuildWorkspace, CargoSubcommand, PhaseRun, PhaseSetup, phase_sandbox, run_sandboxed_phase,
 };
@@ -485,7 +484,7 @@ fn context_tools() -> &'static ContextTools {
     })
 }
 
-fn build_binaries() -> (PathBuf, PathBuf) {
+pub fn build_binaries() -> (PathBuf, PathBuf) {
     let tools = context_tools();
     (tools.runtime.clone(), tools.capture.clone())
 }
@@ -933,6 +932,58 @@ async fn wrapper_workspace(reg: &Path, task: &BuildTaskPayload) -> (TempDir, Bui
         manifest_path.parent().expect("wrapper dir").to_path_buf(),
     );
     (root, workspace)
+}
+
+/// The nested package needs a dev dependency that the wrapper never sees.
+pub async fn nested_workspace() -> (TempDir, TempDir, BuildWorkspace, BuildTaskPayload) {
+    let (home, reg) = registry_home();
+    let dev = Fixture {
+        name: "dev-input",
+        version: "1.0.0",
+        deps: vec![],
+        build_deps: vec![],
+        features: &[],
+        proc_macro: false,
+    };
+    let checksum = publish(&reg, &dev);
+    let script = Fixture {
+        name: "metadata-reader",
+        ..dev
+    };
+    let mut manifest = fixture_manifest(&script, &[]);
+    manifest["package"]["build"] = json!("build.rs");
+    manifest["dev-dependencies"]["dev-input"] = json!({"version":"1"});
+    let lock = toml_document(&json!({
+        "version":4, "package":[
+            {"name":"dev-input","version":"1.0.0","source":stow_types::wrapper::REGISTRY_SOURCE,"checksum":checksum},
+            {"name":script.name,"version":script.version,"dependencies":["dev-input"]},
+        ]
+    }));
+    publish_archive(
+        &reg,
+        &script,
+        &manifest,
+        "",
+        Some(&lock),
+        include_str!("../tests/fixtures/nested-metadata/build.rs"),
+    );
+    // A local registry stores archives directly. Mirror Cargo's crates.io
+    // download layout so the host must still authenticate the archive.
+    let cache = reg.join("cache/local");
+    std::fs::create_dir_all(&cache).unwrap();
+    let archive = reg.join("metadata-reader-1.0.0.crate");
+    std::fs::copy(&archive, cache.join(archive.file_name().unwrap())).unwrap();
+    let consumer = tempfile::tempdir().unwrap();
+    let manifest = consumer_project(consumer.path(), &json!({"metadata-reader":"1"}), &json!({}));
+    let requests = resolve_requests(home.path(), &manifest);
+    let task = payload_for(&request_for(&requests, script.name));
+    let (root, workspace) = wrapper_workspace(&reg, &task).await;
+    task::fetch_workspace_dependencies(home.path(), &task, &workspace)
+        .await
+        .unwrap();
+    let capture = workspace.workspace_root().join(".stow-rustc-capture");
+    std::fs::create_dir_all(&capture).unwrap();
+    (home, root, workspace.with_capture_dir(capture), task)
 }
 
 /// The real build-stage checks: fetch the wrapper's deps out of the
@@ -2052,7 +2103,6 @@ async fn capture_task_invocations(
     let tools_dir = TempDir::new().expect("tools dir");
     let wrappers = stow_shim::materialize_wrapper_shims(tools_dir.path(), runtime, capture)
         .expect("materialize wrapper shims");
-    let (mut collector, capture_command) = CaptureCollector::channel();
     let flags = stow_types::wrapper::task_rustflags(task);
     let setup = PhaseSetup {
         workspace: &workspace,
@@ -2060,13 +2110,12 @@ async fn capture_task_invocations(
         wrappers: &wrappers,
         runtime_wrapper: runtime,
         capture_wrapper: capture,
-        capture_command: &capture_command,
         rustflags: &flags,
         target: task.target.as_str(),
         consume_store: None,
     };
     let msvc = task::MsvcToolchain::resolve(task.target.as_str()).expect("MSVC toolchain");
-    let sandbox = phase_sandbox(&setup, run_dir.path(), &msvc)
+    let (sandbox, mut collector) = phase_sandbox(&setup, run_dir.path(), &msvc)
         .await
         .expect("phase sandbox");
     let ipc_endpoint = sandbox

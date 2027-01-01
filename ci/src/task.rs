@@ -19,13 +19,15 @@ use zenwave::{Client, ResponseExt};
 use crate::capture::{
     CaptureCollector, STOW_BUILD_CAPTURE_DIR_ENV, STOW_BUILD_CAPTURE_IPC_ENV,
     STOW_BUILD_CONSUME_STORE_ENV, STOW_BUILD_TARGET_DIR_REMAP_ENV,
-    STOW_BUILD_WRAPPER_CRATE_NAME_ENV, StowCaptureCommand,
+    STOW_BUILD_WRAPPER_CRATE_NAME_ENV,
 };
 use crate::consume;
 use crate::dep_scan;
 use crate::workspace_mirror;
 use stow_oci::retry::retry_with_backoff;
 use stow_shim as wrapper_shim;
+
+mod nested;
 
 const STOW_BUILD_WORKSPACE_ROOT_ENV: &str = "STOW_BUILD_WORKSPACE_ROOT";
 const STOW_BUILD_CARGO_SUBCOMMAND_ENV: &str = "STOW_BUILD_CARGO_SUBCOMMAND";
@@ -1187,6 +1189,12 @@ pub enum Stop {
     Dependency(Box<crate::dependency::Witness>),
 }
 
+#[derive(Debug)]
+enum PhaseStop {
+    Evidence(Stop),
+    RegistryLookup(stow_types::error::Error),
+}
+
 pub async fn build(
     task: &BuildTaskPayload,
 ) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, Stop>> {
@@ -1223,19 +1231,64 @@ pub async fn verify_source_failure(
         })
 }
 
+struct PhaseCaptures {
+    records: Vec<CapturedRustcArtifact>,
+    run_dir: TempDir,
+}
+
 async fn capture_phases(
     task: &BuildTaskPayload,
     mode: &impl CompilationMode,
-    run: &PhaseRun<'_>,
-    run_dir: &Path,
+    setup: &PhaseSetup<'_>,
+    msvc: &MsvcToolchain,
     unit_graphs: &[PhaseUnitGraph],
-    mut collector: CaptureCollector,
-) -> stow_types::error::Result<Result<Vec<CapturedRustcArtifact>, Stop>> {
+) -> stow_types::error::Result<Result<PhaseCaptures, Stop>> {
+    let attempt = || capture_attempt(task, mode, setup, msvc, unit_graphs);
+    let result = match attempt().await? {
+        Err(PhaseStop::RegistryLookup(error)) => {
+            // Both modes retry the same verified graph once. The runner,
+            // IPC channel and phase outputs have already been dropped.
+            tracing::info!(%error, "checking the package lock for nested Cargo metadata");
+            nested::prepare(task, setup.cargo_home, setup.workspace).await?;
+            prepare_capture_dir(setup.workspace.capture_dir()).await?;
+            attempt().await?
+        }
+        result => result,
+    };
+    match result {
+        Ok(captured) => Ok(Ok(captured)),
+        Err(PhaseStop::Evidence(stop)) => Ok(Err(stop)),
+        Err(PhaseStop::RegistryLookup(error)) => Err(error),
+    }
+}
+
+async fn capture_attempt(
+    task: &BuildTaskPayload,
+    mode: &impl CompilationMode,
+    setup: &PhaseSetup<'_>,
+    msvc: &MsvcToolchain,
+    unit_graphs: &[PhaseUnitGraph],
+) -> stow_types::error::Result<Result<PhaseCaptures, PhaseStop>> {
+    // The phase targets must execute build scripts, which the workspace
+    // forbids. Hold their separate directory until the final scan.
+    let run_dir = sandbox_tempdir().await?;
+    // Share one runner across all phases. Repeating the recursive Windows
+    // ACL pass over the registry and toolchains took minutes (stow#431).
+    let (sandbox, mut collector) = phase_sandbox(setup, run_dir.path(), msvc).await?;
+    let ipc_endpoint = sandbox
+        .ipc_endpoint()
+        .ok_or_else(|| stow_types::stow_error!("IPC-configured sandbox exposed no endpoint"))?;
+    let run = PhaseRun {
+        setup,
+        sandbox: &sandbox,
+        ipc_endpoint,
+        msvc,
+    };
     let mut verification = Vec::new();
     for graph in unit_graphs {
-        let target_dir = graph.target_dir(run_dir);
+        let target_dir = graph.target_dir(run_dir.path());
         if let Some(failure) = run_phase(
-            run,
+            &run,
             task,
             (graph.phase, graph.invocation),
             graph.host_library_env(task)?,
@@ -1254,7 +1307,7 @@ async fn capture_phases(
             return Ok(Err(failure));
         }
         if graph.metadata_replay {
-            let original = phase_target_dir(run_dir, graph.phase, graph.invocation, false);
+            let original = phase_target_dir(run_dir.path(), graph.phase, graph.invocation, false);
             verification.push((original, target_dir));
         }
     }
@@ -1263,7 +1316,10 @@ async fn capture_phases(
         dep_scan::require_metadata_repeat(task, &captures, &original, &repeat)?;
     }
 
-    Ok(Ok(captures))
+    Ok(Ok(PhaseCaptures {
+        records: captures,
+        run_dir,
+    }))
 }
 
 async fn compile_task(
@@ -1307,21 +1363,19 @@ async fn compile_task(
         &capture_wrapper,
     )?;
 
-    // The phase target dirs live outside the workspace root on purpose: the
-    // sandbox working dir denies `process-exec` on every backend, so a target
-    // dir inside it could never run the build scripts it compiles. `run_dir`
-    // is held by the returned `BuiltWorkspace` so the scan can still read the
-    // outputs.
-    let run_dir = sandbox_tempdir().await?;
-    let (collector, capture_command) = CaptureCollector::channel();
-
+    #[cfg(windows)]
+    let msvc = {
+        let target = task.target.clone();
+        smol::unblock(move || MsvcToolchain::resolve(target.as_str())).await?
+    };
+    #[cfg(not(windows))]
+    let msvc = MsvcToolchain::resolve(task.target.as_str())?;
     let setup = PhaseSetup {
         workspace: &workspace,
         cargo_home: &cargo_home,
         wrappers: &wrappers,
         runtime_wrapper: &runtime_wrapper,
         capture_wrapper: &capture_wrapper,
-        capture_command: &capture_command,
         rustflags: &rustflags,
         target: task.target.as_str(),
         consume_store: store_dir.as_ref().map(|store| PhaseStore {
@@ -1330,41 +1384,14 @@ async fn compile_task(
             compiler: &compiler.full_version,
         }),
     };
-    // One sandbox carries every phase and invocation. On Windows building
-    // it means a recursive ACL pass over every granted tree — the registry
-    // sources, the toolchain, the compiler search dirs — and doing that
-    // once per phase×invocation cost tens of minutes per build (stow#431).
-    // The grant set below is identical for all phases anyway: the only
-    // per-phase path is `CARGO_TARGET_DIR`, and every phase's target dir
-    // sits under `run_dir`, which the grant covers.
-    #[cfg(windows)]
-    let msvc = {
-        let target = task.target.clone();
-        smol::unblock(move || MsvcToolchain::resolve(target.as_str())).await?
-    };
-    #[cfg(not(windows))]
-    let msvc = MsvcToolchain::resolve(task.target.as_str())?;
-    let sandbox = phase_sandbox(&setup, run_dir.path(), &msvc).await?;
-    let ipc_endpoint = sandbox
-        .ipc_endpoint()
-        .ok_or_else(|| stow_types::stow_error!("IPC-configured sandbox exposed no endpoint"))?
-        .to_path_buf();
-    let run = PhaseRun {
-        setup: &setup,
-        sandbox: &sandbox,
-        ipc_endpoint: &ipc_endpoint,
-        msvc: &msvc,
-    };
-    // Reuse the same read-only dependency store. Repeats run last so that
-    // source failures never pay for them or change their clean verification.
+    // Replays use the same staged dependencies and always run last.
     if mode.wrapper(&setup).is_some() {
         unit_graphs.extend(replays);
     }
-    let captures =
-        match capture_phases(task, mode, &run, run_dir.path(), &unit_graphs, collector).await? {
-            Ok(captures) => captures,
-            Err(failure) => return Ok(Err(failure)),
-        };
+    let captured = match capture_phases(task, mode, &setup, &msvc, &unit_graphs).await? {
+        Ok(captured) => captured,
+        Err(failure) => return Ok(Err(failure)),
+    };
 
     tracing::info!(
         task_id = %task.task_id,
@@ -1379,8 +1406,8 @@ async fn compile_task(
         staged,
         local_programs,
         workspace,
-        run_dir,
-        captures,
+        run_dir: captured.run_dir,
+        captures: captured.records,
         unit_graphs,
     })))
 }
@@ -1630,7 +1657,6 @@ pub struct PhaseSetup<'a> {
     pub wrappers: &'a wrapper_shim::WrapperShimPaths,
     pub runtime_wrapper: &'a Path,
     pub capture_wrapper: &'a Path,
-    pub capture_command: &'a StowCaptureCommand,
     pub rustflags: &'a str,
     /// The task's target triple: which cross toolchain's variables and
     /// install trees the sandbox is given.
@@ -1736,7 +1762,7 @@ pub async fn run_sandboxed_phase(
     target_dir: &Path,
     collector: &mut CaptureCollector,
 ) -> stow_types::error::Result<Option<Stop>> {
-    run_phase(
+    match run_phase(
         run,
         task,
         (phase, invocation),
@@ -1745,7 +1771,12 @@ pub async fn run_sandboxed_phase(
         collector,
         &CachedCompilation,
     )
-    .await
+    .await?
+    {
+        Some(PhaseStop::Evidence(stop)) => Ok(Some(stop)),
+        Some(PhaseStop::RegistryLookup(error)) => Err(error),
+        None => Ok(None),
+    }
 }
 
 fn compilation_args(
@@ -1799,7 +1830,7 @@ async fn run_phase(
     target_dir: &Path,
     collector: &mut CaptureCollector,
     mode: &impl CompilationMode,
-) -> stow_types::error::Result<Option<Stop>> {
+) -> stow_types::error::Result<Option<PhaseStop>> {
     let setup = run.setup;
     create_dir_all(target_dir).await?;
     let passes_target = invocation_passes_target(task, invocation).await?;
@@ -1881,28 +1912,20 @@ async fn run_phase(
         return setup
             .dependency_stop(conflicts, output.status.code(), inputs, unit_invocation)
             .await
+            .map(PhaseStop::Evidence)
             .map(Some);
     }
 
     if !output.status.success() {
-        if let Some(stop) = source_stop(
+        return phase_failure(
+            task,
+            phase,
             inputs,
             files.lockfile,
-            output.status.code(),
-            &output.stdout,
-            &output.stderr,
+            &output,
             setup.cargo_home,
-        )? {
-            return Ok(Some(stop));
-        }
-        return Err(stow_types::stow_error!(
-            "cargo {} failed for {} {} on {} with status {}",
-            phase.as_str(),
-            task.crate_name,
-            task.version,
-            task.target,
-            output.status
-        ));
+        )
+        .map(Some);
     }
 
     tracing::info!(
@@ -1917,27 +1940,40 @@ async fn run_phase(
     Ok(None)
 }
 
-fn source_stop(
+fn phase_failure(
+    task: &BuildTaskPayload,
+    phase: CargoSubcommand,
     inputs: stow_types::build_failure::CompilationInputs,
     lockfile: String,
-    status: Option<i32>,
-    stdout: &[u8],
-    stderr: &[u8],
+    output: &std::process::Output,
     cargo_home: &Path,
-) -> stow_types::error::Result<Option<Stop>> {
-    Ok(
-        crate::failure::replay_diagnostics(status, stdout, stderr, cargo_home)?.map(
-            |diagnostics| {
-                Stop::Source(Box::new(crate::failure::FailureCandidate {
-                    observation: stow_types::build_failure::CompilationFailure {
-                        inputs,
-                        diagnostics,
-                    },
-                    lockfile,
-                }))
+) -> stow_types::error::Result<PhaseStop> {
+    let status = output.status.code();
+    if let Some(diagnostics) =
+        crate::failure::replay_diagnostics(status, &output.stdout, &output.stderr, cargo_home)?
+    {
+        return Ok(PhaseStop::Evidence(Stop::Source(Box::new(
+            crate::failure::FailureCandidate {
+                observation: stow_types::build_failure::CompilationFailure {
+                    inputs,
+                    diagnostics,
+                },
+                lockfile,
             },
-        ),
-    )
+        ))));
+    }
+    let error = stow_types::stow_error!(
+        "cargo {} failed for {} {} on {} with status {}",
+        phase.as_str(),
+        task.crate_name,
+        task.version,
+        task.target,
+        output.status
+    );
+    if status == Some(101) && crate::failure::missing_script_metadata(&output.stderr, task) {
+        return Ok(PhaseStop::RegistryLookup(error));
+    }
+    Err(error)
 }
 
 /// How one phase's `cargo` invocation is spelled: whether `--target`
@@ -2117,13 +2153,13 @@ pub async fn phase_sandbox(
     setup: &PhaseSetup<'_>,
     run_dir: &Path,
     msvc: &MsvcToolchain,
-) -> stow_types::error::Result<Sandbox<heel::DenyAll>> {
+) -> stow_types::error::Result<(Sandbox<heel::DenyAll>, CaptureCollector)> {
+    let (collector, capture_command) = CaptureCollector::channel();
     let PhaseSetup {
         workspace,
         wrappers,
         runtime_wrapper,
         capture_wrapper,
-        capture_command,
         target,
         consume_store,
         ..
@@ -2137,7 +2173,7 @@ pub async fn phase_sandbox(
         // records through. The wrapper links `heel::IpcClient` and connects
         // itself, so the router is served directly: no shims, no `heel`
         // binary.
-        .direct_ipc(heel::IpcRouter::new().register((*capture_command).clone()))
+        .direct_ipc(heel::IpcRouter::new().register(capture_command))
         // `cargo`/`rustc` resolve through the host PATH (and through it the
         // rustup proxies under CARGO_HOME/bin).
         .env_passthrough("PATH")
@@ -2178,12 +2214,10 @@ pub async fn phase_sandbox(
         };
         (request, Some((access, reason)))
     });
-    // The working directory is resolved in the same pass, so the writable
-    // grants and it all count as places a link could be planted.
-    let working_dir = (
-        heel::PathRequest::writable(workspace.workspace_root()),
-        None,
-    );
+    // Heel grants writes to its working directory. Restrict those writes
+    // to the output snapshots. Cargo still runs from the wrapper root, but
+    // no phase can rewrite the manifest or lock used for a subsequent fetch.
+    let working_dir = (heel::PathRequest::writable(workspace.capture_dir()), None);
     for (path, grant) in heel::resolve_paths(std::iter::once(working_dir).chain(requests))
         .map_err(|error| stow_types::stow_error!("resolve the phase sandbox paths: {error}"))?
     {
@@ -2198,10 +2232,9 @@ pub async fn phase_sandbox(
     let mut sandbox = Sandbox::with_config(builder.build())
         .await
         .map_err(|error| stow_types::stow_error!("create cargo phase sandbox: {error}"))?;
-    // The working dir is the mirrored workspace stow owns — heel must not
-    // delete it on drop.
+    // The scan still needs the captured outputs after the sandbox drops.
     sandbox.keep_working_dir();
-    Ok(sandbox)
+    Ok((sandbox, collector))
 }
 
 /// The filesystem grant set for one phase — nothing else on the host is
@@ -2265,9 +2298,9 @@ fn sandbox_grants(
             "parent of every phase's CARGO_TARGET_DIR — build scripts and proc macros are compiled here and must execute; kept outside the working dir, which never executes",
         ),
         (
-            workspace.capture_dir().to_path_buf(),
-            Access::WRITE,
-            "output snapshots and output-identity sidecars land here; records do not",
+            workspace.workspace_root().to_path_buf(),
+            Access::READ,
+            "frozen wrapper package and its resolved lockfile",
         ),
     ];
 
@@ -3030,18 +3063,7 @@ async fn stabilize_workspace(
     .await?;
     remove_existing_phase_target_dirs(&stable_root).await?;
     let capture_dir = stable_root.join(".stow-rustc-capture");
-    if capture_dir.exists() {
-        let dir = capture_dir.clone();
-        smol::unblock(move || stow_types::fs::remove_dir_all(&dir))
-            .await
-            .map_err(|error| {
-                stow_types::stow_error!(
-                    "remove existing capture dir {}: {error}",
-                    capture_dir.display()
-                )
-            })?;
-    }
-    create_dir_all(&capture_dir).await?;
+    prepare_capture_dir(&capture_dir).await?;
 
     Ok(BuildWorkspace {
         _tempdir: None,
@@ -3051,6 +3073,22 @@ async fn stabilize_workspace(
         capture_dir,
         bundled_lockfile: workspace.bundled_lockfile,
     })
+}
+
+async fn prepare_capture_dir(capture_dir: &Path) -> stow_types::error::Result<()> {
+    if capture_dir.exists() {
+        let dir = capture_dir.to_owned();
+        smol::unblock(move || stow_types::fs::remove_dir_all(&dir))
+            .await
+            .map_err(|error| {
+                stow_types::stow_error!(
+                    "remove existing capture dir {}: {error}",
+                    capture_dir.display()
+                )
+            })?;
+    }
+    create_dir_all(capture_dir).await?;
+    Ok(())
 }
 
 async fn remove_existing_phase_target_dirs(workspace_root: &Path) -> stow_types::error::Result<()> {
@@ -3566,7 +3604,7 @@ mod tests {
         });
     }
 
-    fn task_with_features(features: &[&str]) -> BuildTaskPayload {
+    pub(super) fn task_with_features(features: &[&str]) -> BuildTaskPayload {
         BuildTaskPayload {
             task_id: "itoa-task".to_owned(),
             attempt: 1,
@@ -4740,7 +4778,7 @@ checksum = "33"
         );
     }
 
-    fn build_archive(
+    pub(super) fn build_archive(
         manifest_path: &str,
         manifest_bytes: &[u8],
         lockfile_path: &str,
@@ -4774,6 +4812,17 @@ checksum = "33"
         extra_env: &[(String, String)],
         cargo_home: &Path,
     ) -> std::process::Output {
+        // As in phase zero, resolve the lock before granting read-only access.
+        if !root.join("Cargo.lock").exists() {
+            let status = async_process::Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(root)
+                .env("CARGO_HOME", cargo_home)
+                .status()
+                .await
+                .expect("prepare probe lockfile");
+            assert!(status.success());
+        }
         let capture_dir = root.join(".stow-rustc-capture");
         std::fs::create_dir_all(&capture_dir).expect("capture dir");
         let tools_dir = TempDir::new().expect("tools dir");
@@ -4795,19 +4844,17 @@ checksum = "33"
             test_runner: tools_dir.path().join(format!("stow-test-runner{exe}")),
         };
         let wrapper = std::env::current_exe().expect("current exe");
-        let (_collector, capture_command) = crate::capture::CaptureCollector::channel();
         let setup = super::PhaseSetup {
             workspace: &workspace,
             cargo_home,
             wrappers: &wrappers,
             runtime_wrapper: &wrapper,
             capture_wrapper: &wrapper,
-            capture_command: &capture_command,
             rustflags: "",
             target,
             consume_store: None,
         };
-        let sandbox = super::phase_sandbox(&setup, target_dir, msvc)
+        let (sandbox, _collector) = super::phase_sandbox(&setup, target_dir, msvc)
             .await
             .expect("phase sandbox");
 
@@ -5580,6 +5627,26 @@ checksum = "33"
         );
     }
 
+    #[cfg(unix)]
+    async fn assert_read_only_wrapper(
+        sandbox: &heel::Sandbox<heel::DenyAll>,
+        workspace: &BuildWorkspace,
+    ) {
+        for file in ["Cargo.lock", "Cargo.toml"] {
+            let path = workspace.workspace_root().join(file);
+            std::fs::write(&path, "original").unwrap();
+            let changed = sandbox
+                .command("sh")
+                .args(["-c", "echo changed > \"$1\"", "sh"])
+                .arg(super::path_arg(&path).unwrap())
+                .output()
+                .await
+                .expect("attempt to replace wrapper inputs");
+            assert!(!changed.status.success());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        }
+    }
+
     /// A process inside the phase sandbox must not be able to read the host
     /// checkout — where the runner's credentials and this source tree live —
     /// nor observe the parent process's environment (`ACTIONS_RUNTIME_TOKEN`
@@ -5641,8 +5708,6 @@ checksum = "33"
                 );
             }
 
-            let (_collector, capture_command) = crate::capture::CaptureCollector::channel();
-
             // The path the probe tries to read is this repository's own
             // manifest — the host checkout a build script must not reach.
             let host_checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -5654,14 +5719,15 @@ checksum = "33"
                 wrappers: &wrappers,
                 runtime_wrapper: &wrapper,
                 capture_wrapper: &wrapper,
-                capture_command: &capture_command,
                 rustflags: "",
                 target: &host,
                 consume_store: None,
             };
-            let sandbox = super::phase_sandbox(&setup, target_dir.path(), &msvc)
+            let (sandbox, _collector) = super::phase_sandbox(&setup, target_dir.path(), &msvc)
                 .await
                 .expect("phase sandbox");
+
+            assert_read_only_wrapper(&sandbox, &workspace).await;
 
             let forbidden = sandbox
                 .command("cat")
