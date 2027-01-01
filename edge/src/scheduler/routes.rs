@@ -2795,19 +2795,35 @@ mod eviction_tests {
 
     #[tokio::test]
     async fn script_migration_retains_the_later_exhausted_run_across_evictions() {
+        check_exhausted_handoff(stow_types::api::SubmissionSource::CacheMiss, true).await;
+    }
+
+    #[tokio::test]
+    async fn untouched_script_requests_share_later_attempts_across_evictions() {
+        use stow_types::api::SubmissionSource;
+        for source in [SubmissionSource::Preheat, SubmissionSource::CacheMiss] {
+            check_exhausted_handoff(source, false).await;
+        }
+    }
+
+    async fn check_exhausted_handoff(source: stow_types::api::SubmissionSource, both_failed: bool) {
         use crate::scheduler::drives::script_pair;
         use stow_types::api::{QueueTaskStatus, SubmissionSource};
         let (db, owner) = seeded().await;
         let graph = owner.loaded().unwrap();
         let (mut tree, request) = script_pair().unwrap();
-        tree.source = SubmissionSource::CacheMiss;
+        tree.source = source;
         let next = request.replacement.as_ref().unwrap();
         let id = next.task_id().unwrap();
-        let replacement = SubmissionTree::from_enqueue_requests(
-            SubmissionSource::HumanRequest,
-            std::slice::from_ref(next),
-        )
-        .unwrap();
+        let destination = if both_failed {
+            SubmissionSource::HumanRequest
+        } else {
+            SubmissionSource::Operations {
+                priority: queue::source_priority(source),
+            }
+        };
+        let replacement =
+            SubmissionTree::from_enqueue_requests(destination, std::slice::from_ref(next)).unwrap();
         let selector = QueueSelector {
             task_ids: tree
                 .nodes
@@ -2824,7 +2840,9 @@ mod eviction_tests {
         commit_trees(graph, &db, &[tree], None, HOST_NOW_MS)
             .await
             .unwrap();
-        exhaust_build(graph, &db, &request.task_id, HOST_NOW_MS).await;
+        if both_failed {
+            exhaust_build(graph, &db, &request.task_id, HOST_NOW_MS).await;
+        }
         commit_trees(graph, &db, &[replacement], None, later)
             .await
             .unwrap();
@@ -2840,7 +2858,12 @@ mod eviction_tests {
                 .unwrap(),
         );
         let new = rows.iter_mut().find(|t| t.task_id == id).unwrap();
-        for row in [&old, &*new] {
+        if !both_failed {
+            assert_eq!(old.status, QueueTaskStatus::Pending);
+            assert_eq!(old.dispatch_attempts, 0);
+            assert!(old.github_run_id.is_none());
+        }
+        for row in std::iter::once(&*new).chain(both_failed.then_some(&old)) {
             assert_eq!(row.status, QueueTaskStatus::Failed);
             assert_eq!(row.attempt, queue::MAX_BUILD_ATTEMPTS + 1);
             assert_eq!(row.dispatch_attempts, queue::MAX_BUILD_ATTEMPTS);
