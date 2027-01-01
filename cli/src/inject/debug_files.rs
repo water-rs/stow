@@ -309,8 +309,17 @@ mod tests {
     }
 
     pub(super) fn compile(out: &Path, units: usize, flags: &[String]) {
+        compile_source(
+            out,
+            units,
+            flags,
+            "pub fn add(value:usize)->usize{ value + 1 }",
+        );
+    }
+
+    pub(super) fn compile_source(out: &Path, units: usize, flags: &[String], source: &str) {
         let src = out.parent().unwrap().join("unpacked.rs");
-        fs::write(&src, "pub fn add(value:usize)->usize{ value + 1 }").unwrap();
+        fs::write(&src, source).unwrap();
         fs::create_dir(out).unwrap();
         assert!(
             Command::new("rustc")
