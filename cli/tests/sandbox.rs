@@ -808,6 +808,15 @@ fn protect_holds_with_the_cache_off() {
 fn protect_is_the_default_level() {
     let (target, _pong) = spawn_pong_listener();
     let env = probe_env(false, &target);
+    // Landlock grants access to siblings of the protected .ssh directory.
+    // Opening this FIFO for reading would wait forever for a writer on musl.
+    #[cfg(target_os = "linux")]
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        env.home.join("idle.pipe"),
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .expect("create an idle FIFO beside the protected directory");
     let output = run_build(&env, &["build"]);
     assert!(!output.status.success());
     let (refused, succeeded) = outcome(&String::from_utf8_lossy(&output.stderr));
