@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.1](https://github.com/water-rs/stow/compare/types/v0.39.0...types/v0.39.1) - 2027-01-01
+
+### Fixed
+
+- *(admin)* refresh the index after partial rebuilds
+- *(scheduler)* shrink queued submissions without changing their content
+
 ## [0.39.0](https://github.com/water-rs/stow/compare/types/v0.38.0...types/v0.39.0) - 2027-01-01
 
 ### Fixed
