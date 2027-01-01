@@ -169,6 +169,8 @@ pub struct PrefetchArtifact {
     pub target: String,
     pub rustc_version: String,
     pub depth: usize,
+    /// Only the graph-selected target superset may widen a feature request.
+    pub superset: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]

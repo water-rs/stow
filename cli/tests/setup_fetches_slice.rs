@@ -601,11 +601,11 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
         crate_types: serde_json::from_str(&unit.crate_types_json).expect("crate types"),
         node_profile: stow_types::node_profile::NodeProfile::Dev,
         profile: serde_json::from_str(&unit.profile_json).expect("profile"),
-        emit: serde_json::from_str(&unit.emit_json).expect("emit"),
+        emit: config.emit.clone(),
         unit_shape: UnitShape {
             side: UnitSide::Target,
             invocation: UnitInvocation::Native,
-            kind: UnitKind::Linked,
+            kind: UnitKind::from_emit(&config.emit),
         },
         min_glibc: None,
     };
@@ -903,11 +903,11 @@ fn setup_fetches_the_host_slice_and_plain_cargo_serves_through_it() {
             crate_types: serde_json::from_str(&oc_unit.crate_types_json).expect("crate types"),
             node_profile: stow_types::node_profile::NodeProfile::Dev,
             profile: serde_json::from_str(&oc_unit.profile_json).expect("profile"),
-            emit: serde_json::from_str(&oc_unit.emit_json).expect("emit"),
+            emit: superset_config.emit.clone(),
             unit_shape: UnitShape {
                 side: UnitSide::Target,
                 invocation: UnitInvocation::Native,
-                kind: UnitKind::Linked,
+                kind: UnitKind::from_emit(&superset_config.emit),
             },
             min_glibc: None,
         };

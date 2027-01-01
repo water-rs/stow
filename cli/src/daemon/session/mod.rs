@@ -1242,14 +1242,7 @@ fn seeded_analysis(seed: &Seed) -> Arc<std::sync::OnceLock<AnalysisFacts>> {
             .set(AnalysisFacts {
                 semantic_fallback_enabled: seed.semantic_fallback_enabled,
                 unit_nodes: seed.unit_nodes.clone(),
-                prefetch_candidates: seed.prefetch_artifacts.as_deref().map_or_else(
-                    std::collections::BTreeMap::new,
-                    |artifacts| {
-                        crate::prefetch_candidate_c_metadatas(artifacts.iter().map(|artifact| {
-                            (artifact.crate_name.clone(), artifact.c_metadata.clone())
-                        }))
-                    },
-                ),
+                prefetch_candidates: crate::prefetch_candidates(seed.prefetch_artifacts.as_deref().unwrap_or_default()),
             })
             .expect("a new cell is written once; this is its only writer when the analysis is not deferred");
     }
