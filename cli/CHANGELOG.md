@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1](https://github.com/water-rs/stow/compare/stow-cli/v0.33.0...stow-cli/v0.33.1) - 2027-01-01
+
+### Fixed
+
+- *(cli)* keep header readers busy behind a slow input
+- *(cli)* overlap independent reads in cold Linux header scans
+- *(cli)* bound cold lookups ahead of sandbox startup
+- *(cli)* bind Linux build script keys to header and pkg-config contents
+
+### Other
+
+- Merge pull request #2615 from water-rs/fix/origins-2613
+- Merge pull request #2618 from water-rs/fix/cold-2617
+- Merge pull request #2612 from water-rs/fix/header-content-2609
+
 ## [0.33.0](https://github.com/water-rs/stow/compare/stow-cli/v0.32.0...stow-cli/v0.33.0) - 2027-01-01
 
 ### Fixed

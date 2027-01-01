@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.1](https://github.com/water-rs/stow/compare/v0.38.0...v0.38.1) - 2027-01-01
+
+### Fixed
+
+- *(build)* fetch locked inputs for nested Cargo metadata
+- *(build)* retry interrupted sparse index reads during lock resolution
+
+### Other
+
+- Merge pull request #2621 from water-rs/fix/nested-2620
+
 ## [0.38.0](https://github.com/water-rs/stow/compare/v0.37.1...v0.38.0) - 2027-01-01
 
 ### Fixed
