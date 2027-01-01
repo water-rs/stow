@@ -180,7 +180,7 @@ pub struct TaskOutputs {
 
 // Keep pre-compilation facts in their own table. A reader that only
 // understands file evidence must still be able to decode unrelated rows.
-// The two tables share one namespace everywhere else, including pruning.
+// All tables share one namespace everywhere else, including pruning.
 mod evidence_tables {
     use crate::eligibility::{GeneratedConflict, Observation};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -193,42 +193,66 @@ mod evidence_tables {
         local_builds: BTreeMap<K, V>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         linked_outputs: BTreeMap<K, V>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        dependency_inputs: BTreeMap<K, V>,
     }
 
-    const fn linked(proof: &GeneratedConflict) -> bool {
-        matches!(proof.observation, Observation::LinkedOutputs { .. })
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Evidence {
+        Files,
+        Linked,
+        Dependency,
+    }
+
+    impl Evidence {
+        const fn of(proof: &GeneratedConflict) -> Self {
+            match proof.observation {
+                Observation::LinkedOutputs { .. } => Self::Linked,
+                Observation::Dependency { .. } => Self::Dependency,
+                _ => Self::Files,
+            }
+        }
     }
 
     pub(super) fn serialize<S: Serializer>(
         proofs: &BTreeMap<String, GeneratedConflict>,
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        let (linked_outputs, local_builds) = proofs.iter().partition(|(_, proof)| linked(proof));
-        Tables {
-            local_builds,
-            linked_outputs,
+        let mut tables = Tables {
+            local_builds: BTreeMap::new(),
+            linked_outputs: BTreeMap::new(),
+            dependency_inputs: BTreeMap::new(),
+        };
+        for (id, proof) in proofs {
+            let table = match Evidence::of(proof) {
+                Evidence::Files => &mut tables.local_builds,
+                Evidence::Linked => &mut tables.linked_outputs,
+                Evidence::Dependency => &mut tables.dependency_inputs,
+            };
+            table.insert(id, proof);
         }
-        .serialize(s)
+        tables.serialize(s)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<BTreeMap<String, GeneratedConflict>, D::Error> {
-        let Tables {
-            mut local_builds,
-            linked_outputs,
-        } = Tables::<String, GeneratedConflict>::deserialize(d)?;
-        if local_builds.values().any(linked) {
-            return Err(serde::de::Error::custom("linked outputs in file evidence"));
-        }
-        for (id, proof) in linked_outputs {
-            if !linked(&proof) || local_builds.insert(id, proof).is_some() {
-                return Err(serde::de::Error::custom(
-                    "invalid or duplicate linked outputs",
-                ));
+        let tables = Tables::<String, GeneratedConflict>::deserialize(d)?;
+        let mut proofs = BTreeMap::new();
+        for (expected, table) in [
+            (Evidence::Files, tables.local_builds),
+            (Evidence::Linked, tables.linked_outputs),
+            (Evidence::Dependency, tables.dependency_inputs),
+        ] {
+            for (id, proof) in table {
+                if Evidence::of(&proof) != expected || proofs.insert(id, proof).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "misplaced or duplicate local evidence",
+                    ));
+                }
             }
         }
-        Ok(local_builds)
+        Ok(proofs)
     }
 }
 

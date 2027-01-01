@@ -788,7 +788,11 @@ pub fn required_unit_shapes(
         .collect()
 }
 
-fn parsed_artifact_kind(parsed: &ParsedRustcArgs) -> crate::error::Result<ArtifactKind> {
+/// The artifact kind used to compute this invocation's public key.
+///
+/// # Errors
+/// Rejects unknown crate types or invocations without a restorable output.
+pub fn parsed_artifact_kind(parsed: &ParsedRustcArgs) -> crate::error::Result<ArtifactKind> {
     let crate_types = parsed_crate_types(parsed)?;
     if parsed.is_build_script() {
         return Ok(ArtifactKind::BuildScript);

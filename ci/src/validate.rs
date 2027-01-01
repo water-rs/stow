@@ -37,7 +37,7 @@ impl<'a> Witness<'a> {
         }
     }
 
-    fn identity(self) -> String {
+    pub fn identity(self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         match self {
@@ -1285,7 +1285,7 @@ impl<'a> ClaimIndex<'a> {
 /// target)` the claim carries. A claim the index does not vouch for is a
 /// dropped compile pretending to be a cache hit, and fails the same way a
 /// missing build artifact does.
-fn validate_consumed_claims<'a>(
+pub fn validate_consumed_claims<'a>(
     task: &BuildTaskPayload,
     closure: &DependencyClosure,
     consumed: &[ConsumedArtifact],

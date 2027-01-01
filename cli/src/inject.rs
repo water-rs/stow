@@ -1307,7 +1307,7 @@ pub mod tests {
     /// `ParsedRustcArgs` fixture for the semantic-bundle test: an `itoa` lib
     /// unit whose `-C metadata` (`expected`) deliberately differs from the
     /// bundle's `c_metadata` (`0123abcd`) — the mismatch under test.
-    fn semantic_test_parsed_args(out_dir: &Path) -> ParsedRustcArgs {
+    pub fn semantic_test_parsed_args(out_dir: &Path) -> ParsedRustcArgs {
         ParsedRustcArgs {
             crate_name: "itoa".to_owned(),
             crate_types: vec!["lib".to_owned()],
@@ -1363,7 +1363,7 @@ pub mod tests {
     /// Cache entry fixture: a remote `itoa` artifact whose only output is
     /// `bundle_file`, staged under `cache_dir` with a lease lock in
     /// `temp_dir`.
-    fn semantic_test_bundle(
+    pub fn semantic_test_bundle(
         cache_dir: PathBuf,
         temp_dir: &Path,
         bundle_file: &str,

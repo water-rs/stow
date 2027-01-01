@@ -590,8 +590,25 @@ async fn serve_consumed_artifact(
         ));
     }
 
-    stow_cli::build_consume::serve_bundle_outputs(original_parsed, &bundle, effective_target)
+    if let Err(difference) =
+        stow_cli::build_consume::serve_bundle_outputs(original_parsed, &bundle, effective_target)
+            .await?
+    {
+        let conflict = crate::dependency::Capture::freeze(
+            original_parsed,
+            rewritten_parsed,
+            stable_identity,
+            effective_target,
+            difference,
+            capture_dir,
+        )
         .await?;
+        send_message(Message::Conflict(Box::new(conflict))).await?;
+        return Err(stow_types::stow_error!(
+            "unshareable dependency {}: generated input differs",
+            original_parsed.crate_name
+        ));
+    }
     #[cfg(feature = "mock-compile")]
     if crate::mock_compile::enabled() {
         crate::mock_compile::materialize_build_script_run_alias(original_parsed, effective_target)?;
@@ -722,6 +739,22 @@ fn is_generated_wrapper_unit(
 /// exits. `heel::IpcClient` is blocking by design (it serves short-lived shim
 /// processes), so the call runs on the blocking pool.
 async fn send_capture_record(record: CapturedRustcArtifact) -> stow_types::error::Result<()> {
+    send_message(record.into()).await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum Message {
+    Artifact(Box<CapturedRustcArtifact>),
+    Conflict(Box<crate::dependency::Capture>),
+}
+
+impl From<CapturedRustcArtifact> for Message {
+    fn from(record: CapturedRustcArtifact) -> Self {
+        Self::Artifact(Box::new(record))
+    }
+}
+
+async fn send_message(record: Message) -> stow_types::error::Result<()> {
     let endpoint = std::env::var_os(STOW_BUILD_CAPTURE_IPC_ENV)
         .map(PathBuf::from)
         .ok_or_else(|| {
@@ -1816,7 +1849,8 @@ impl CaptureIdentity {
 /// wrapper spoke on the channel, which is fatal to the whole build stage —
 /// never silently ignored.
 pub struct CaptureCollector {
-    receiver: smol::channel::Receiver<CapturedRustcArtifact>,
+    receiver: smol::channel::Receiver<Message>,
+    conflicts: Vec<crate::dependency::Capture>,
     records: std::collections::BTreeMap<CaptureIdentity, CapturedRustcArtifact>,
 }
 
@@ -1828,6 +1862,7 @@ impl CaptureCollector {
         (
             Self {
                 receiver,
+                conflicts: Vec::new(),
                 records: std::collections::BTreeMap::new(),
             },
             StowCaptureCommand { sender },
@@ -1849,7 +1884,13 @@ impl CaptureCollector {
         invocation: stow_types::public_cache::UnitInvocation,
     ) -> stow_types::error::Result<()> {
         while let Ok(record) = self.receiver.try_recv() {
-            let mut record = record;
+            let mut record = match record {
+                Message::Artifact(record) => *record,
+                Message::Conflict(capture) => {
+                    self.conflicts.push(*capture);
+                    continue;
+                }
+            };
             record.invocation = Some(invocation);
             let identity = CaptureIdentity::of(&record);
             if let Some(existing) = self.records.insert(identity, record.clone()) {
@@ -1866,6 +1907,10 @@ impl CaptureCollector {
         Ok(())
     }
 
+    pub fn take_conflicts(&mut self) -> Vec<crate::dependency::Capture> {
+        std::mem::take(&mut self.conflicts)
+    }
+
     /// All collected records, in the deterministic order the file-based
     /// capture used to produce.
     ///
@@ -1873,12 +1918,9 @@ impl CaptureCollector {
     /// point arrived after the last phase's drain — an IPC delivery outside
     /// the window the collector accounts for — so it is fatal, never dropped.
     pub fn into_records(self) -> stow_types::error::Result<Vec<CapturedRustcArtifact>> {
-        if let Ok(record) = self.receiver.try_recv() {
+        if !self.conflicts.is_empty() || self.receiver.try_recv().is_ok() {
             return Err(stow_types::stow_error!(
-                "capture collector received a record for {} {} (c_metadata {}) after the final phase drained",
-                record.crate_name,
-                record.crate_version.as_deref().unwrap_or("<unknown>"),
-                record.c_metadata
+                "capture collector received an unhandled record after the final phase drained"
             ));
         }
         let mut records = self.records.into_values().collect::<Vec<_>>();
@@ -1898,7 +1940,7 @@ impl CaptureCollector {
 /// every clone feeds the same collector channel.
 #[derive(Clone)]
 pub struct StowCaptureCommand {
-    sender: smol::channel::Sender<CapturedRustcArtifact>,
+    sender: smol::channel::Sender<Message>,
 }
 
 impl heel::IpcCommand for StowCaptureCommand {
@@ -1906,23 +1948,21 @@ impl heel::IpcCommand for StowCaptureCommand {
         STOW_CAPTURE_COMMAND.into()
     }
 
-    type Args = CapturedRustcArtifact;
+    type Args = Message;
     type Response = ();
 
     fn handle(
         &self,
-        record: CapturedRustcArtifact,
+        record: Message,
         // A record names its own paths; the caller's working directory
         // plays no part in it.
         _context: heel::IpcContext,
     ) -> impl std::future::Future<Output = Result<(), heel::IpcError>> + Send {
-        std::future::ready(self.sender.try_send(record).map_err(|error| {
-            let record = error.into_inner();
-            heel::IpcError::remote(format!(
-                "capture collector is closed; cannot record {} {}",
-                record.crate_name, record.c_metadata
-            ))
-        }))
+        std::future::ready(
+            self.sender
+                .try_send(record)
+                .map_err(|_| heel::IpcError::remote("capture collector is closed".to_owned())),
+        )
     }
 }
 
@@ -2977,13 +3017,13 @@ pub mod tests {
         smol::block_on(async {
             use heel::IpcCommand;
             command
-                .handle(record.clone(), context())
+                .handle(record.clone().into(), context())
                 .await
                 .expect("first record");
             // A forged second record under the same identity: accepted into
             // the channel like any caller, then fatal at drain.
             command
-                .handle(record, context())
+                .handle(record.into(), context())
                 .await
                 .expect("second record");
         });
@@ -3006,11 +3046,11 @@ pub mod tests {
         smol::block_on(async {
             use heel::IpcCommand;
             command
-                .handle(check, context())
+                .handle(check.into(), context())
                 .await
                 .expect("check record");
             command
-                .handle(build, context())
+                .handle(build.into(), context())
                 .await
                 .expect("build record");
         });
@@ -3028,7 +3068,7 @@ pub mod tests {
             use heel::IpcCommand;
             command
                 .handle(
-                    sample_record("0e63365407e7f07c", PathBuf::from("/tmp/target-check")),
+                    sample_record("0e63365407e7f07c", PathBuf::from("/tmp/target-check")).into(),
                     context(),
                 )
                 .await
@@ -3070,18 +3110,24 @@ pub mod tests {
             record
                 .native_archives
                 .insert("libinput.a".into(), working.path().join("libinput.a"));
-            let sent = record.clone();
+            let sent = super::Message::from(record.clone());
+            let conflict = crate::dependency::tests::capture();
+            let refused = super::Message::Conflict(Box::new(conflict.clone()));
             smol::unblock(move || {
                 let mut client = heel::IpcClient::connect(&endpoint).expect("connect");
                 client
                     .call::<_, ()>(super::STOW_CAPTURE_COMMAND, &sent)
                     .expect("call");
+                client
+                    .call::<_, ()>(super::STOW_CAPTURE_COMMAND, &refused)
+                    .expect("refused dependency");
             })
             .await;
 
             collector
                 .drain("check", stow_types::public_cache::UnitInvocation::Native)
                 .expect("drain");
+            assert_eq!(collector.take_conflicts(), vec![conflict]);
             // The collector stamps each drained record with the
             // invocation spelling it drained under — the sandbox payload
             // never claims its own.

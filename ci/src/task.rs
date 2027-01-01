@@ -1181,10 +1181,15 @@ impl CompilationMode for CleanCompilation<'_> {
     }
 }
 
+#[derive(Debug)]
+pub enum Stop {
+    Source(Box<crate::failure::FailureCandidate>),
+    Dependency(Box<crate::dependency::Witness>),
+}
+
 pub async fn build(
     task: &BuildTaskPayload,
-) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, crate::failure::FailureCandidate>>
-{
+) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, Stop>> {
     compile_task(task, &CachedCompilation).await
 }
 
@@ -1209,7 +1214,10 @@ pub async fn verify_source_failure(
     .await?;
     candidate
         .observation
-        .verify_replay(replay.as_ref().err().map(|failure| &failure.observation))
+        .verify_replay(match &replay {
+            Err(Stop::Source(failure)) => Some(&failure.observation),
+            _ => None,
+        })
         .ok_or_else(|| {
             stow_types::stow_error!("cache-free replay did not reproduce the source failure")
         })
@@ -1222,8 +1230,7 @@ async fn capture_phases(
     run_dir: &Path,
     unit_graphs: &[PhaseUnitGraph],
     mut collector: CaptureCollector,
-) -> stow_types::error::Result<Result<Vec<CapturedRustcArtifact>, crate::failure::FailureCandidate>>
-{
+) -> stow_types::error::Result<Result<Vec<CapturedRustcArtifact>, Stop>> {
     let mut verification = Vec::new();
     for graph in unit_graphs {
         let target_dir = graph.target_dir(run_dir);
@@ -1262,12 +1269,11 @@ async fn capture_phases(
 async fn compile_task(
     task: &BuildTaskPayload,
     mode: &impl CompilationMode,
-) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, crate::failure::FailureCandidate>>
-{
+) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, Stop>> {
     // Resolve and verify the run toolchain once per task — a name whose
     // rustc reports a different release than the pinned `rustc_version`
     // is refused here, before any phase runs cargo.
-    verified_run_toolchain(task).await?;
+    let compiler = probe_run_toolchain(task).await?;
     let cargo_home = cargo_home()?;
     let workspace = mode.workspace(task, &cargo_home).await?;
 
@@ -1318,7 +1324,11 @@ async fn compile_task(
         capture_command: &capture_command,
         rustflags: &rustflags,
         target: task.target.as_str(),
-        consume_store: store_dir.as_ref().map(TempDir::path),
+        consume_store: store_dir.as_ref().map(|store| PhaseStore {
+            dir: store.path(),
+            artifacts: &staged,
+            compiler: &compiler.full_version,
+        }),
     };
     // One sandbox carries every phase and invocation. On Windows building
     // it means a recursive ACL pass over every granted tree — the registry
@@ -1603,6 +1613,13 @@ pub async fn fetch_workspace_dependencies(
     Ok(())
 }
 
+/// The read-only directory and its authenticated contents travel together.
+pub struct PhaseStore<'a> {
+    dir: &'a Path,
+    artifacts: &'a consume::StagedBundles,
+    compiler: &'a str,
+}
+
 /// The per-run state every sandboxed phase shares.
 pub struct PhaseSetup<'a> {
     pub workspace: &'a BuildWorkspace,
@@ -1620,7 +1637,38 @@ pub struct PhaseSetup<'a> {
     pub target: &'a str,
     /// The prefetch-staged verified bundle store, when consumption staged
     /// anything: granted read-only to every phase.
-    pub consume_store: Option<&'a Path>,
+    pub consume_store: Option<PhaseStore<'a>>,
+}
+
+impl PhaseSetup<'_> {
+    async fn dependency_stop(
+        &self,
+        conflicts: Vec<crate::dependency::Capture>,
+        status: Option<i32>,
+        inputs: stow_types::build_failure::CompilationInputs,
+        invocation: stow_types::public_cache::UnitInvocation,
+    ) -> stow_types::error::Result<Stop> {
+        // Cargo reports a compilation failure with exit status 101.
+        if status != Some(101) {
+            return Err(stow_types::stow_error!(
+                "dependency conflict without a failed Cargo compilation"
+            ));
+        }
+        let store = self
+            .consume_store
+            .as_ref()
+            .ok_or_else(|| stow_types::stow_error!("conflict outside a cached build"))?;
+        let witness = crate::dependency::Witness::bind(
+            conflicts,
+            inputs,
+            store.compiler,
+            invocation,
+            store.artifacts,
+            self.workspace.capture_dir(),
+        )
+        .await?;
+        Ok(Stop::Dependency(Box::new(witness)))
+    }
 }
 
 /// The shared resources one sandboxed phase run draws on — the phase
@@ -1635,11 +1683,44 @@ pub struct PhaseRun<'a> {
     pub msvc: &'a MsvcToolchain,
 }
 
-async fn read_phase_inputs(setup: &PhaseSetup<'_>) -> std::io::Result<(String, Vec<u8>)> {
-    tokio::try_join!(
-        async_fs::read_to_string(setup.workspace.workspace_root().join("Cargo.lock")),
-        async_fs::read(setup.workspace.manifest_path()),
-    )
+struct PhaseFiles<'a> {
+    root: &'a Path,
+    lockfile: String,
+    manifest: Vec<u8>,
+}
+
+impl<'a> PhaseFiles<'a> {
+    async fn read(workspace: &'a BuildWorkspace) -> std::io::Result<Self> {
+        let root = workspace.workspace_root();
+        let (lockfile, manifest) = tokio::try_join!(
+            async_fs::read_to_string(root.join("Cargo.lock")),
+            async_fs::read(workspace.manifest_path()),
+        )?;
+        Ok(Self {
+            root,
+            lockfile,
+            manifest,
+        })
+    }
+
+    fn inputs(
+        &self,
+        task: &BuildTaskPayload,
+        args: &[String],
+        rustflags: &str,
+    ) -> stow_types::build_failure::CompilationInputs {
+        let root = self.root.to_string_lossy();
+        stow_types::build_failure::CompilationInputs {
+            rustflags: rustflags.to_owned(),
+            task: task.clone(),
+            lock_sha256: hex::encode(sha2::Sha256::digest(self.lockfile.as_bytes())),
+            manifest_sha256: hex::encode(sha2::Sha256::digest(&self.manifest)),
+            cargo_args: args
+                .iter()
+                .map(|arg| arg.replace(root.as_ref(), "<workspace>"))
+                .collect(),
+        }
+    }
 }
 
 /// Run one cargo phase inside the build's sandbox, then absorb the capture
@@ -1654,7 +1735,7 @@ pub async fn run_sandboxed_phase(
     invocation: CargoInvocation,
     target_dir: &Path,
     collector: &mut CaptureCollector,
-) -> stow_types::error::Result<Option<crate::failure::FailureCandidate>> {
+) -> stow_types::error::Result<Option<Stop>> {
     run_phase(
         run,
         task,
@@ -1667,33 +1748,47 @@ pub async fn run_sandboxed_phase(
     .await
 }
 
-fn compilation_inputs(
-    setup: &PhaseSetup<'_>,
+fn compilation_args(
+    workspace: &BuildWorkspace,
     task: &BuildTaskPayload,
-    args: &[String],
-    lockfile: &str,
-    manifest: &[u8],
-    rustflags: &str,
-) -> stow_types::build_failure::CompilationInputs {
-    stow_types::build_failure::CompilationInputs {
-        rustflags: rustflags.to_owned(),
-        task: task.clone(),
-        lock_sha256: hex::encode(sha2::Sha256::digest(lockfile.as_bytes())),
-        manifest_sha256: hex::encode(sha2::Sha256::digest(manifest)),
-        cargo_args: args
-            .iter()
-            .map(|arg| {
-                arg.replace(
-                    &setup
-                        .workspace
-                        .workspace_root()
-                        .to_string_lossy()
-                        .to_string(),
-                    "<workspace>",
-                )
-            })
-            .collect(),
+    phase: CargoSubcommand,
+    invocation: CargoInvocation,
+    passes_target: bool,
+) -> stow_types::error::Result<Vec<String>> {
+    let mut args = cargo_phase_args(workspace, task, phase, invocation, passes_target)?;
+    args.push("--message-format=json".to_owned());
+    Ok(args)
+}
+
+/// A matching pair of captures must also describe a phase planned in
+/// the publisher's pristine workspace. Never execute Cargo with claimed args.
+pub async fn verify_phase_inputs(
+    task: &BuildTaskPayload,
+    workspace: &BuildWorkspace,
+    graphs: &[PhaseUnitGraph],
+    inputs: &stow_types::build_failure::CompilationInputs,
+    invocation: stow_types::public_cache::UnitInvocation,
+) -> stow_types::error::Result<()> {
+    let files = PhaseFiles::read(workspace).await?;
+    let flags = phase_rustflags(
+        &stow_types::wrapper::task_rustflags(task),
+        task.target.as_str(),
+    );
+    for graph in graphs {
+        let explicit = graph.target.is_some();
+        if graph.phase == CargoSubcommand::Test
+            || explicit != (invocation == stow_types::public_cache::UnitInvocation::Target)
+        {
+            continue;
+        }
+        let args = compilation_args(workspace, task, graph.phase, graph.invocation, explicit)?;
+        if &files.inputs(task, &args, &flags) == inputs {
+            return Ok(());
+        }
     }
+    Err(stow_types::stow_error!(
+        "dependency evidence disagrees with the resolved Cargo phase"
+    ))
 }
 
 async fn run_phase(
@@ -1704,15 +1799,14 @@ async fn run_phase(
     target_dir: &Path,
     collector: &mut CaptureCollector,
     mode: &impl CompilationMode,
-) -> stow_types::error::Result<Option<crate::failure::FailureCandidate>> {
+) -> stow_types::error::Result<Option<Stop>> {
     let setup = run.setup;
     create_dir_all(target_dir).await?;
     let passes_target = invocation_passes_target(task, invocation).await?;
-    let mut args = cargo_phase_args(setup.workspace, task, phase, invocation, passes_target)?;
-    args.push("--message-format=json".to_owned());
-    let (lockfile, manifest) = read_phase_inputs(setup).await?;
+    let args = compilation_args(setup.workspace, task, phase, invocation, passes_target)?;
+    let files = PhaseFiles::read(setup.workspace).await?;
     let rustflags = phase_rustflags(setup.rustflags, task.target.as_str());
-    let inputs = compilation_inputs(setup, task, &args, &lockfile, &manifest, &rustflags);
+    let inputs = files.inputs(task, &args, &rustflags);
 
     // Cargo exposes its flags to build scripts as CARGO_ENCODED_RUSTFLAGS.
     // A script can emit them verbatim in rustc-env (av-scenechange does).
@@ -1745,8 +1839,8 @@ async fn run_phase(
         .env("CARGO_HOME", path_arg(run.setup.cargo_home)?)
         .env("RUSTUP_HOME", path_arg(&rustup_home()?)?)
         .current_dir(setup.workspace.workspace_root());
-    if let Some(store_dir) = setup.consume_store {
-        command = command.env(STOW_BUILD_CONSUME_STORE_ENV, path_arg(store_dir)?);
+    if let Some(store) = &setup.consume_store {
+        command = command.env(STOW_BUILD_CONSUME_STORE_ENV, path_arg(store.dir)?);
     }
     // PATH included: the MSVC bin directories come first in it, which is
     // what puts the real linker ahead of whatever else on the runner is
@@ -1782,20 +1876,24 @@ async fn run_phase(
     };
     collector.drain(phase.as_str(), unit_invocation)?;
 
+    let conflicts = collector.take_conflicts();
+    if !conflicts.is_empty() {
+        return setup
+            .dependency_stop(conflicts, output.status.code(), inputs, unit_invocation)
+            .await
+            .map(Some);
+    }
+
     if !output.status.success() {
-        if let Some(diagnostics) = crate::failure::replay_diagnostics(
+        if let Some(stop) = source_stop(
+            inputs,
+            files.lockfile,
             output.status.code(),
             &output.stdout,
             &output.stderr,
             setup.cargo_home,
         )? {
-            return Ok(Some(crate::failure::FailureCandidate {
-                observation: stow_types::build_failure::CompilationFailure {
-                    inputs,
-                    diagnostics,
-                },
-                lockfile,
-            }));
+            return Ok(Some(stop));
         }
         return Err(stow_types::stow_error!(
             "cargo {} failed for {} {} on {} with status {}",
@@ -1817,6 +1915,29 @@ async fn run_phase(
         "cargo phase completed"
     );
     Ok(None)
+}
+
+fn source_stop(
+    inputs: stow_types::build_failure::CompilationInputs,
+    lockfile: String,
+    status: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    cargo_home: &Path,
+) -> stow_types::error::Result<Option<Stop>> {
+    Ok(
+        crate::failure::replay_diagnostics(status, stdout, stderr, cargo_home)?.map(
+            |diagnostics| {
+                Stop::Source(Box::new(crate::failure::FailureCandidate {
+                    observation: stow_types::build_failure::CompilationFailure {
+                        inputs,
+                        diagnostics,
+                    },
+                    lockfile,
+                }))
+            },
+        ),
+    )
 }
 
 /// How one phase's `cargo` invocation is spelled: whether `--target`
@@ -2045,7 +2166,7 @@ pub async fn phase_sandbox(
         runtime_wrapper,
         capture_wrapper,
         msvc,
-        *consume_store,
+        consume_store.as_ref().map(|store| store.dir),
         target,
     )?
     .into_iter()
@@ -3469,6 +3590,68 @@ mod tests {
             },
             profile: stow_types::node_profile::NodeProfile::Dev,
         }
+    }
+
+    #[test]
+    fn dependency_evidence_must_match_a_freshly_resolved_phase() {
+        use stow_types::public_cache::UnitInvocation;
+        let task = task_with_features(&[]);
+        let builder = TempDir::new().unwrap();
+        let publisher = TempDir::new().unwrap();
+        let workspace = |dir: &TempDir| {
+            let root = dir.path();
+            let (path, _) = smol::block_on(super::write_wrapper_package(
+                &task,
+                root,
+                &"ab".repeat(32),
+                None,
+            ))
+            .unwrap();
+            super::resolution_build_workspace(path, root.to_owned())
+        };
+        let source = workspace(&builder);
+        let resolved = workspace(&publisher);
+        let graph = super::PhaseUnitGraph {
+            phase: CargoSubcommand::Check,
+            invocation: CargoInvocation::Native,
+            target: None,
+            units: std::sync::Arc::default(),
+            metadata_replay: false,
+            shared_host_library: false,
+        };
+        let files = smol::block_on(super::PhaseFiles::read(&source)).unwrap();
+        let args =
+            super::compilation_args(&source, &task, graph.phase, graph.invocation, false).unwrap();
+        let inputs = files.inputs(&task, &args, "");
+        let verify = |claim, spelling| {
+            smol::block_on(super::verify_phase_inputs(
+                &task,
+                &resolved,
+                std::slice::from_ref(&graph),
+                claim,
+                spelling,
+            ))
+        };
+        verify(&inputs, UnitInvocation::Native).unwrap();
+        assert!(verify(&inputs, UnitInvocation::Target).is_err());
+        let mut changed = inputs.clone();
+        changed.cargo_args[0] = "build".to_owned();
+        assert!(verify(&changed, UnitInvocation::Native).is_err());
+        let mut flags = inputs.clone();
+        flags.rustflags = "-Copt-level=2".to_owned();
+        assert!(verify(&flags, UnitInvocation::Native).is_err());
+        let mut other = inputs.clone();
+        other.task.attempt += 1;
+        assert!(verify(&other, UnitInvocation::Native).is_err());
+        std::fs::write(resolved.manifest_path(), b"changed manifest").unwrap();
+        assert!(verify(&inputs, UnitInvocation::Native).is_err());
+        std::fs::write(resolved.manifest_path(), files.manifest).unwrap();
+        std::fs::write(
+            resolved.workspace_root().join("Cargo.lock"),
+            b"changed lock",
+        )
+        .unwrap();
+        assert!(verify(&inputs, UnitInvocation::Native).is_err());
     }
 
     /// stow#817: a task with published dependencies that cannot read its

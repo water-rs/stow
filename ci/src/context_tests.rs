@@ -785,7 +785,7 @@ async fn check_excluded_outputs(
     let proof = expected.clone().verify(dir.path()).await.unwrap();
     assert!(
         proof
-            .applies(&task.task_id, |_| panic!("no compiled inputs"))
+            .applies(&task.task_id, |_, _| panic!("no compiled inputs"))
             .unwrap()
     );
     assert!(proof.compile_keys().is_empty() && proof.file_sha256().is_empty());

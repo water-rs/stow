@@ -1258,7 +1258,7 @@ mod tests {
             .output_evidence(&task, version, &[])
             .unwrap()
             .unwrap();
-        assert!(proof.applies(&task.task_id, |_| true).unwrap());
+        assert!(proof.applies(&task.task_id, |_, _| true).unwrap());
         assert_eq!(
             proof.compile_keys(),
             [plan[0].compile_key.clone(), plan[0].compile_key.clone()]
@@ -1372,7 +1372,7 @@ mod tests {
             .output_evidence(&task, version, &[])
             .unwrap()
             .unwrap();
-        assert!(proof.applies(&task.task_id, |_| true).unwrap());
+        assert!(proof.applies(&task.task_id, |_, _| true).unwrap());
         assert_eq!(
             proof.compile_keys(),
             std::slice::from_ref(&plan[0].compile_key)
@@ -1435,7 +1435,7 @@ mod tests {
         assert_eq!(proof.compile_keys(), &[plan[0].compile_key.clone()]);
         assert_eq!(proof.file_sha256(), &[hex::encode(Sha256::digest(bytes))]);
         assert!(!serde_json::to_string(&proof).unwrap().contains("/tmp/"));
-        assert!(proof.applies(&task.task_id, |_| true).unwrap());
+        assert!(proof.applies(&task.task_id, |_, _| true).unwrap());
         task.host_side = true;
         assert!(output.output_evidence(&task, TEST_RUSTC_FULL, &[]).is_err());
         std::fs::write(&output.plan[0].outputs[0].path, b"changed").unwrap();
