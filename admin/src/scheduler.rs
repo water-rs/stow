@@ -30,6 +30,18 @@ pub struct SchedulerArgs {
 
 #[derive(Subcommand)]
 pub enum SchedulerCommand {
+    /// Measure or recompress a bounded range of queued submissions.
+    RepackBacklog {
+        /// Last complete sequence from the preceding report.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        /// Maximum number of scheduler pages in this operation.
+        #[arg(long)]
+        pages: std::num::NonZeroUsize,
+        /// Store smaller frames after verifying a lossless round trip.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Install or retire the exact key list for the signed input rebuild.
     RebuildMembership {
         /// SHA-256 digest of the immutable members.txt release asset.
@@ -96,6 +108,9 @@ pub async fn run(
     output: Output,
 ) -> stow_types::error::Result<()> {
     match args.command {
+        SchedulerCommand::RepackBacklog { after, pages, yes } => {
+            repack(edge, after, pages, yes, output).await
+        }
         SchedulerCommand::RebuildMembership {
             digest,
             remove,
@@ -116,6 +131,74 @@ pub async fn run(
             crate::demand_feed::run(edge, crate::demand_feed::DemandFeedArgs { hour }, output).await
         }
     }
+}
+
+async fn repack(
+    edge: &Edge,
+    after: i64,
+    pages: std::num::NonZeroUsize,
+    apply: bool,
+    output: Output,
+) -> stow_types::error::Result<()> {
+    use stow_types::api::{BacklogRepack, BacklogSpace};
+    let mut page = BacklogRepack { after, apply };
+    let mut reports = Vec::new();
+    // Each request starts at the boundary verified by the previous one.
+    for _ in 0..pages.get() {
+        let row: BacklogSpace = edge
+            .post_json("/api/v1/admin/scheduler/repack-backlog", &page)
+            .await?;
+        if row
+            .after
+            .checked_sub(page.after)
+            .and_then(|span| u64::try_from(span).ok())
+            .is_none_or(|span| span < row.checked)
+            || (row.checked == 0 && (!row.done || row.after != page.after))
+            || (row.checked == 0) != (row.packed == 0)
+            || row.smaller > row.checked
+            || row.packed > row.original
+            || row.original - row.packed < row.smaller
+            || (row.smaller == 0) != (row.packed == row.original)
+        {
+            return Err(stow_types::stow_error!(
+                "invalid backlog report after {}",
+                page.after
+            ));
+        }
+        tracing::info!(
+            apply,
+            after = row.after,
+            checked = row.checked,
+            smaller = row.smaller,
+            "verified backlog page"
+        );
+        page.after = row.after;
+        reports.push(row);
+        if row.done {
+            break;
+        }
+    }
+    render::emit(output, &reports, |rows| {
+        let mut table = render::Table::new(&[
+            "after",
+            "done",
+            "checked",
+            "smaller",
+            "saved bytes",
+            "database bytes",
+        ]);
+        for row in rows {
+            table.push([
+                row.after.to_string(),
+                row.done.to_string(),
+                row.checked.to_string(),
+                row.smaller.to_string(),
+                (row.original - row.packed).to_string(),
+                row.database_bytes.to_string(),
+            ]);
+        }
+        table.render()
+    })
 }
 
 /// Runtime operator settings captured before a `scheduler reset` and
@@ -437,6 +520,63 @@ mod tests {
             .cloned()
             .unwrap_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": key})));
         (status, axum::Json(payload)).into_response()
+    }
+
+    #[tokio::test]
+    async fn repack_honors_dry_runs_and_rejects_stalled_or_inconsistent_pages() {
+        use stow_types::api::{BacklogRepack, BacklogSpace};
+        let path = "POST /api/v1/admin/scheduler/repack-backlog";
+        let base = BacklogSpace {
+            after: 19,
+            checked: 2,
+            smaller: 1,
+            original: 24,
+            packed: 21,
+            done: true,
+            database_bytes: 4096,
+        };
+        for apply in [false, true] {
+            for (row, ok) in [
+                (base, true),
+                (
+                    BacklogSpace {
+                        after: 17,
+                        done: true,
+                        ..Default::default()
+                    },
+                    true,
+                ),
+                (BacklogSpace { after: 17, ..base }, false),
+                (BacklogSpace { smaller: 0, ..base }, false),
+                (BacklogSpace { packed: 0, ..base }, false),
+                (
+                    BacklogSpace {
+                        smaller: 2,
+                        packed: 23,
+                        ..base
+                    },
+                    false,
+                ),
+                (BacklogSpace { packed: 25, ..base }, false),
+                (
+                    BacklogSpace {
+                        after: 17,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            ] {
+                let mut stub =
+                    spawn_stub(RouteMap::from([(path, (StatusCode::OK, json!(row)))])).await;
+                let result =
+                    super::repack(&stub.edge, 17, 2.try_into().unwrap(), apply, Output::Json).await;
+                assert_eq!(result.is_ok(), ok);
+                assert_eq!(
+                    drain_posts(&mut stub.calls),
+                    [(path.to_owned(), json!(BacklogRepack { after: 17, apply }))]
+                );
+            }
+        }
     }
 
     #[test]

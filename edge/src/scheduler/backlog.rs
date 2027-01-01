@@ -276,7 +276,7 @@ pub struct Entry {
     pub tree: SubmissionTree,
 }
 
-#[derive(skyzen::FromRow)]
+#[derive(skyzen::FromRow, Clone, PartialEq, Eq)]
 struct PartRow {
     lane: i64,
     part: i64,
@@ -309,10 +309,15 @@ pub async fn head(db: &DurableDb, lane: Lane) -> Result<Entry, QueueError> {
             "the backlog tally holds a {lane:?} entry the table does not"
         ))
     })?;
-    decode(db, first, lane).await
+    decode(db, first, lane, |_, _| Ok(())).await
 }
 
-async fn decode(db: &DurableDb, first: PartRow, lane: Lane) -> Result<Entry, QueueError> {
+async fn decode(
+    db: &DurableDb,
+    first: PartRow,
+    lane: Lane,
+    mut inspect: impl FnMut(&PartRow, &str) -> Result<(), QueueError>,
+) -> Result<Entry, QueueError> {
     let mut rows = vec![first];
     let parts = rows[0].parts;
     if parts > 1 {
@@ -345,12 +350,13 @@ async fn decode(db: &DurableDb, first: PartRow, lane: Lane) -> Result<Entry, Que
             part,
             roots: part_roots,
             nodes: part_nodes,
-            ..
+            parts: declared,
         } = store::decode_event(&text)?
         else {
             return Err(corrupt("a row is not a submit part"));
         };
         if usize::try_from(part).ok() != Some(at)
+            || i64::from(declared) != parts
             || row.parts != parts
             || i64::from(part) != row.part
             || row.seq != rows[0].seq + i64::from(part)
@@ -370,6 +376,7 @@ async fn decode(db: &DurableDb, first: PartRow, lane: Lane) -> Result<Entry, Que
         if at == 0 {
             roots = part_roots;
         }
+        inspect(row, &text)?;
         nodes.extend(part_nodes);
     }
     let last = rows.last().expect("an entry has a part").seq;
@@ -422,7 +429,11 @@ fn codec_error(error: impl std::fmt::Display) -> QueueError {
 }
 
 fn pack(text: &str) -> Result<String, QueueError> {
-    let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    compress(text, flate2::Compression::default())
+}
+
+pub(super) fn compress(text: &str, level: flate2::Compression) -> Result<String, QueueError> {
+    let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), level);
     writer.write_all(text.as_bytes()).map_err(codec_error)?;
     Ok(STANDARD.encode(writer.finish().map_err(codec_error)?))
 }
@@ -445,14 +456,111 @@ fn unpack(packed: &str) -> Result<String, QueueError> {
 }
 
 async fn after(db: &DurableDb, cursor: i64) -> Result<Option<Entry>, QueueError> {
-    let Some(row)=db.query("SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE seq > ? ORDER BY seq LIMIT 1")
-        .bind(cursor).fetch_all::<PartRow>().await.map_err(|e|QueueError::Sql(format!("script scan: {e}")))?.pop()
+    inspect_after(db, cursor, |_, _| Ok(())).await
+}
+
+async fn inspect_after(
+    db: &DurableDb,
+    cursor: i64,
+    inspect: impl FnMut(&PartRow, &str) -> Result<(), QueueError>,
+) -> Result<Option<Entry>, QueueError> {
+    let Some(row) = db.query("SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE seq > ? ORDER BY seq LIMIT 1")
+        .bind(cursor).fetch_optional::<PartRow>().await.map_err(storage_error)?
         else{return Ok(None)};
     let lane = Lane::ALL
         .into_iter()
         .find(|l| l.column() == row.lane)
         .ok_or_else(|| QueueError::Invariant("unknown waiting lane".into()))?;
-    decode(db, row, lane).await.map(Some)
+    decode(db, row, lane, inspect).await.map(Some)
+}
+
+fn storage_error(error: impl std::fmt::Display) -> QueueError {
+    QueueError::Sql(format!("backlog storage: {error}"))
+}
+
+struct Repacked {
+    original: PartRow,
+    packed: String,
+}
+
+impl Repacked {
+    async fn replace(self, db: &DurableDb) -> Result<(), QueueError> {
+        let mut row = self.original;
+        db.query("UPDATE backlog SET event = ? WHERE seq = ? AND lane = ? AND part = ? AND parts = ? AND actor IS ? AND submitted_ms = ? AND event = ?")
+            .bind(self.packed.clone())
+            .bind(row.seq)
+            .bind(row.lane)
+            .bind(row.part)
+            .bind(row.parts)
+            .bind(row.actor.clone())
+            .bind(row.submitted_ms)
+            .bind(row.event)
+            .execute().await.map_err(storage_error)?;
+        row.event = self.packed;
+        let read = db.query("SELECT seq, lane, part, parts, actor, submitted_ms, event FROM backlog WHERE seq = ?")
+            .bind(row.seq).fetch_optional::<PartRow>().await.map_err(storage_error)?;
+        if read.as_ref() != Some(&row) {
+            return Err(codec_error(format!("backlog changed at {}", row.seq)));
+        }
+        Ok(())
+    }
+}
+
+/// Visit complete submissions in sequence order. A part is eligible only
+/// when decoding its smaller frame reproduces the exact stored event.
+/// Read each changed row back, including the original scheduling metadata,
+/// before acknowledging a cursor. The graph and logical tally never change.
+pub(super) async fn repack(
+    db: &DurableDb,
+    page: stow_types::api::BacklogRepack,
+) -> Result<stow_types::api::BacklogSpace, QueueError> {
+    if page.after < 0 {
+        return Err(codec_error("negative backlog cursor"));
+    }
+    let mut report = stow_types::api::BacklogSpace {
+        after: page.after,
+        database_bytes: db.database_size().await.map_err(storage_error)?,
+        ..Default::default()
+    };
+    let mut bytes = 0;
+    // Bound a page by one replay page or one admission body. Finish the
+    // entry crossing the bound so the next cursor starts at a first part.
+    while report.checked < u64::from(store::LOG_PAGE_ROWS)
+        && bytes < stow_types::api::REQUEST_BODY_LIMIT_BYTES as u64
+    {
+        let mut changes = Vec::new();
+        let entry = inspect_after(db, report.after, |row, text| {
+            let packed = pack(text)?;
+            report.checked += 1;
+            report.original += row.event.len() as u64;
+            report.packed += packed.len().min(row.event.len()) as u64;
+            if packed.len() < row.event.len() {
+                if unpack(&packed)? != text {
+                    return Err(codec_error(format!("round trip failed at {}", row.seq)));
+                }
+                report.smaller += 1;
+                if page.apply {
+                    changes.push(Repacked {
+                        original: row.clone(),
+                        packed,
+                    });
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        let Some(entry) = entry else {
+            report.done = true;
+            break;
+        };
+        report.after = entry.last;
+        bytes += entry.bytes();
+        drop(entry);
+        for change in changes {
+            change.replace(db).await?;
+        }
+    }
+    Ok(report)
 }
 
 impl Entry {
@@ -532,6 +640,51 @@ pub(super) async fn rewrite(
 #[cfg(test)]
 mod codec_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repack_refuses_a_changed_or_admitted_row() {
+        use crate::scheduler::{drives, test_db};
+        let db = test_db::memory_db().await.unwrap();
+        let (tree, _) = drives::script_pair().unwrap();
+        let event = store::submission_events(&tree).next().unwrap();
+        let text = store::encode_event(&event).unwrap();
+        let original = PartRow {
+            seq: 1,
+            lane: Lane::Operations.column(),
+            part: 0,
+            parts: 1,
+            actor: Some("original".to_owned()),
+            submitted_ms: drives::HOST_NOW_MS,
+            event: compress(&text, flate2::Compression::none()).unwrap(),
+        };
+        db.query("INSERT INTO backlog(seq,lane,part,parts,actor,submitted_ms,event) VALUES (?,?,?,?,?,?,?)")
+            .bind(original.seq).bind(original.lane).bind(original.part).bind(original.parts)
+            .bind("replacement").bind(original.submitted_ms).bind(original.event.clone())
+            .execute().await.unwrap();
+        let attempt = || {
+            Repacked {
+                original: original.clone(),
+                packed: pack(&text).unwrap(),
+            }
+            .replace(&db)
+        };
+        assert!(attempt().await.is_err());
+        let current = db
+            .query("SELECT seq,lane,part,parts,actor,submitted_ms,event FROM backlog WHERE seq = ?")
+            .bind(original.seq)
+            .fetch_one::<PartRow>()
+            .await
+            .unwrap();
+        assert_eq!(current.event, original.event);
+        assert_eq!(current.actor.as_deref(), Some("replacement"));
+        db.query("DELETE FROM backlog WHERE seq = ?")
+            .bind(original.seq)
+            .execute()
+            .await
+            .unwrap();
+        assert!(attempt().await.is_err());
+        assert!(after(&db, 0).await.unwrap().is_none());
+    }
 
     #[test]
     fn rejects_trailing_corrupt_and_incomplete_frames() {

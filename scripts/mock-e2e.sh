@@ -598,6 +598,18 @@ echo "[mock-e2e] $(cat "$WORK_DIR/scheduler-reset.log")"
 wait_for "edge scheduler status" "$READY_DEADLINE" "$SERVICE_PID" \
     curl -fsS "$SCHEDULER_URL/status"
 
+# The operations route must stop at an empty backlog on the first page.
+# Exercise both modes against workerd, including the SQL storage reading.
+repack_empty() {
+    isolated_env STOW_EDGE_URL="$EDGE_URL" GH_TOKEN="$(oidc operations.yml)" \
+        "$BIN/stow-admin" --json scheduler repack-backlog --pages 2 "$@" |
+        jq -e 'length == 1 and (.[0] |
+            .done == true and .after == 0 and .checked == 0 and .smaller == 0 and
+            .original == 0 and .packed == 0 and .database_bytes > 0)' >/dev/null
+}
+repack_empty || die "empty backlog preview failed"
+repack_empty --yes || die "empty backlog repack failed"
+
 # stow#860: the uncached health probe answers 200 with its documented
 # shape and `cache-control: no-store`; the status read carries
 # `no-store` too, so neither can be replayed by Workers Cache.
@@ -853,12 +865,14 @@ submit_code="$(curl -s -o "$LOG_DIR/submit-fixture.json" -w '%{http_code}' \
 # before the body is read.
 for refused in "$EDGE_BEARER" "$(oidc preheat-admin.yml)" \
     "$("$BIN/stow-mock-registry" oidc-token --workflow operations.yml --ref refs/heads/feature)"; do
-    refused_code="$(curl -s -o /dev/null -w '%{http_code}' \
-        -H "Authorization: Bearer $refused" -H "Content-Type: application/json" \
-        -X POST --data-binary @"$FIXTURES/anchor-selector.json" \
-        "$EDGE_URL/api/v1/admin/queue/cancel")"
-    [ "$refused_code" = 401 ] \
-        || die "queue/cancel answered $refused_code to a credential it must refuse"
+    for route in queue/cancel scheduler/repack-backlog; do
+        refused_code="$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $refused" -H "Content-Type: application/json" \
+            -X POST --data-binary @"$FIXTURES/anchor-selector.json" \
+            "$EDGE_URL/api/v1/admin/$route")"
+        [ "$refused_code" = 401 ] \
+            || die "$route answered $refused_code to a credential it must refuse"
+    done
 done
 cancel_out="$(curl -s -o "$LOG_DIR/cancel-anchors.json" -w '%{http_code}' \
     -H "Authorization: Bearer $(oidc operations.yml)" -H "Content-Type: application/json" \

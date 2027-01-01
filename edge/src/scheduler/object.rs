@@ -354,6 +354,7 @@ impl Scheduler {
                     .post(write_dispatch_cap),
                 // The operator's dispatch rate bound (stow#1568):
                 // reached from `GET`/`POST /api/v1/admin/dispatch-rate`.
+                "/repack-backlog".post(repack_backlog),
                 "/rebuild-membership".post(rebuild_membership),
                 "/dispatch-rate"
                     .at(read_dispatch_rate)
@@ -2813,6 +2814,18 @@ struct InsertedResponse {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 struct OkResponse {
     ok: bool,
+}
+
+async fn repack_backlog(
+    db: DurableDb,
+    actor: Actor,
+    Json(page): Json<stow_types::api::BacklogRepack>,
+) -> Result<Json<stow_types::api::BacklogSpace>> {
+    let report = super::backlog::repack(&db, page)
+        .await
+        .map_err(route_error)?;
+    tracing::info!(actor=%actor.0, after=report.after, checked=report.checked, smaller=report.smaller, apply=page.apply, "checked backlog compression");
+    Ok(Json(report))
 }
 
 async fn rebuild_membership(

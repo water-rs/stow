@@ -662,6 +662,19 @@ const TAG_PREHEAT: u64 = 8;
 const TAG_INEXACT: u64 = 9;
 const TAG_SNAPSHOT: u64 = 10;
 const TAG_BACKLOG_SUBMIT: u64 = 16;
+
+const REMOVE_WAITING: DriveRun = |db, _shape, _settings, ctx| {
+    Box::pin(async move {
+        use super::backlog;
+        let entry = backlog::head(db, backlog::Lane::Operations)
+            .await
+            .map_err(text)?;
+        backlog::remove(ctx.loaded(), db, &entry)
+            .await
+            .map_err(text)
+    })
+};
+
 const TAG_BACKLOG_ADMIT: u64 = 17;
 /// The snapshot drive's setup bindings' run ids — its own range, clear
 /// of the host pass's and the run drives'.
@@ -1941,17 +1954,7 @@ pub const DRIVES: &[Drive] = &[
                 Ok(())
             })
         },
-        cleanup: Some(|db, _shape, _settings, ctx| {
-            Box::pin(async move {
-                use super::backlog;
-                let entry = backlog::head(db, backlog::Lane::Operations)
-                    .await
-                    .map_err(text)?;
-                backlog::remove(ctx.loaded(), db, &entry)
-                    .await
-                    .map_err(text)
-            })
-        }),
+        cleanup: Some(REMOVE_WAITING),
     },
     Drive {
         name: "POST /tasks/script-migration",
@@ -3187,6 +3190,44 @@ pub const DRIVES: &[Drive] = &[
                     .map_err(text)
             })
         }),
+    },
+    Drive {
+        name: "POST /repack-backlog",
+        setup: Some(|db, _, _, ctx| {
+            Box::pin(async move {
+                let (tree, _) = script_pair()?;
+                super::backlog::push(ctx.loaded(), db, &tree, Some(DRIVE_ACTOR), now_ms())
+                    .await
+                    .map_err(text)?;
+                let event = store::submission_events(&tree).next().expect("one part");
+                let packed = super::backlog::compress(
+                    &store::encode_event(&event).map_err(text)?,
+                    flate2::Compression::none(),
+                )
+                .map_err(text)?;
+                db.query("UPDATE backlog SET event = ? WHERE actor = ?")
+                    .bind(packed)
+                    .bind(DRIVE_ACTOR)
+                    .execute()
+                    .await
+                    .map_err(text)?;
+                Ok(())
+            })
+        }),
+        run: |db, _, _, _| {
+            Box::pin(async move {
+                let page = stow_types::api::BacklogRepack {
+                    after: 0,
+                    apply: true,
+                };
+                let report = super::backlog::repack(db, page).await.map_err(text)?;
+                if report.smaller != 1 || !report.done {
+                    return Err("expected a single smaller backlog part".to_owned());
+                }
+                Ok(())
+            })
+        },
+        cleanup: Some(REMOVE_WAITING),
     },
     Drive {
         name: "POST /rebuild-membership",

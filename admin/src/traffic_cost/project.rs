@@ -2515,6 +2515,7 @@ mod tests {
         "POST /dispatch-cap",
         "GET /dispatch-rate",
         "POST /dispatch-rate",
+        "POST /repack-backlog",
         // Two operator passes over the roster: install and retire.
         "POST /rebuild-membership",
         "GET /release-priority",
