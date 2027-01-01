@@ -210,6 +210,21 @@ fn validated_inputs(
     Ok((files, archives))
 }
 
+/// Look up a claim in the signed dependency's inputs. The identity separates
+/// archive names from generated paths, even if the spelling is identical.
+pub fn signed_input<'a>(
+    native: Option<&'a stow_types::artifact::NativeArtifacts>,
+    identity: &str,
+) -> stow_types::error::Result<Witness<'a>> {
+    let (files, archives) = validated_inputs(native)?;
+    files
+        .iter()
+        .map(Witness::Generated)
+        .chain(archives.iter().map(Witness::Archive))
+        .find(|file| file.identity() == identity)
+        .ok_or_else(|| stow_types::stow_error!("missing input in signed dependency"))
+}
+
 /// A second observation never contributes coverage or an upload reference.
 pub fn observed_conflict<'a>(
     plan: &'a [PlannedArtifact],
