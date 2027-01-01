@@ -164,11 +164,19 @@ cleanup() {
     for pid in ${CHILD_PIDS[@]+"${CHILD_PIDS[@]}"}; do
         kill -9 -- "-$pid" 2>/dev/null || true
     done
+    # A daemon detaches from the client's process group. Drain only this
+    # run's endpoints, including on an interrupted or failed consumer.
+    if [ -d "$WORK_DIR/client-run" ]; then
+        stow_cli daemon stop >"$LOG_DIR/client-stop.log" 2>&1 || status=1
+    fi
+    if [ -d "$WORK_DIR/ci-run" ]; then
+        isolated_env "$BIN/stow-cli" daemon stop >"$LOG_DIR/ci-stop.log" 2>&1 || status=1
+    fi
     # The detached miss drain logs beside each consumer's target dir,
     # not into LOG_DIR — pull it in so the uploaded artifact carries it
     # (stow#929).
     local drain_log drain_name consumer_dir
-    for drain_log in "$WORK_DIR"/*/target/stow-drain.log*; do
+    for drain_log in "$WORK_DIR"/consumers/*/target/stow-drain.log*; do
         [ -f "$drain_log" ] || continue
         consumer_dir="$(basename "$(dirname "$(dirname "$drain_log")")")"
         drain_name="$(basename "$drain_log")"
@@ -266,28 +274,25 @@ check_children_alive() {
     done
 }
 
-# Hermetic user-level state for consumer-side commands: a fresh HOME (which
-# is what dirs::config_dir() derives from on macOS), XDG_CONFIG_HOME for
-# Linux, and an empty CARGO_HOME so registry downloads stay in the work
-# dir. RUSTUP_HOME points back at the real one — `stow-build` resolves
-# `rustup_home()` from the real environment inside its sandbox, so the
-# toolchain (and the version install above) must live there anyway.
-# `ISOLATED_ENV` is set once `RUSTUP_HOME_REAL` is known, below.
-# A `CARGO_PROFILE_*` override the calling job exports to speed up its own
-# build is dropped: profile settings are part of a unit's identity, and the
-# builder publishes under cargo's defaults, so a consumer that inherited
-# one would compute a different key and miss for a reason unrelated to
-# what this lane tests.
+# Cargo searches .cargo in every ancestor of the working directory before
+# CARGO_HOME. Put setup's config above all consumers so it takes precedence
+# even when the work directory lives below a configured developer home.
 isolated_env() {
-    local name
-    # cargo clean removes both directories, including a separate build tree.
-    local -a dropped=(-u CARGO_TARGET_DIR -u CARGO_BUILD_BUILD_DIR)
-    for name in $(compgen -e); do
-        case "$name" in
-            CARGO_PROFILE_*) dropped+=(-u "$name") ;;
-        esac
-    done
-    env "${dropped[@]}" "${ISOLATED_ENV[@]}" "$@"
+    env "${ISOLATED_ENV[@]}" "$@"
+}
+
+consumer_env() {
+    env "${COMMON_ENV[@]}" \
+        CARGO_HOME="$WORK_DIR/consumers/.cargo" \
+        STOW_DAEMON_DIR="$WORK_DIR/client-run" \
+        STOW_CACHE_DIR="$WORK_DIR/stow-cache" \
+        STOW_EDGE_URL="$EDGE_URL" \
+        STOW_VERIFY_MODE="mock-key" "$@"
+}
+
+# A fresh project has no config of its own until stow setup.
+bootstrap_cargo() {
+    consumer_env RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= cargo "$@"
 }
 
 # Every stow-cli call carries the full mock env — config, cache, verify
@@ -301,11 +306,7 @@ consumer_check() {
 }
 
 stow_cli() {
-    isolated_env \
-        STOW_EDGE_URL="$EDGE_URL" \
-        STOW_VERIFY_MODE="mock-key" \
-        STOW_CACHE_DIR="$WORK_DIR/stow-cache" \
-        "$BIN/stow-cli" "$@"
+    consumer_env "$BIN/stow-cli" "$@"
 }
 
 # The export → publish → report → sync pass index-publish.yml drives,
@@ -378,16 +379,16 @@ prepare_consumer() {
     local dir="$1" tag="$2"
     (
         cd "$dir"
-        isolated_env cargo fetch
+        bootstrap_cargo fetch
     ) >"$LOG_DIR/consumer-fetch-$tag.log" 2>&1 \
         || die "cargo fetch failed — see $LOG_DIR/consumer-fetch-$tag.log"
     (
         cd "$dir"
-        stow_cli setup
+        stow_cli setup --no-schedule --no-install-skill --yes
     ) >"$LOG_DIR/stow-setup-$tag.log" 2>&1 \
         || die "stow setup failed — see $LOG_DIR/stow-setup-$tag.log"
-    [ -f "$WORK_DIR/cargo-home/config.toml" ] \
-        || die "stow setup wrote no $WORK_DIR/cargo-home/config.toml"
+    [ -f "$WORK_DIR/consumers/.cargo/config.toml" ] \
+        || die "stow setup wrote no $WORK_DIR/consumers/.cargo/config.toml"
 }
 
 # Detached journal work can still hold the state database after a check
@@ -442,18 +443,35 @@ oidc() {
 RUSTC_VERSION="$(rustc --version | awk '{print $2}')"
 HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 RUSTUP_HOME_REAL="$(rustup show home)"
-# The environment every stow process of this run gets: its own home,
-# config and cargo home, with the real rustup toolchains. Log assertions
-# read tracing fields as text, so the caller's color policy cannot apply.
-ISOLATED_ENV=(
+# Keep the real rustup toolchains. Discard the caller's build directories
+# (cargo clean removes both), wrappers and profile overrides. The latter
+# change unit identity and would invalidate the builder/consumer match.
+COMMON_ENV=(-u CARGO_TARGET_DIR -u CARGO_BUILD_BUILD_DIR
+    -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER
+    -u CARGO_BUILD_RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)
+for name in $(compgen -e); do
+    case "$name" in
+        CARGO_PROFILE_*) COMMON_ENV+=(-u "$name") ;;
+    esac
+done
+COMMON_ENV+=(
     HOME="$WORK_DIR/home"
     XDG_CONFIG_HOME="$WORK_DIR/config"
-    CARGO_HOME="$WORK_DIR/cargo-home"
+    XDG_CACHE_HOME="$WORK_DIR/cache"
     RUSTUP_HOME="$RUSTUP_HOME_REAL"
     STOW_REGISTRY_BASE_URL="http://${REGISTRY_ADDR}"
     STOW_MOCK_PUBLIC_KEY_PATH="$WORK_DIR/keys/public.pem"
     NO_COLOR=1
     CARGO_TERM_COLOR=never
+)
+# Bootstrap probes must not run wrappers inherited from ancestor configs.
+# The builder sets its own capture wrapper for each compilation phase.
+ISOLATED_ENV=(
+    "${COMMON_ENV[@]}"
+    CARGO_HOME="$WORK_DIR/ci-cargo"
+    STOW_DAEMON_DIR="$WORK_DIR/ci-run"
+    STOW_CACHE_DIR="$WORK_DIR/ci-cache"
+    RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
 )
 [ -n "$RUSTC_VERSION" ] && [ -n "$HOST_TARGET" ] || die "could not detect rustc version/host"
 
@@ -514,7 +532,7 @@ mv "$WORK_DIR/keys/private.pkcs8.pem" "$WORK_DIR/keys/private.pem"
 openssl ec -in "$WORK_DIR/keys/private.pem" -pubout -out "$WORK_DIR/keys/public.pem"
 
 mkdir -p "$WORK_DIR/mock-registry" "$WORK_DIR/edge-state" "$WORK_DIR/local-ci" "$WORK_DIR/stow-cache" \
-    "$WORK_DIR/home" "$WORK_DIR/config" "$WORK_DIR/cargo-home"
+    "$WORK_DIR/home" "$WORK_DIR/config" "$WORK_DIR/consumers/.cargo" "$WORK_DIR/ci-cargo"
 
 # Nothing may already hold our ports: a stale listener would make every
 # readiness probe pass against the wrong service.
@@ -1234,7 +1252,6 @@ fi
     [ -z "$SYSROOT" ] || eval "$("$REPO_ROOT/ci/glibc-sysroot/env.sh" "$SYSROOT" ${SYS_LIBS:+"$SYS_LIBS"})"
     exec env "${ISOLATED_ENV[@]}" \
         STOW_VERIFY_MODE="mock-key" \
-        STOW_CACHE_DIR="$WORK_DIR/ci-cache" \
         SCHEDULER_URL="$SCHEDULER_URL" \
         STOW_MOCK_PRIVATE_KEY_PATH="$WORK_DIR/keys/private.pem" \
         STOW_MOCK_REGISTRY_ROOT="$WORK_DIR/mock-registry" \
@@ -1645,8 +1662,8 @@ jq -e --argjson ids "$dual_ids" '[.[].task_id] | sort == ($ids | sort)' <<<"$dua
 
 # Throwaway consumer pinned to the exact version the scheduler just built.
 # `stow status` below reads the config.toml `stow setup` writes.
-CONSUMER="$WORK_DIR/itoa-consumer"
-isolated_env cargo new --lib --vcs none "$CONSUMER" >"$LOG_DIR/consumer-new-itoa.log" 2>&1 \
+CONSUMER="$WORK_DIR/consumers/itoa-consumer"
+bootstrap_cargo new --lib --vcs none "$CONSUMER" >"$LOG_DIR/consumer-new-itoa.log" 2>&1 \
     || die "cargo new failed — see $LOG_DIR/consumer-new-itoa.log"
 printf 'itoa = "=%s"\n' "$TASK_VERSION" >>"$CONSUMER/Cargo.toml"
 fg prepare_consumer "$CONSUMER" itoa
@@ -1713,8 +1730,8 @@ fg stow_cli index refresh >"$LOG_DIR/index-refresh-superset.log" 2>&1 \
 superset_stats_before="$(read_cache_stats \
     "SELECT COALESCE(SUM(misses),0), COALESCE(SUM(local_dependency_builds),0) \
      FROM crate_stats WHERE crate_name='once_cell'")"
-SUPERSET_CONSUMER="$WORK_DIR/once_cell-subset-consumer"
-isolated_env cargo new --lib --vcs none "$SUPERSET_CONSUMER" \
+SUPERSET_CONSUMER="$WORK_DIR/consumers/once_cell-subset-consumer"
+bootstrap_cargo new --lib --vcs none "$SUPERSET_CONSUMER" \
     >"$LOG_DIR/consumer-new-subset.log" 2>&1 \
     || die "cargo new failed — see $LOG_DIR/consumer-new-subset.log"
 printf 'once_cell = { version = "=%s", default-features = false, features = ["alloc"] }\n' \
@@ -1782,7 +1799,7 @@ fg stow_cli index refresh >"$LOG_DIR/index-refresh-inexact.log" 2>&1 \
 # and no second inexact report (the exact set is published). `cargo
 # clean` empties the build directory `stow setup` placed outside the
 # target directory as well, so nothing compiled survives.
-fg in_dir "$SUPERSET_CONSUMER" isolated_env cargo clean >"$LOG_DIR/superset-clean.log" 2>&1 \
+fg in_dir "$SUPERSET_CONSUMER" consumer_env cargo clean >"$LOG_DIR/superset-clean.log" 2>&1 \
     || die "cargo clean (superset consumer) failed — see $LOG_DIR/superset-clean.log"
 enqueues_before_exact="$(grep -c 'POST /api/v1/enqueue' "$LOG_DIR/edge.log")"
 fg in_dir "$SUPERSET_CONSUMER" stow_cli check >"$LOG_DIR/stow-check-exact.log" 2>&1 \
@@ -1950,8 +1967,8 @@ for script_crate in serde_core typenum; do
         "$WORK_DIR/catalog.json" >/dev/null \
         || die "$script_crate published no build-script artifact"
 done
-SCRIPT_CONSUMER="$WORK_DIR/build-script-consumer"
-isolated_env cargo new --lib --vcs none "$SCRIPT_CONSUMER" >"$LOG_DIR/build-script-new.log" 2>&1
+SCRIPT_CONSUMER="$WORK_DIR/consumers/build-script-consumer"
+bootstrap_cargo new --lib --vcs none "$SCRIPT_CONSUMER" >"$LOG_DIR/build-script-new.log" 2>&1
 cat >>"$SCRIPT_CONSUMER/Cargo.toml" <<'EOF'
 serde_core = { version = "=1.0.230", default-features = false }
 typenum = { version = "=1.16.0", default-features = false }
@@ -1965,7 +1982,7 @@ for script_name in build_script_build build_script_main; do
         | grep "crate_name=$script_name" >/dev/null \
         || die "$script_name was not served remotely"
 done
-fg in_dir "$SCRIPT_CONSUMER" isolated_env cargo clean >"$LOG_DIR/build-script-clean.log" 2>&1
+fg in_dir "$SCRIPT_CONSUMER" consumer_env cargo clean >"$LOG_DIR/build-script-clean.log" 2>&1
 RUST_LOG=stow_cli=info fg in_dir "$SCRIPT_CONSUMER" stow_cli build -vv >"$LOG_DIR/build-script-local.log" 2>&1 \
     || die "local build-script consumer failed — see $LOG_DIR/build-script-local.log"
 for script_name in build_script_build build_script_main; do
@@ -2203,8 +2220,8 @@ fg stow_cli index refresh --target "$CONSUMER_TARGET" >"$LOG_DIR/index-refresh-w
 # A consumer pinned to the exact versions the scheduler just built —
 # snafu-derive as an ordinary dependency makes cargo compile the whole
 # proc-macro tree as host units of the consumer's build.
-CONSUMER="$WORK_DIR/snafu-consumer"
-isolated_env cargo new --lib --vcs none "$CONSUMER" >"$LOG_DIR/consumer-new-snafu.log" 2>&1 \
+CONSUMER="$WORK_DIR/consumers/snafu-consumer"
+bootstrap_cargo new --lib --vcs none "$CONSUMER" >"$LOG_DIR/consumer-new-snafu.log" 2>&1 \
     || die "cargo new failed — see $LOG_DIR/consumer-new-snafu.log"
 # snafu-derive as a normal dependency compiles as the consumer's
 # proc-macro host unit; heck under [build-dependencies] compiles as the
