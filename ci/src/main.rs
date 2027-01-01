@@ -802,7 +802,14 @@ async fn validated_build_output<
 ) -> stow_types::error::Result<Publication> {
     let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
-    let closure = match closure::resolve(task, cargo_home).await? {
+    let report = dependency::load(input_dir).await?;
+    let closure = match closure::resolve(
+        task,
+        cargo_home,
+        report.as_ref().map(dependency::Report::phase),
+    )
+    .await?
+    {
         task::Projection::Build(closure) => closure,
         task::Projection::Local(crate_types) => {
             let proof = stage::LinkedOutputs::new(task, verified.full_version, crate_types)
@@ -811,15 +818,9 @@ async fn validated_build_output<
             return Ok(Publication::local(proof, provisional));
         }
     };
-    if let Some(proof) = dependency::verify(
-        task,
-        &closure,
-        input_dir,
-        &verified.full_version,
-        provisional,
-    )
-    .await?
-    {
+    if let Some(report) = report {
+        let proof =
+            dependency::verify(task, &closure, report, &verified.full_version, provisional).await?;
         return Ok(Publication::local(proof, provisional));
     }
     let mut output = stage::read_build_output(input_dir).await?;

@@ -131,6 +131,10 @@ impl DependencyClosure {
 pub async fn resolve(
     task: &BuildTaskPayload,
     cargo_home: &Path,
+    conflict: Option<(
+        &stow_types::build_failure::CompilationInputs,
+        stow_types::public_cache::UnitInvocation,
+    )>,
 ) -> stow_types::error::Result<task::Projection<DependencyClosure>> {
     // Same once-per-task check the build makes: the closure must resolve
     // under the task's pinned release — refuse before the first cargo.
@@ -163,6 +167,9 @@ pub async fn resolve(
         task::phase_unit_graphs(cargo_home, task, &workspace, task::cargo_subcommand()?).await?;
     if let task::Projection::Local(kinds) = task::verify_dependency_context(task, &unit_graphs)? {
         return Ok(task::Projection::Local(kinds));
+    }
+    if let Some((inputs, invocation)) = conflict {
+        task::verify_phase_inputs(task, &workspace, &unit_graphs, inputs, invocation).await?;
     }
     let (packages, lib_packages, proc_macros) = package_sets(task, &unit_graphs)?;
     let own_shapes = crate::shapes::OwnNodeShapes::from_graphs(task, &unit_graphs)?;

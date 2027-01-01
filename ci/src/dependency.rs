@@ -85,7 +85,7 @@ pub struct Witness {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Report {
+pub struct Report {
     inputs: CompilationInputs,
     compiler: String,
     capture: Capture,
@@ -202,6 +202,10 @@ fn read(dir: &Path) -> Result<Option<Report>> {
 }
 
 impl Report {
+    pub(crate) const fn phase(&self) -> (&CompilationInputs, UnitInvocation) {
+        (&self.inputs, self.invocation)
+    }
+
     fn row<'a>(
         &self,
         task: &BuildTaskPayload,
@@ -267,17 +271,18 @@ impl Report {
     }
 }
 
+pub async fn load(dir: &Path) -> Result<Option<Report>> {
+    let dir = dir.to_owned();
+    smol::unblock(move || read(&dir)).await
+}
+
 pub async fn verify(
     task: &BuildTaskPayload,
     closure: &DependencyClosure,
-    dir: &Path,
+    report: Report,
     compiler: &str,
     provisional: bool,
-) -> Result<Option<GeneratedConflict>> {
-    let dir = dir.to_owned();
-    let Some(report) = smol::unblock(move || read(&dir)).await? else {
-        return Ok(None);
-    };
+) -> Result<GeneratedConflict> {
     let config = ConsumeConfig::load()?;
     let slices = consume::slices_for_task(
         &config,
@@ -293,7 +298,7 @@ pub async fn verify(
     let [input] = verified.as_slice() else {
         return Err(stow_error!("expected one verified dependency"));
     };
-    report.proof(task, compiler, input).map(Some)
+    report.proof(task, compiler, input)
 }
 
 #[cfg(test)]
