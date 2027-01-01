@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use stow_types::identity::CrateName;
 use stow_types::stow_error;
 use stow_types::wrapper::{INDEX_BASE, INDEX_TIMEOUT, index_url_at};
-use zenwave::{Client, HttpError, ResponseExt};
+use zenwave::{Client, ResponseExt};
 
 use stow_types::transient::{Backoff, is_transient_status, retry_after_hint};
 
@@ -96,21 +96,11 @@ impl CratesIo {
         url: &str,
         timeout: Duration,
     ) -> stow_types::error::Result<zenwave::Response> {
-        let mut backoff = Backoff::new();
-        loop {
+        retried(url, async || {
             self.pace().await;
-            match fetch_once(url, timeout).await {
-                FetchOutcome::Body(response) => return Ok(response),
-                FetchOutcome::Retryable { error, retry_after } => {
-                    let Some(wait) = backoff.next_wait(retry_after) else {
-                        return Err(error);
-                    };
-                    tracing::warn!(url, %error, "crates.io request failed; retrying");
-                    tokio::time::sleep(wait).await;
-                }
-                FetchOutcome::Fatal(error) => return Err(error),
-            }
-        }
+            fetch_once(url, timeout).await
+        })
+        .await
     }
 
     /// `GET` a crates.io JSON endpoint and decode the body.
@@ -135,11 +125,50 @@ enum FetchOutcome {
         error: stow_types::error::Error,
         retry_after: Option<Duration>,
     },
-    Fatal(stow_types::error::Error),
+    Fatal {
+        status: Option<u16>,
+        error: stow_types::error::Error,
+    },
 }
 
-/// One paced GET of a `crates.io` URL.
+async fn retried(
+    url: &str,
+    mut attempt: impl AsyncFnMut() -> FetchOutcome,
+) -> stow_types::error::Result<zenwave::Response> {
+    let mut backoff = Backoff::new();
+    loop {
+        match attempt().await {
+            FetchOutcome::Body(response) => return Ok(response),
+            FetchOutcome::Retryable { error, retry_after } => {
+                let Some(wait) = backoff.next_wait(retry_after) else {
+                    return Err(error);
+                };
+                tracing::warn!(url, %error, "crates.io request failed; retrying");
+                tokio::time::sleep(wait).await;
+            }
+            FetchOutcome::Fatal { error, .. } => return Err(error),
+        }
+    }
+}
+
+/// Keep the entire body inside the request deadline and retry budget.
 async fn fetch_once(url: &str, timeout: Duration) -> FetchOutcome {
+    request_once(url, timeout, async |response| {
+        let (parts, body) = response.into_parts();
+        let bytes = body.into_bytes().await?;
+        Ok(zenwave::Response::from_parts(
+            parts,
+            zenwave::Body::from(bytes),
+        ))
+    })
+    .await
+}
+
+async fn request_once(
+    url: &str,
+    timeout: Duration,
+    consume: impl AsyncFnOnce(zenwave::Response) -> Result<zenwave::Response, zenwave::Error>,
+) -> FetchOutcome {
     // The default client already follows redirects; the request bound is
     // a tokio timeout so the awaited error stays `zenwave::Error` — the
     // middleware stack's error type is opaque.
@@ -150,31 +179,21 @@ async fn fetch_once(url: &str, timeout: Duration) -> FetchOutcome {
     {
         Ok(request) => request,
         Err(error) => {
-            return FetchOutcome::Retryable {
+            return FetchOutcome::Fatal {
+                status: None,
                 error: stow_error!("build crates.io request for {url}: {error}"),
-                retry_after: None,
             };
         }
     };
-    // zenwave lifts 4xx/5xx into `Err` before any status branch — whichever
-    // arm carries the response, one `(status, hint)` extraction feeds the
-    // single classification below; transport/timeout failures retry with
-    // no hint. The retried unit is the whole read — request, status and
-    // body: a success response's body is read to completion inside the
-    // same bound and the response rebuilt over the buffered bytes, so a
-    // connection cut mid-body lands on the `Err` arm and retries like
-    // any other transport failure.
+    // Zenwave may return a non-success status on either arm. Preserve the
+    // response headers for Retry-After even when the body is streamed.
     let read = tokio::time::timeout(timeout, async move {
         let response = request.await?;
-        if !response.status().is_success() {
-            return Ok::<_, zenwave::Error>(response);
+        if response.status().is_success() {
+            consume(response).await
+        } else {
+            Ok(response)
         }
-        let (parts, body) = response.into_parts();
-        let bytes = body.into_bytes().await.map_err(zenwave::Error::BodyParse)?;
-        Ok(zenwave::Response::from_parts(
-            parts,
-            zenwave::Body::from(bytes),
-        ))
     })
     .await;
     let (status, retry_after, error) = match read {
@@ -209,7 +228,10 @@ async fn fetch_once(url: &str, timeout: Duration) -> FetchOutcome {
     if is_transient_status(status) {
         FetchOutcome::Retryable { error, retry_after }
     } else {
-        FetchOutcome::Fatal(error)
+        FetchOutcome::Fatal {
+            status: Some(status),
+            error,
+        }
     }
 }
 
@@ -327,75 +349,10 @@ pub struct IndexRelease {
 /// the retried unit is the request alone, so a body that breaks mid-read
 /// is the caller's signal to restart the transfer.
 pub async fn fetch_stream(url: &str) -> stow_types::error::Result<zenwave::Response> {
-    let mut backoff = Backoff::new();
-    loop {
-        match stream_once(url).await {
-            FetchOutcome::Body(response) => return Ok(response),
-            FetchOutcome::Retryable { error, retry_after } => {
-                let Some(wait) = backoff.next_wait(retry_after) else {
-                    return Err(error);
-                };
-                tracing::warn!(url, %error, "crates.io request failed; retrying");
-                tokio::time::sleep(wait).await;
-            }
-            FetchOutcome::Fatal(error) => return Err(error),
-        }
-    }
-}
-
-/// One `GET` of a crates.io URL, answered as soon as the status is
-/// known — the body stays a stream the caller reads.
-async fn stream_once(url: &str) -> FetchOutcome {
-    let mut client = zenwave::client();
-    let request = match client
-        .get(url)
-        .and_then(|request| request.header("User-Agent", USER_AGENT))
-    {
-        Ok(request) => request,
-        Err(error) => {
-            return FetchOutcome::Retryable {
-                error: stow_error!("build crates.io request for {url}: {error}"),
-                retry_after: None,
-            };
-        }
-    };
-    // The bound covers only the request's head — the response future
-    // resolves at headers and the body streams past it.
-    let read = tokio::time::timeout(TIMEOUT, request).await;
-    let (status, retry_after, error) = match read {
-        Ok(Err(error)) => {
-            let Some(response) = error.response() else {
-                return FetchOutcome::Retryable {
-                    error: stow_error!("fetch crates.io {url}: {error}"),
-                    retry_after: None,
-                };
-            };
-            (
-                response.status().as_u16(),
-                retry_after_hint(response.headers()),
-                stow_error!("fetch crates.io {url}: {error}"),
-            )
-        }
-        Ok(Ok(response)) if response.status().is_success() => {
-            return FetchOutcome::Body(response);
-        }
-        Ok(Ok(response)) => (
-            response.status().as_u16(),
-            retry_after_hint(response.headers()),
-            stow_error!("crates.io {url} returned HTTP {}", response.status()),
-        ),
-        Err(_) => {
-            return FetchOutcome::Retryable {
-                error: stow_error!("fetch crates.io {url}: timed out"),
-                retry_after: None,
-            };
-        }
-    };
-    if is_transient_status(status) {
-        FetchOutcome::Retryable { error, retry_after }
-    } else {
-        FetchOutcome::Fatal(error)
-    }
+    retried(url, async || {
+        request_once(url, TIMEOUT, async |response| Ok(response)).await
+    })
+    .await
 }
 
 /// The crate's index URL at the production root — the shape tests pin
@@ -438,30 +395,20 @@ async fn index_body_at(
     crate_name: &CrateName,
 ) -> stow_types::error::Result<String> {
     let url = index_url_at(index_base, crate_name);
-    let mut client = zenwave::client().timeout(INDEX_TIMEOUT).follow_redirect();
-    let request = client
-        .get(&url)
-        .and_then(|request| request.header("User-Agent", USER_AGENT))
-        .map_err(|error| stow_error!("fetch crates.io index {url}: {error}"))?;
-    // `error_for_status` lifts an Ok-carried 4xx/5xx into the error
-    // path — one status read names the unknown-crate 404 either way.
-    let (status, detail) = match request.await {
-        Ok(response) => match response.error_for_status().await {
-            Ok(response) => {
-                let body = response
-                    .into_string()
-                    .await
-                    .map_err(|error| stow_error!("read crates.io index {url}: {error}"))?;
-                return Ok(body.to_string());
-            }
-            Err(error) => (error.status(), error.to_string()),
-        },
-        Err(error) => (error.status(), error.to_string()),
-    };
-    if status == zenwave::StatusCode::NOT_FOUND {
-        return Err(stow_error!("{crate_name} is unknown to index.crates.io"));
-    }
-    Err(stow_error!("fetch crates.io index {url}: {detail}"))
+    let response = retried(&url, async || {
+        let mut outcome = fetch_once(&url, INDEX_TIMEOUT).await;
+        if let FetchOutcome::Fatal {
+            status: Some(404),
+            error,
+        } = &mut outcome
+        {
+            *error = stow_error!("{crate_name} is unknown to index.crates.io");
+        }
+        outcome
+    })
+    .await
+    .map_err(|error| stow_error!("fetch crates.io index {url}: {error}"))?;
+    Ok(response.into_string().await?.to_string())
 }
 
 /// Decode one sparse-index body into releases — each line one
@@ -588,11 +535,16 @@ mod tests {
     /// 404 alone.
     #[tokio::test]
     async fn index_server_failure_stays_a_fetch_error() {
-        let server = crate::test_server::Loopback::start(vec![crate::test_server::Step::Respond {
-            status: 500,
-            retry_after: None,
-            body: "",
-        }])
+        let mut budget = stow_types::transient::Backoff::new();
+        let attempts = 1 + std::iter::from_fn(|| budget.next_wait(None)).count();
+        let server = crate::test_server::Loopback::start(vec![
+            crate::test_server::Step::Respond {
+                status: 500,
+                retry_after: None,
+                body: "",
+            };
+            attempts
+        ])
         .await;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -606,6 +558,70 @@ mod tests {
             error.contains("fetch crates.io index"),
             "unexpected error: {error}"
         );
+        assert!(error.contains("500"), "{error}");
+        assert_eq!(server.join().await.len(), attempts);
+    }
+
+    #[tokio::test]
+    async fn index_retries_transport_failures_and_replaces_partial_bodies() {
+        use crate::test_server::{Loopback, Step};
+        let body = r#"{"vers":"1.0.229","yanked":true}"#;
+        let server = Loopback::start(vec![
+            Step::Drop,
+            Step::Stall {
+                status: 200,
+                body: "incomplete",
+                content_length: 64,
+            },
+            Step::Respond {
+                status: 429,
+                retry_after: Some(1),
+                body: "",
+            },
+            Step::Respond {
+                status: 200,
+                retry_after: None,
+                body,
+            },
+        ])
+        .await;
+        let entries = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            index_releases_at(&server.url, "serde"),
+        )
+        .await
+        .expect("bounded index retries")
+        .expect("complete index");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].version.to_string(), "1.0.229");
+        assert!(entries[0].yanked);
+        let requests = server.join().await;
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.head.uri.path() == "/se/rd/serde")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_request_is_final_before_any_connection() {
+        let outcome = fetch_once("http://[", std::time::Duration::from_secs(1)).await;
+        assert!(matches!(outcome, FetchOutcome::Fatal { status: None, .. }));
+    }
+
+    #[tokio::test]
+    async fn malformed_index_is_final() {
+        let server = crate::test_server::Loopback::start(vec![crate::test_server::Step::Respond {
+            status: 200,
+            retry_after: None,
+            body: "{",
+        }])
+        .await;
+        let error = index_releases_at(&server.url, "serde")
+            .await
+            .expect_err("malformed line");
+        assert!(error.to_string().contains("decode crates.io index line"));
         assert_eq!(server.join().await.len(), 1);
     }
 
@@ -652,7 +668,7 @@ mod tests {
         .await
         .expect("the fetch completes within the deadline");
         assert!(
-            matches!(outcome, FetchOutcome::Fatal(_)),
+            matches!(outcome, FetchOutcome::Fatal { .. }),
             "404 must be Fatal"
         );
         assert_eq!(server.join().await.len(), 1);
