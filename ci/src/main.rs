@@ -26,6 +26,7 @@ mod consume;
 #[cfg(test)]
 mod context_tests;
 mod dep_scan;
+mod dependency;
 mod embedded;
 mod failure;
 mod handle_copy;
@@ -249,12 +250,20 @@ async fn build_one(
                 .write(output_dir)
                 .await;
         }
-        Err(candidate) => {
+        Err(task::Stop::Dependency(first)) => {
+            let Err(task::Stop::Dependency(second)) = task::build(task).await? else {
+                return Err(stow_types::stow_error!(
+                    "dependency inputs did not reproduce in a fresh build"
+                ));
+            };
+            return first.stage(*second, output_dir).await;
+        }
+        Err(task::Stop::Source(candidate)) => {
             async_fs::write(
                 output_dir.join("failure-candidate.json"),
                 serde_json::to_vec(&failure::FailureReport {
                     build: build_run_from_env()?,
-                    candidate,
+                    candidate: *candidate,
                 })?,
             )
             .await?;
@@ -802,6 +811,17 @@ async fn validated_build_output<
             return Ok(Publication::local(proof, provisional));
         }
     };
+    if let Some(proof) = dependency::verify(
+        task,
+        &closure,
+        input_dir,
+        &verified.full_version,
+        provisional,
+    )
+    .await?
+    {
+        return Ok(Publication::local(proof, provisional));
+    }
     let mut output = stage::read_build_output(input_dir).await?;
     if output.rustc_full_version != verified.full_version {
         return Err(stow_types::stow_error!(
@@ -817,31 +837,8 @@ async fn validated_build_output<
     let previous =
         previous.filter(|prior| marker_matches_build(prior, &verified.full_version, provisional));
     let owner = closure.own_shapes().has_script() || previous.is_some();
-    let (config, index_slices) = if !owner
-        && output.consumed.is_empty()
-        && output.programs.compiled.is_empty()
-    {
-        (None, Vec::new())
-    } else {
-        let config = stow_cli::build_consume::ConsumeConfig::load()
-            .map_err(|error| error.wrap_err("load config to verify consumed artifact claims"))?;
-        let slices = consume::slices_for_task(
-            &config,
-            task,
-            consume::ScriptSlices {
-                host: output
-                    .consumed
-                    .iter()
-                    .any(|claim| claim.kind == stow_types::artifact::ArtifactKind::BuildScript),
-                owner,
-            },
-            provisional,
-            &verified.full_version,
-        )
-        .await
-        .map_err(|error| error.wrap_err("fetch index slices to verify consumed artifact claims"))?;
-        (Some(config), slices)
-    };
+    let (config, index_slices) =
+        claimed_slices(task, &output, owner, provisional, &verified.full_version).await?;
     let mut evidence =
         validate::ClaimIndex::new(&index_slices, stow_types::records::Withdrawals::load()?);
     if let Some(config) = &config {
@@ -891,6 +888,40 @@ async fn validated_build_output<
     }
     let retained = repair::retain(&mut output.plan, &inputs, candidates, siblings)?;
     Ok(Publication::Outputs(output, repairs, retained))
+}
+
+async fn claimed_slices(
+    task: &BuildTaskPayload,
+    output: &stage::BuildOutput,
+    owner: bool,
+    provisional: bool,
+    compiler: &str,
+) -> stow_types::error::Result<(
+    Option<stow_cli::build_consume::ConsumeConfig>,
+    Vec<stow_cli::build_consume::IndexSlice>,
+)> {
+    if !owner && output.consumed.is_empty() && output.programs.compiled.is_empty() {
+        Ok((None, Vec::new()))
+    } else {
+        let config = stow_cli::build_consume::ConsumeConfig::load()
+            .map_err(|error| error.wrap_err("load config to verify consumed artifact claims"))?;
+        let slices = consume::slices_for_task(
+            &config,
+            task,
+            consume::ScriptSlices {
+                host: output
+                    .consumed
+                    .iter()
+                    .any(|claim| claim.kind == stow_types::artifact::ArtifactKind::BuildScript),
+                owner,
+            },
+            provisional,
+            compiler,
+        )
+        .await
+        .map_err(|error| error.wrap_err("fetch index slices to verify consumed artifact claims"))?;
+        Ok((Some(config), slices))
+    }
 }
 
 /// Measure every planned artifact's glibc floor from its output bytes —
