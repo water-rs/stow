@@ -2626,42 +2626,125 @@ fn hash_header_file(path: &Path) -> std::io::Result<[u8; 32]> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn hash_header_input(
-    hasher: &mut blake3::Hasher,
-    meta: &fs::Metadata,
-    input: &Path,
-) -> std::io::Result<()> {
-    let modified = meta
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(std::io::Error::other)?;
-    hasher.update(&modified.as_nanos().to_le_bytes());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        hasher.update(&meta.ctime().to_le_bytes());
-        hasher.update(&meta.ctime_nsec().to_le_bytes());
-        hasher.update(&meta.ino().to_le_bytes());
-    }
-    if meta.is_dir() {
-        hasher.update(b"dir\0");
-    } else if meta.is_file() {
-        hash_field(hasher, b"file", &hash_header_file(input)?);
-    } else {
-        return Err(std::io::Error::other(format!(
-            "special file {}",
-            input.display()
-        )));
-    }
-    Ok(())
+struct HeaderInput {
+    path: PathBuf,
+    link: Option<(PathBuf, PathBuf)>,
+    meta: fs::Metadata,
+    digest: Option<[u8; 32]>,
 }
 
-/// Arm each directory before enumerating it. The entries in a linked
-/// directory can be outside the original include or pkg-config tree.
+#[cfg(any(target_os = "linux", test))]
+impl HeaderInput {
+    fn read(
+        entry: &fs::DirEntry,
+        watch: &impl Fn(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let path = entry.path();
+        let mut meta = entry.metadata()?;
+        let link = if meta.is_symlink() {
+            watch(&path)?;
+            let link = fs::read_link(&path)?;
+            let target = path.canonicalize()?;
+            meta = target.symlink_metadata()?;
+            Some((link, target))
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // Changes through another name need not notify this directory.
+                if meta.is_file() && meta.nlink() > 1 {
+                    watch(&path)?;
+                }
+            }
+            None
+        };
+        let input = link.as_ref().map_or(&path, |(_, target)| target);
+        let digest = if meta.is_file() {
+            Some(hash_header_file(input)?)
+        } else if meta.is_dir() {
+            None
+        } else {
+            return Err(std::io::Error::other(format!(
+                "special file {}",
+                input.display()
+            )));
+        };
+        Ok(Self {
+            path,
+            link,
+            meta,
+            digest,
+        })
+    }
+
+    fn append(&self, root: &Path, hasher: &mut blake3::Hasher) -> std::io::Result<()> {
+        let rel = self.path.strip_prefix(root).expect("walk stays below root");
+        hash_field(hasher, b"rel", &canonical_relative_path_bytes(rel));
+        if let Some((link, target)) = &self.link {
+            hash_field(hasher, b"sym", link.as_os_str().as_encoded_bytes());
+            hash_field(hasher, b"target", target.as_os_str().as_encoded_bytes());
+        }
+        let modified = self
+            .meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?;
+        hasher.update(&modified.as_nanos().to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            hasher.update(&self.meta.ctime().to_le_bytes());
+            hasher.update(&self.meta.ctime_nsec().to_le_bytes());
+            hasher.update(&self.meta.ino().to_le_bytes());
+        }
+        if let Some(digest) = &self.digest {
+            hash_field(hasher, b"file", digest);
+        } else {
+            hasher.update(b"dir\0");
+        }
+        Ok(())
+    }
+}
+
+/// Keep the blocking executor free for existing sandboxes. The lookup already
+/// runs on that executor, so waiting for nested work there could starve it.
 #[cfg(any(target_os = "linux", test))]
 fn scan_include_dir(
     root: &Path,
+    watch: &(impl Fn(&Path) -> std::io::Result<()> + Sync),
+) -> std::io::Result<[u8; 32]> {
+    let workers = std::thread::available_parallelism()?.get();
+    std::thread::scope(|scope| {
+        let (send, jobs) =
+            smol::channel::bounded::<(fs::DirEntry, std::sync::mpsc::Sender<_>)>(workers);
+        for _ in 0..workers {
+            let jobs = jobs.clone();
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                while let Ok((entry, reply)) = jobs.recv_blocking() {
+                    if reply.send(HeaderInput::read(&entry, watch)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        }
+        drop(jobs);
+        scan_header_tree(root, watch, |entry| {
+            let (reply, result) = std::sync::mpsc::channel();
+            send.send_blocking((entry, reply))
+                .expect("header workers live through the scan");
+            result
+        })
+    })
+}
+
+/// Arm each directory before enumerating it. Submit the whole directory
+/// through the bounded worker queue before waiting on the first result. A
+/// cold file must not idle other readers. Only the fold needs path order.
+#[cfg(any(target_os = "linux", test))]
+fn scan_header_tree(
+    root: &Path,
     watch: &impl Fn(&Path) -> std::io::Result<()>,
+    submit: impl Fn(fs::DirEntry) -> std::sync::mpsc::Receiver<std::io::Result<HeaderInput>>,
 ) -> std::io::Result<[u8; 32]> {
     let mut visited = std::collections::BTreeSet::new();
     let mut dirs = vec![root.to_owned()];
@@ -2673,40 +2756,15 @@ fn scan_include_dir(
             continue;
         }
         let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_unstable_by_key(fs::DirEntry::file_name);
-        for entry in entries {
-            let path = entry.path();
-            let rel = path.strip_prefix(root).expect("walk stays below root");
-            hash_field(&mut hasher, b"rel", &canonical_relative_path_bytes(rel));
-            let meta = entry.metadata()?;
-            let linked = meta.is_symlink();
-            let target;
-            let (input, meta) = if linked {
-                watch(&path)?;
-                let link = fs::read_link(&path)?;
-                hash_field(&mut hasher, b"sym", link.as_os_str().as_encoded_bytes());
-                target = path.canonicalize()?;
-                hash_field(
-                    &mut hasher,
-                    b"target",
-                    target.as_os_str().as_encoded_bytes(),
-                );
-                (&target, target.symlink_metadata()?)
-            } else {
-                (&path, meta)
-            };
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                // Changes through another name need not notify this directory.
-                if meta.is_file() && !linked && meta.nlink() > 1 {
-                    watch(&path)?;
-                }
-            }
-            hash_header_input(&mut hasher, &meta, input)?;
-            if meta.is_dir() {
-                dirs.push(path);
+        entries.sort_by_cached_key(fs::DirEntry::file_name);
+        let pending: Vec<_> = entries.into_iter().map(&submit).collect();
+        for result in pending {
+            let input = result
+                .recv()
+                .expect("each header worker returns its result")?;
+            input.append(root, &mut hasher)?;
+            if input.meta.is_dir() {
+                dirs.push(input.path);
             }
         }
     }
@@ -2773,7 +2831,7 @@ fn fingerprint_linux_system_headers(usr_root: &Path) -> Result<Option<[u8; 32]>,
 #[cfg(any(target_os = "linux", test))]
 fn scan_linux_system_headers(
     usr_root: &Path,
-    watch: &impl Fn(&Path) -> std::io::Result<()>,
+    watch: &(impl Fn(&Path) -> std::io::Result<()> + Sync),
 ) -> Result<Option<[u8; 32]>, String> {
     let roots = collect_linux_system_roots(usr_root, watch)
         .map_err(|e| format!("discover system headers under {}: {e}", usr_root.display()))?;
@@ -6635,6 +6693,39 @@ mod tests {
     }
 
     #[test]
+    fn header_reads_overlap_but_fold_in_tree_order() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::write(root.join("b.h"), b"second").unwrap();
+        std::fs::write(root.join("a.h"), b"first").unwrap();
+        std::fs::write(root.join("c.h"), b"third").unwrap();
+        let watch = |_: &Path| Ok(());
+        let expected = super::scan_include_dir(root, &watch).unwrap();
+        // A slow first read must not prevent a second worker from starting
+        // the third. Keep a sender alive only until that third submission.
+        let first = RefCell::new(None);
+        let actual = super::scan_header_tree(root, &watch, |entry| {
+            let (send, recv) = mpsc::channel();
+            let value = super::HeaderInput::read(&entry, &watch);
+            if entry.file_name() == "a.h" {
+                first.replace(Some((send, value)));
+            } else {
+                send.send(value).unwrap();
+                if entry.file_name() == "c.h" {
+                    let (send, value) = first.take().expect("a.h must already be in flight");
+                    send.send(value).unwrap();
+                }
+            }
+            recv
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn header_bytes_change_the_key_even_with_identical_metadata() {
         let tmp = tempfile::tempdir().unwrap();
         let roots = OutputRoots::new(tmp.path().join("target"), None);
@@ -6643,7 +6734,14 @@ mod tests {
         let frozen = input.metadata().unwrap();
         let key = || {
             let mut hasher = blake3::Hasher::new();
-            super::hash_header_input(&mut hasher, &frozen, &input).unwrap();
+            let entry = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let mut header = super::HeaderInput::read(&entry, &|_| Ok(())).unwrap();
+            header.meta = frozen.clone();
+            header.append(tmp.path(), &mut hasher).unwrap();
             cache_key_with_linux_headers(&roots, Some(*hasher.finalize().as_bytes()))
         };
         let old = key();
