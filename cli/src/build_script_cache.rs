@@ -2728,28 +2728,43 @@ fn scan_include_dir(
             })?;
         }
         drop(jobs);
-        scan_header_tree(root, watch, |entry| {
+        scan_header_tree(root, watch, workers, |entry| {
             let (reply, result) = std::sync::mpsc::channel();
             send.send_blocking((entry, reply))
                 .expect("header workers live through the scan");
-            result
+            move || {
+                result
+                    .recv()
+                    .expect("each header worker returns its result")
+            }
         })
     })
 }
 
-/// Arm each directory before enumerating it. Submit the whole directory
-/// through the bounded worker queue before waiting on the first result. A
-/// cold file must not idle other readers. Only the fold needs path order.
+/// Discover the next directory without waiting on file contents. The sorted
+/// stack still selects the same path when two names reach the same tree.
 #[cfg(any(target_os = "linux", test))]
-fn scan_header_tree(
+fn scan_header_tree<F: FnOnce() -> std::io::Result<HeaderInput>>(
     root: &Path,
     watch: &impl Fn(&Path) -> std::io::Result<()>,
-    submit: impl Fn(fs::DirEntry) -> std::sync::mpsc::Receiver<std::io::Result<HeaderInput>>,
+    workers: usize,
+    submit: impl Fn(fs::DirEntry) -> F,
 ) -> std::io::Result<[u8; 32]> {
     let mut visited = std::collections::BTreeSet::new();
     let mut dirs = vec![root.to_owned()];
+    let mut pending = std::collections::VecDeque::new();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"include-dir-v2\0");
+    let mut fold = |(directory, read): (bool, F)| {
+        let input = read()?;
+        if directory != input.meta.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "header entry changed type during fingerprinting: {}",
+                input.path.display()
+            )));
+        }
+        input.append(root, &mut hasher)
+    };
     while let Some(dir) = dirs.pop() {
         watch(&dir)?;
         if !visited.insert(dir.canonicalize()?) {
@@ -2757,17 +2772,23 @@ fn scan_header_tree(
         }
         let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_cached_key(fs::DirEntry::file_name);
-        let pending: Vec<_> = entries.into_iter().map(&submit).collect();
-        for result in pending {
-            let input = result
-                .recv()
-                .expect("each header worker returns its result")?;
-            input.append(root, &mut hasher)?;
-            if input.meta.is_dir() {
-                dirs.push(input.path);
+        // Carry the current directory and one result per worker across the
+        // boundary. The bounded job queue limits work in flight, and even
+        // with a stalled first file we buffer at most two directories plus
+        // that allowance, never the whole tree.
+        let drain = pending.len().saturating_sub(workers);
+        for entry in entries {
+            let kind = entry.file_type()?;
+            let directory =
+                kind.is_dir() || (kind.is_symlink() && entry.path().metadata()?.is_dir());
+            if directory {
+                dirs.push(entry.path());
             }
+            pending.push_back((directory, submit(entry)));
         }
+        pending.drain(..drain).try_for_each(&mut fold)?;
     }
+    pending.into_iter().try_for_each(fold)?;
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -6694,35 +6715,89 @@ mod tests {
 
     #[test]
     fn header_reads_overlap_but_fold_in_tree_order() {
-        use std::cell::RefCell;
-        use std::sync::mpsc;
+        use std::cell::Cell;
 
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         std::fs::write(root.join("b.h"), b"second").unwrap();
         std::fs::write(root.join("a.h"), b"first").unwrap();
         std::fs::write(root.join("c.h"), b"third").unwrap();
+        std::fs::create_dir(root.join("left")).unwrap();
+        std::fs::create_dir(root.join("right")).unwrap();
+        std::fs::write(root.join("left/x.h"), b"left").unwrap();
+        std::fs::write(root.join("right/y.h"), b"right").unwrap();
         let watch = |_: &Path| Ok(());
-        let expected = super::scan_include_dir(root, &watch).unwrap();
-        // A slow first read must not prevent a second worker from starting
-        // the third. Keep a sender alive only until that third submission.
-        let first = RefCell::new(None);
-        let actual = super::scan_header_tree(root, &watch, |entry| {
-            let (send, recv) = mpsc::channel();
+        // Each sorted directory precedes its descendants, with siblings
+        // visited in stack order.
+        let order = [
+            "a.h",
+            "b.h",
+            "c.h",
+            "left",
+            "right",
+            "right/y.h",
+            "left/x.h",
+        ];
+        // The digest includes directory and file mtimes. Fix them after
+        // creating the children so all three scans see the same inputs.
+        let modified = std::time::UNIX_EPOCH;
+        let times = std::fs::FileTimes::new().set_modified(modified);
+        for name in order.iter().rev() {
+            std::fs::set_times(root.join(name), times).unwrap();
+        }
+        let mut expected = blake3::Hasher::new();
+        expected.update(b"include-dir-v2\0");
+        for name in order {
+            let path = root.join(name);
+            let entry = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.path() == path)
+                .unwrap();
+            let input = super::HeaderInput::read(&entry, &watch).unwrap();
+            assert_eq!(input.meta.modified().unwrap(), modified, "{name}");
+            input.append(root, &mut expected).unwrap();
+        }
+        let expected = *expected.finalize().as_bytes();
+        // Model a read that cannot complete until the next directory starts.
+        // An early wait fails immediately instead of hanging the test.
+        let started = &Cell::new(0);
+        let actual = super::scan_header_tree(root, &watch, 2, |entry| {
+            started.set(started.get() + 1);
+            let name = entry.file_name();
             let value = super::HeaderInput::read(&entry, &watch);
-            if entry.file_name() == "a.h" {
-                first.replace(Some((send, value)));
-            } else {
-                send.send(value).unwrap();
-                if entry.file_name() == "c.h" {
-                    let (send, value) = first.take().expect("a.h must already be in flight");
-                    send.send(value).unwrap();
+            move || {
+                if name == "a.h" {
+                    assert!(started.get() >= 6);
+                } else if name == "y.h" {
+                    assert_eq!(started.get(), 7);
                 }
+                value
             }
-            recv
         })
         .unwrap();
         assert_eq!(actual, expected);
+        assert_eq!(super::scan_include_dir(root, &watch).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_header_replaced_by_a_subtree_cannot_seed_a_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("a.h");
+        std::fs::write(&input, b"file").unwrap();
+        let watch = |_: &Path| Ok(());
+        let result = super::scan_header_tree(root.path(), &watch, 1, |_| {
+            std::fs::remove_file(&input).unwrap();
+            std::fs::create_dir(&input).unwrap();
+            std::fs::write(input.join("nested.h"), b"subtree").unwrap();
+            let entry = std::fs::read_dir(root.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            move || super::HeaderInput::read(&entry, &watch)
+        });
+        assert!(result.unwrap_err().to_string().contains("changed type"));
     }
 
     #[test]
