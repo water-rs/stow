@@ -113,12 +113,29 @@ pub fn repin(old: &ResolvedTaskGraph, resolved: &ResolvedTaskGraph) -> Result<Re
             continue;
         }
         let j = locate(i)?;
-        if next.task_id(i) != resolved.task_id(j)
-            || next.nodes()[i].explicit_spelling != resolved.nodes()[j].explicit_spelling
-        {
-            return Err(stow_error!("script resolution disagrees on dependency {i}"));
+        let retained = &next.nodes()[i];
+        let cargo = &resolved.nodes()[j];
+        if next.task_id(i) != resolved.task_id(j) {
+            return Err(stow_error!(
+                "script resolution changed the dependency graph for {} at {i}",
+                retained.identity.crate_name
+            ));
         }
-        verify.extend(&next.nodes()[i].dependencies);
+        // Cargo sees the library minimum. A signed script or another
+        // consumer can require both invocations of this exact target.
+        if retained.explicit_spelling != cargo.explicit_spelling
+            && (retained.explicit_spelling < cargo.explicit_spelling
+                || retained.identity.host_side
+                || old.task_id(i) != next.task_id(i)
+                || retained.identity.profile.effective().is_some()
+                || !native_target(retained.identity.target.as_str())?)
+        {
+            return Err(stow_error!(
+                "script resolution disagrees on invocation spelling for {} at {i}",
+                retained.identity.crate_name
+            ));
+        }
+        verify.extend(&retained.dependencies);
     }
     if next.task_id(0) != old.task_id(0) && !next.adds_script_pins_to(old) {
         return Err(stow_error!("no unique shared-script change"));
