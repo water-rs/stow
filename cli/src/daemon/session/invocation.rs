@@ -1,7 +1,7 @@
 //! The one door a request passes before the daemon acts on it.
 //!
 //! A frame's contents are the sender's word. [`VerifiedInvocation`] can
-//! only be obtained from [`VerifiedInvocation::verify`], so every handler
+//! only be obtained from [`VerifiedInvocation::verify_plan`], so every handler
 //! that takes one has seen the checks pass; a failed check is a
 //! [`Refusal`] naming the field.
 
@@ -195,10 +195,22 @@ impl RefusalPolicy {
 pub struct VerifiedInvocation {
     driver: InvocationDriver,
     args: Vec<OsString>,
+    original: usize,
     pub(super) lookup: crate::RustcLookup,
 }
 
 impl VerifiedInvocation {
+    #[cfg(test)]
+    pub async fn verify(
+        toolchain: &Arc<BuildToolchain>,
+        roots: Option<&OutputRoots>,
+        executable: OsString,
+        args: Vec<OsString>,
+        env: &InvocationEnv,
+    ) -> Result<Self, Refusal> {
+        Self::verify_plan(toolchain, roots, executable, args.len(), args, env).await
+    }
+
     /// Check one request's fields against the build.
     ///
     /// The executable must be the build's rustc, or the configured
@@ -212,10 +224,11 @@ impl VerifiedInvocation {
     /// # Errors
     ///
     /// A [`Refusal`] naming the first field that failed.
-    pub async fn verify(
+    pub(super) async fn verify_plan(
         toolchain: &Arc<BuildToolchain>,
         roots: Option<&OutputRoots>,
         executable: OsString,
+        original: usize,
         args: Vec<OsString>,
         env: &InvocationEnv,
     ) -> Result<Self, Refusal> {
@@ -247,14 +260,30 @@ impl VerifiedInvocation {
                         ),
                     ));
                 };
-                let rustc_args = match &driver {
-                    InvocationDriver::Rustc => args.as_slice(),
-                    InvocationDriver::ClippyDriver(_)
-                    | InvocationDriver::CustomWorkspaceWrapper(_) => args.get(1..).unwrap_or(&[]),
-                };
-                let expanded = stow_types::rustc::expand_response_files(rustc_args, Some(&cwd));
-                let scan_args = expanded.as_deref().unwrap_or(rustc_args);
-                let compiler_dirs = out_dir_args(scan_args);
+                let opaque = matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_));
+                let prefix = usize::from(!matches!(driver, InvocationDriver::Rustc));
+                let mut snapshot = None;
+                let mut boundary = original;
+                let is_response = |value: &OsString| value.as_encoded_bytes().starts_with(b"@");
+                if args[prefix..].iter().any(is_response) {
+                    // The output checks, both lookup passes and rustc must see
+                    // the same contents. Keep the driver's prefix intact.
+                    let expand = |part: &[OsString]| {
+                        stow_types::rustc::expand_response_files(part, Some(&cwd))
+                            .map_err(|reason| refuse(Field::OutDir, reason))
+                    };
+                    let mut verified = args[..prefix].to_vec();
+                    verified.extend(expand(&args[prefix..original])?);
+                    boundary = verified.len();
+                    verified.extend(expand(&args[original..])?);
+                    // rustc expands only one level. An inner @ moved to argv
+                    // would make it read an unchecked second file.
+                    if !opaque && verified[prefix..].iter().any(is_response) {
+                        return Err(refuse(Field::OutDir, "nested rustc response argument".to_owned()));
+                    }
+                    snapshot = Some(verified);
+                }
+                let compiler_dirs = out_dir_args(&snapshot.as_deref().unwrap_or(&args)[prefix..]);
                 let named = compiler_dirs.iter().map(PathBuf::from).chain(out_dir);
                 for path in named {
                     let Some(roots) = &roots else {
@@ -270,16 +299,19 @@ impl VerifiedInvocation {
                         .contain(&path, &cwd)
                         .map_err(|reason| refuse(Field::OutDir, reason))?;
                 }
-                let remap = compiler_dirs.last().filter(|_| {
-                    !matches!(driver, InvocationDriver::CustomWorkspaceWrapper(_))
-                }).map(|dir| stow_types::rustc::compiler_output_remap(Path::new(dir)));
-                let mut args = args;
-                args.extend(remap);
-                Ok((driver, args))
+                if opaque {
+                    // Custom wrappers own their argv and always run uncached.
+                    return Ok((driver, args, original));
+                }
+                let remap = compiler_dirs.last()
+                    .map(|dir| stow_types::rustc::compiler_output_remap(Path::new(dir)));
+                let mut verified = snapshot.unwrap_or(args);
+                verified.extend(remap);
+                Ok((driver, verified, boundary))
             })
             .await
         };
-        let (driver, args) = checked.map_err(|error| {
+        let (driver, args, original) = checked.map_err(|error| {
             refuse(
                 Field::Executable,
                 format!("the check did not finish: {error}"),
@@ -288,6 +320,7 @@ impl VerifiedInvocation {
         Ok(Self {
             driver,
             args,
+            original,
             lookup: crate::RustcLookup::default(),
         })
     }
@@ -296,8 +329,8 @@ impl VerifiedInvocation {
     /// whose DWARF we can rebase. Leave its paths to rustc. Only remove
     /// mappings the daemon added, preserving the user's flags and the
     /// closure search paths even when they use the same spelling.
-    pub(super) fn keep_local_paths(&mut self, original: usize) {
-        let added = self.args.split_off(original);
+    pub(super) fn keep_local_paths(&mut self) {
+        let added = self.args.split_off(self.original);
         self.args.extend(
             added
                 .into_iter()
@@ -669,6 +702,56 @@ mod tests {
                 resolved.display()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn response_contents_are_shared_by_path_checks_lookup_and_compilation() {
+        let toolchain = BuildToolchain::for_tests().await;
+        let work = tempfile::tempdir().unwrap();
+        let roots = OutputRoots::new(work.path().to_owned(), None);
+        let env = InvocationEnv::in_dir(work.path());
+        let rsp = work.path().join("args.rsp");
+        let requested = [
+            "--crate-name",
+            "verified",
+            "--out-dir",
+            ".",
+            "--remap-path-prefix=src=caller",
+        ];
+        std::fs::write(&rsp, requested.join("\n")).unwrap();
+        let mut unit = VerifiedInvocation::verify_plan(
+            &toolchain,
+            Some(&roots),
+            OsString::from("rustc"),
+            1,
+            vec!["@args.rsp".into(), "--remap-path-prefix=src=session".into()],
+            &env,
+        )
+        .await
+        .unwrap();
+        std::fs::write(&rsp, "--out-dir\n../other").unwrap();
+        assert_eq!(unit.rustc_args(), unit.args());
+        assert_eq!(&unit.args()[..requested.len()], &requested);
+        unit.keep_local_paths();
+        assert_eq!(unit.args(), &requested);
+        assert_eq!(unit.rustc_args(), &requested);
+    }
+
+    #[tokio::test]
+    async fn nested_response_arguments_cannot_become_another_response_file() {
+        let toolchain = BuildToolchain::for_tests().await;
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("args.rsp"), "@second.rsp").unwrap();
+        let refusal = VerifiedInvocation::verify(
+            &toolchain,
+            None,
+            OsString::from("rustc"),
+            vec!["@args.rsp".into()],
+            &InvocationEnv::in_dir(work.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(refusal.to_string().contains("nested rustc response"));
     }
 
     #[tokio::test]

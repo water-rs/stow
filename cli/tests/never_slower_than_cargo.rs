@@ -796,7 +796,7 @@ fn serve_stub_connection(mut stream: std::os::unix::net::UnixStream, stub: &Stub
                     Answer::Compile(command)
                 }
             }
-            Request::DepInfoProbed(_) => Answer::Failed {
+            Request::DepInfoProbed(_) | Request::CompilerStopped => Answer::Failed {
                 message: "the stub daemon never requests a dep-info probe".to_owned(),
             },
             Request::Describe(_) => {

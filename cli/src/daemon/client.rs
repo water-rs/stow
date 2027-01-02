@@ -605,12 +605,29 @@ pub enum PlanDecision {
     DepInfoProbe {
         /// The rustc executable to run.
         executable: PathBuf,
-        /// Base probe arguments (without `--emit=dep-info=...`).
+        /// Outputs to observe from the real compile.
+        expansion: Option<crate::daemon::wrapper::Expansion>,
+        /// Compiler arguments for the probe.
         args: Vec<OsString>,
         /// Writable directory inside the build's target/build roots for the
         /// temporary `.d` file.
         temp_dir: PathBuf,
     },
+}
+
+pub fn final_decision(answer: Answer) -> std::result::Result<Decision, String> {
+    match answer {
+        Answer::Served(output) => Ok(Decision::Served(output)),
+        Answer::Compile(command) => Ok(Decision::Compile {
+            executable: command.executable()?,
+            args: command.args()?,
+            capture_diagnostics: command.capture_diagnostics,
+        }),
+        Answer::Failed { message } => Err(message),
+        other => Err(format!(
+            "the daemon answered a dep-info probe report with {other:?}, which is not a final decision"
+        )),
+    }
 }
 
 /// What the daemon decided for a rustc invocation.
@@ -1435,7 +1452,9 @@ pub trait Conversation {
                 executable,
                 args,
                 temp_dir,
+                expansion,
             } => Ok(PlanDecision::DepInfoProbe {
+                expansion,
                 executable: os_bytes::decode(&executable).map(PathBuf::from)?,
                 args: args
                     .iter()
@@ -1457,26 +1476,9 @@ pub trait Conversation {
     /// # Errors
     ///
     /// Transport failures, a daemon failure, or a non-final answer variant.
-    fn dep_info_probed(
-        &mut self,
-        mut probe: impl FnMut() -> DepInfoProbed,
-    ) -> std::result::Result<Decision, String> {
-        let mut answer = Conversation::exchange(self, &WrapperRequest::DepInfoProbed(probe()))?;
-        if matches!(answer, Answer::RepeatExpansion) {
-            answer = Conversation::exchange(self, &WrapperRequest::DepInfoProbed(probe()))?;
-        }
-        match answer {
-            Answer::Served(output) => Ok(Decision::Served(output)),
-            Answer::Compile(command) => Ok(Decision::Compile {
-                executable: command.executable()?,
-                args: command.args()?,
-                capture_diagnostics: command.capture_diagnostics,
-            }),
-            Answer::Failed { message } => Err(message),
-            other => Err(format!(
-                "the daemon answered a dep-info probe report with {other:?}, which is not a final decision"
-            )),
-        }
+    fn dep_info_probed(&mut self, probe: DepInfoProbed) -> std::result::Result<Decision, String> {
+        let answer = Conversation::exchange(self, &WrapperRequest::DepInfoProbed(probe))?;
+        final_decision(answer)
     }
 
     /// Report the compile the daemon asked for and wait for its receipt.
@@ -1493,9 +1495,11 @@ pub trait Conversation {
         compile_time: Duration,
         diagnostics: RustcDiagnostics,
         diagnostics_truncated: bool,
+        repeated_expansion: Option<[u8; 32]>,
     ) -> std::result::Result<(), String> {
         let report = Compiled {
             success,
+            repeated_expansion,
             compile_millis: crate::duration_millis(compile_time),
             diagnostics,
             diagnostics_truncated,
@@ -2246,7 +2250,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_allows_one_expansion_repeat() {
+    fn conversation_accepts_only_one_probe() {
         use std::ffi::{OsStr, OsString};
         use std::io::Write as _;
         use std::path::PathBuf;
@@ -2267,6 +2271,7 @@ mod tests {
 
             let probe_reply =
                 super::encode(&super::Response::Answer(super::Answer::DepInfoProbe {
+                    expansion: None,
                     executable: super::os_bytes::encode(OsStr::new("/toolchain/bin/rustc")),
                     args: vec![
                         super::os_bytes::encode(OsStr::new("--crate-name")),
@@ -2281,7 +2286,7 @@ mod tests {
             assert_eq!(
                 probed,
                 super::WrapperRequest::DepInfoProbed(super::DepInfoProbed {
-                    mir_digest: None,
+                    expansion_sha256: None,
                     dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
                     error: None,
                 })
@@ -2297,13 +2302,9 @@ mod tests {
             daemon_end.write_all(&served).expect("write served");
 
             // A second probe reply to `DepInfoProbed` must be rejected by the client.
-            let repeat =
-                super::encode(&super::Response::Answer(super::Answer::RepeatExpansion)).unwrap();
-            for _ in 0..2 {
-                let report = read(&mut daemon_end);
-                assert!(matches!(report, super::WrapperRequest::DepInfoProbed(_)));
-                daemon_end.write_all(&repeat).unwrap();
-            }
+            let report = read(&mut daemon_end);
+            assert!(matches!(report, super::WrapperRequest::DepInfoProbed(_)));
+            daemon_end.write_all(&probe_reply).unwrap();
         });
 
         let mut stream = super::SyncWrapperStream::new(
@@ -2324,6 +2325,7 @@ mod tests {
                 executable,
                 args,
                 temp_dir,
+                expansion: None,
             } => {
                 assert_eq!(executable, PathBuf::from("/toolchain/bin/rustc"));
                 assert_eq!(
@@ -2336,8 +2338,8 @@ mod tests {
         }
 
         let second = stream
-            .dep_info_probed(|| super::DepInfoProbed {
-                mir_digest: None,
+            .dep_info_probed(super::DepInfoProbed {
+                expansion_sha256: None,
                 dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
                 error: None,
             })
@@ -2348,8 +2350,8 @@ mod tests {
         }
 
         let rejected = stream
-            .dep_info_probed(|| super::DepInfoProbed {
-                mir_digest: None,
+            .dep_info_probed(super::DepInfoProbed {
+                expansion_sha256: None,
                 dep_info: None,
                 error: Some("err".to_owned()),
             })
