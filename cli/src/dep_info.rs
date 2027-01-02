@@ -356,7 +356,13 @@ pub fn expansion_output(parsed: &ParsedRustcArgs, host: &str) -> Option<Expansio
         let base = path.file_name()?.to_str()?;
         (path.parent()? == parsed.out_dir.as_deref()?).then(|| base.to_owned())
     };
-    if parsed.emit.contains("metadata")
+    // An external linker can still be writing an image after rustc has
+    // announced metadata, even after killing rustc. Wait for the final
+    // archive or dynamic library in that case, including mixed crates.
+    let links_image =
+        parsed.emits_link() && (parsed.produces_dynamic_library() || parsed.produces_cdylib());
+    if !links_image
+        && parsed.emit.contains("metadata")
         && (parsed.produces_rlib() || parsed.produces_dynamic_library())
     {
         return Some(ExpansionOutput::Metadata(name(
@@ -2622,6 +2628,42 @@ mod tests {
             lookup(std::slice::from_ref(&v1_entry)),
             DirectSnapshotLookup::NeedProbe
         ));
+    }
+
+    #[test]
+    fn expansion_waits_for_every_image_linker_even_with_an_rlib() {
+        use super::ExpansionOutput::{Archive, Dynamic, Metadata};
+        let dir = tempfile::tempdir().unwrap();
+        let output = |kinds: &str, emit: &str| {
+            let parsed = ParsedRustcArgs::parse(&args(&[
+                "--crate-name",
+                "sample",
+                "--crate-type",
+                kinds,
+                "--emit",
+                emit,
+                "-Cmetadata=abc",
+                "--out-dir",
+                dir.path().to_str().unwrap(),
+                "lib.rs",
+            ]))
+            .unwrap();
+            super::expansion_output(&parsed, "x86_64-unknown-linux-gnu")
+        };
+        let all = "dep-info,metadata,link";
+        for mixed in ["rlib,cdylib", "cdylib,lib", "lib,dylib"] {
+            assert!(matches!(output(mixed, all), Some(Archive(_))));
+            assert!(matches!(
+                output(mixed, "dep-info,metadata"),
+                Some(Metadata(_))
+            ));
+        }
+        for image in ["dylib", "proc-macro"] {
+            assert!(matches!(output(image, all), Some(Dynamic(_))));
+        }
+        assert!(matches!(output("rlib", all), Some(Metadata(_))));
+        assert!(matches!(output("rlib,staticlib", all), Some(Metadata(_))));
+        assert_eq!(output("cdylib", all), None);
     }
 
     #[test]

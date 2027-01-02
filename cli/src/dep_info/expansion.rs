@@ -34,8 +34,8 @@ fn read_evidence(
             .read_until(b'\n', prefix)
             .map_err(|e| e.to_string())?;
         if len == 0 {
-            // A driver may not announce metadata. In particular a link-only
-            // invocation has to finish before its embedded metadata exists.
+            // A driver may omit notifications. An image-producing command
+            // must also finish before ownership can leave its linker.
             let status = child.wait().map_err(|e| e.to_string())?;
             if !status.success() {
                 return Err(format!("compiler exited with {status}"));
@@ -350,6 +350,52 @@ mod tests {
         ] {
             assert!(change(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn expansion_rejects_metadata_followed_by_a_link_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let source = dir.join("lib.rs");
+        std::fs::write(&source, "pub fn value() -> u32 { 7 }").unwrap();
+        let mut command = Command::new("rustc");
+        if cfg!(target_os = "linux") {
+            command.args(["-C", stow_types::rustc::MOLD_LINK_ARG]);
+        }
+        let mut child = Compiler(
+            command
+                .args([
+                    "--crate-name=sample",
+                    "--crate-type=rlib,cdylib",
+                    "--emit=dep-info,metadata,link",
+                    "--error-format=json",
+                    "--json=artifacts",
+                    "-Cmetadata=abc",
+                    "-lstow_absent_expansion_test_library",
+                    "--out-dir",
+                ])
+                .arg(dir)
+                .arg(source)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+        let mut prefix = Vec::new();
+        let expansion = Expansion {
+            dep_info: "sample.d".into(),
+            output: ExpansionOutput::Archive("libsample.rlib".into()),
+        };
+        let error =
+            read_evidence(&mut child.0, &mut stderr, &mut prefix, dir, &expansion).unwrap_err();
+        assert!(error.starts_with("compiler exited with"), "{error}");
+        assert!(
+            prefix
+                .split(|&b| b == b'\n')
+                .any(|line| emitted_metadata(line, &dir.join("libsample.rmeta"))),
+            "{}",
+            String::from_utf8_lossy(&prefix)
+        );
     }
 
     #[test]

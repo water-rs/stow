@@ -423,9 +423,9 @@ pub struct Expansion {
 pub enum ExpansionOutput {
     /// Rust metadata emitted alongside dep-info, before code generation.
     Metadata(String),
-    /// A link-only Rust archive, including its embedded metadata.
+    /// A completed Rust archive, including its embedded metadata.
     Archive(String),
-    /// The embedded Rust metadata of a link-only dynamic library.
+    /// The embedded Rust metadata of a completed dynamic library.
     Dynamic(String),
 }
 
