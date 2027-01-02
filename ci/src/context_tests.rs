@@ -379,15 +379,22 @@ fn resolver_at(cargo_home: &Path) -> stow_resolver::Resolver {
 /// `target/debug` copies unlinks the path out from under a test binary
 /// executing it concurrently — under nextest that left a running
 /// `stow-cli` whose `current_exe` read `stow-cli (deleted)`, and its
-/// drain re-exec failed ENOENT (stow#588). A private
-/// `CARGO_TARGET_DIR` still gets sccache and the warm registry but
-/// never touches `target/debug`; `once_per_run` covers the
-/// sibling-process half of the same hazard inside it.
+/// drain re-exec failed ENOENT (stow#588). Keep the executable paths
+/// private. Cargo can share intermediate artifacts with the suite.
+/// `once_per_run` covers the sibling-process half of the same hazard.
 fn context_target_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crate dir has a parent")
         .join("target/context-tests")
+}
+
+fn workspace_layout() -> cargo_metadata::Metadata {
+    cargo_metadata::MetadataCommand::new()
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .no_deps()
+        .exec()
+        .expect("read workspace build and target directories")
 }
 
 /// Run `build` at most once per test run.
@@ -455,22 +462,26 @@ struct ContextTools {
 fn context_tools() -> &'static ContextTools {
     static TOOLS: OnceLock<ContextTools> = OnceLock::new();
     TOOLS.get_or_init(|| {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crate dir has a parent");
         let dir = context_target_dir();
         let shim = "stow-rustc-shim";
         let runtime = "stow-cli";
         let capture = "stow-build";
         once_per_run(&dir, "tools", test_run_id().as_deref(), || {
+            // Resolve the build directory before changing the target directory.
+            // Cargo defaults the former to the latter when it isn't configured.
+            let layout = workspace_layout();
+            assert_ne!(layout.target_directory.as_std_path(), dir);
+            let build = layout
+                .build_directory
+                .expect("cargo metadata omitted build_directory");
             let status = std::process::Command::new("cargo")
                 .args(["build", "--config=profile.dev.debug=0"])
                 .args(["-p", "stow-resolver", "--bin", shim])
                 .args(["-p", runtime, "--bin", runtime])
                 .args(["-p", capture, "--bin", capture])
-                .current_dir(workspace)
+                .current_dir(layout.workspace_root)
                 .env("CARGO_TARGET_DIR", &dir)
-                .env("CARGO_BUILD_BUILD_DIR", &dir)
+                .env("CARGO_BUILD_BUILD_DIR", build)
                 .status()
                 .expect("build context test tools");
             assert!(status.success(), "cargo build context test tools failed");
@@ -496,16 +507,13 @@ pub fn build_binaries() -> (PathBuf, PathBuf) {
 /// from under a concurrent test and its drain re-exec failed ENOENT).
 #[test]
 fn context_builds_leave_the_shared_debug_binaries_untouched() {
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crate dir has a parent")
-        .to_path_buf();
+    let shared_dir = workspace_layout().target_directory.join("debug");
     let exe = std::env::consts::EXE_SUFFIX;
     let shared: Vec<(PathBuf, std::time::SystemTime, u64)> =
         ["stow-cli", "stow-build", "stow-rustc-shim"]
             .iter()
             .filter_map(|name| {
-                let path = workspace.join(format!("target/debug/{name}{exe}"));
+                let path = shared_dir.join(format!("{name}{exe}")).into_std_path_buf();
                 std::fs::metadata(&path)
                     .ok()
                     .map(|meta| (path, meta.modified().expect("mtime"), meta.len()))
