@@ -117,7 +117,8 @@ async fn no_entry_point_reaches_the_network_with_the_remote_cache_off() {
             "{mode:?}: index refresh"
         );
         assert!(
-            crate::index::confirmed_slice(&config, bundle.target, bundle.rustc_version)
+            crate::index::ConfirmedSlices::default()
+                .fetch(&config, bundle.target, bundle.rustc_version, None)
                 .await
                 .is_err(),
             "{mode:?}: confirmed index pull"

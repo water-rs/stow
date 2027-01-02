@@ -25,6 +25,7 @@ pub fn candidates<'a>(
     plans: &[PlannedArtifact],
     previous: Option<&'a BuildRecords>,
     slices: &'a [IndexSlice],
+    policy: &Withdrawals,
 ) -> Result<Vec<Candidate<'a>>> {
     let Some(previous) = previous else {
         return Ok(Vec::new());
@@ -38,18 +39,6 @@ pub fn candidates<'a>(
     let Some(missing) = index.outputs.missing.get(&task.task_id) else {
         return Ok(Vec::new());
     };
-    select(task, plans, previous, slice, missing, &Withdrawals::load()?)
-}
-
-fn select<'a>(
-    task: &BuildTaskPayload,
-    plans: &[PlannedArtifact],
-    previous: &'a BuildRecords,
-    slice: &'a IndexSlice,
-    missing: &std::collections::BTreeMap<String, stow_types::index::TaskOutput>,
-    policy: &Withdrawals,
-) -> Result<Vec<Candidate<'a>>> {
-    let index = &slice.index;
     let mut candidates = Vec::new();
     for (at, plan) in plans.iter().enumerate() {
         if plan.kind == ArtifactKind::BuildScript || missing.contains_key(&plan.compile_key) {
@@ -181,7 +170,14 @@ mod tests {
         plans[0].compile_millis += 1;
         let repair = plans[1].compile_key.clone();
         let slices = [slice];
-        let rows = candidates(&task, &plans, Some(&prior), &slices).unwrap();
+        let rows = candidates(
+            &task,
+            &plans,
+            Some(&prior),
+            &slices,
+            &Withdrawals::default(),
+        )
+        .unwrap();
         let retained = retain(&mut plans, &[], rows, vec![old]).unwrap();
         assert_eq!(retained, prior.artifacts[..2]);
         assert_eq!(plans.len(), 1);
@@ -192,9 +188,15 @@ mod tests {
     fn stale_marker_missing_shape_or_wrong_owner_does_not_move_a_tag_back() {
         let (mut task, plans, mut prior, mut slice) = fixture();
         let check = |task: &BuildTaskPayload, prior: &BuildRecords, slice: &IndexSlice| {
-            candidates(task, &plans, Some(prior), std::slice::from_ref(slice))
-                .unwrap()
-                .len()
+            candidates(
+                task,
+                &plans,
+                Some(prior),
+                std::slice::from_ref(slice),
+                &Withdrawals::default(),
+            )
+            .unwrap()
+            .len()
         };
         assert_eq!(check(&task, &prior, &slice), 1);
         task.task_id.push('x');
@@ -211,8 +213,14 @@ mod tests {
     fn a_new_withdrawal_takes_effect_before_the_next_index_export() {
         let (task, plans, prior, slice) = fixture();
         let policy = Withdrawals::parse(&prior.artifacts[0].bundle_digest).unwrap();
-        let missing = &slice.index.outputs.missing[&task.task_id];
-        let rows = select(&task, &plans, &prior, &slice, missing, &policy).unwrap();
+        let rows = candidates(
+            &task,
+            &plans,
+            Some(&prior),
+            std::slice::from_ref(&slice),
+            &policy,
+        )
+        .unwrap();
         assert_eq!(rows.len(), 0);
     }
 
@@ -234,7 +242,14 @@ mod tests {
         plans[1].dependency_compile_keys_json = edge(&plans[0], "a");
         let old = config(&plans[0]);
         let slices = [slice];
-        let rows = candidates(&task, &plans, Some(&prior), &slices).unwrap();
+        let rows = candidates(
+            &task,
+            &plans,
+            Some(&prior),
+            &slices,
+            &Withdrawals::default(),
+        )
+        .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
             retain(&mut plans, &[], rows, vec![old]).unwrap(),

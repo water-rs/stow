@@ -60,7 +60,10 @@ pub fn write_artifact_notifications(
 /// the same way the CLI does — opaque so the builder goes through the same
 /// entry points a user invocation would.
 #[derive(Debug)]
-pub struct ConsumeConfig(StowConfig);
+pub struct ConsumeConfig {
+    config: StowConfig,
+    slices: crate::index::ConfirmedSlices,
+}
 
 impl ConsumeConfig {
     /// Load the config from the environment exactly as the CLI does.
@@ -75,14 +78,17 @@ impl ConsumeConfig {
     ///
     /// Returns an error when the environment config is invalid.
     pub fn load() -> stow_types::error::Result<Self> {
-        StowConfig::load(StateDb::closed()).map(Self)
+        Ok(Self {
+            config: StowConfig::load(StateDb::closed())?,
+            slices: crate::index::ConfirmedSlices::default(),
+        })
     }
 
     /// The OCI registry base URL the config resolved — where the GHCR
     /// prefetch in `stow-build` pulls bundle blobs from.
     #[must_use]
     pub fn registry_base_url(&self) -> &str {
-        &self.0.registry_base_url
+        &self.config.registry_base_url
     }
 
     /// The registry HTTP client every session of this process shares —
@@ -92,7 +98,7 @@ impl ConsumeConfig {
     ///
     /// Whatever building the client fails with.
     pub async fn registry_http(&self) -> stow_types::error::Result<stow_oci::RegistryHttp> {
-        self.0.patient_registry_http().await
+        self.config.patient_registry_http().await
     }
 }
 
@@ -118,7 +124,10 @@ pub async fn ensure_slice(
     target: &str,
     rustc_version: &str,
 ) -> stow_types::error::Result<IndexSlice> {
-    Ok(crate::index::confirmed_slice(&config.0, target, rustc_version).await?)
+    Ok(config
+        .slices
+        .fetch(&config.config, target, rustc_version, None)
+        .await?)
 }
 
 /// Pull and signature-verify one provisional pre-release index slice (stow#282).
@@ -138,13 +147,15 @@ pub async fn ensure_provisional_slice(
     rustc_version: &str,
     expected_rustc_full_version: &str,
 ) -> stow_types::error::Result<IndexSlice> {
-    Ok(crate::index::confirmed_provisional_slice(
-        &config.0,
-        target,
-        rustc_version,
-        expected_rustc_full_version,
-    )
-    .await?)
+    Ok(config
+        .slices
+        .fetch(
+            &config.config,
+            target,
+            rustc_version,
+            Some(expected_rustc_full_version),
+        )
+        .await?)
 }
 
 /// A verified published bundle staged for a build task's sandbox, with the
@@ -209,7 +220,7 @@ pub async fn stage_verified_bundle(
     let target = slice.index.header.target.as_str();
     let rustc_version = slice.index.header.rustc_version.as_str();
     let bundle_ref = BundleRef::from_index_row(target, rustc_version, row);
-    let bytes = fetch::download_bundle_bytes(&config.0, &bundle_ref)
+    let bytes = fetch::download_bundle_bytes(&config.config, &bundle_ref)
         .await
         .map_err(|error| {
             StageFailure::Unavailable(stow_types::error::Error::msg(format!(
@@ -279,7 +290,7 @@ async fn verified_bundle(
         rustc_version,
     )
     .map_err(StageFailure::Unverifiable)?;
-    verify::verify_bundle_signature(&config.0, &bundle)
+    verify::verify_bundle_signature(&config.config, &bundle)
         .await
         .map_err(StageFailure::Unverifiable)?;
     row.verify_config(&bundle.manifest.config)

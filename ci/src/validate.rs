@@ -336,11 +336,11 @@ impl ScriptRepairs {
     pub fn verify(
         &self,
         records: &[stow_types::api::ArtifactRecord],
+        policy: &stow_types::records::Withdrawals,
     ) -> stow_types::error::Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
-        let policy = stow_types::records::Withdrawals::load()?;
         for (key, old) in &self.0 {
             if !records.iter().any(|record| {
                 record.artifact_kind == stow_types::artifact::ArtifactKind::BuildScript
@@ -1103,12 +1103,15 @@ impl DisplacedScript<'_, '_> {
 /// between prefetch and publication. These records never enter host lookup.
 pub struct ClaimIndex<'a> {
     slices: &'a [IndexSlice],
-    policy: stow_types::records::Withdrawals,
+    policy: &'a stow_types::records::Withdrawals,
     scripts: Vec<(&'a IndexSlice, stow_types::index::ArtifactIndexRow)>,
 }
 
 impl<'a> ClaimIndex<'a> {
-    pub const fn new(slices: &'a [IndexSlice], policy: stow_types::records::Withdrawals) -> Self {
+    pub const fn new(
+        slices: &'a [IndexSlice],
+        policy: &'a stow_types::records::Withdrawals,
+    ) -> Self {
         Self {
             slices,
             policy,
@@ -1307,7 +1310,7 @@ pub fn validate_consumed_claims<'a>(
     evidence: &'a ClaimIndex<'_>,
 ) -> stow_types::error::Result<Vec<crate::consume::Candidate<'a>>> {
     let mut inputs = Vec::with_capacity(consumed.len());
-    let withdrawals = &evidence.policy;
+    let withdrawals = evidence.policy;
     let mut seen_compile_keys = BTreeSet::<&str>::new();
     let pinned = if consumed
         .iter()
@@ -1434,7 +1437,7 @@ pub mod tests {
             plan,
             closure,
             claims,
-            &ClaimIndex::new(slices, stow_types::records::Withdrawals::default()),
+            &ClaimIndex::new(slices, &stow_types::records::Withdrawals::default()),
             programs,
         )
         .map(|(repairs, _)| repairs)
@@ -1746,11 +1749,21 @@ pub mod tests {
         let mut records = records_for(&plan).artifacts;
         let script = records.last_mut().unwrap();
         script.output_instance = Some("a".repeat(64));
-        repairs.verify(&records).expect("fresh script");
+        repairs
+            .verify(&records, &stow_types::records::Withdrawals::default())
+            .expect("fresh script");
         records.last_mut().unwrap().bundle_digest = format!("sha256:{}", "e".repeat(64));
-        assert!(repairs.verify(&records).is_err());
+        assert!(
+            repairs
+                .verify(&records, &stow_types::records::Withdrawals::default())
+                .is_err()
+        );
         records.pop();
-        assert!(repairs.verify(&records).is_err());
+        assert!(
+            repairs
+                .verify(&records, &stow_types::records::Withdrawals::default())
+                .is_err()
+        );
         plan.last_mut().unwrap().compile_key = "f".repeat(64);
         assert!(check(&plan).is_err());
     }
@@ -1824,7 +1837,8 @@ pub mod tests {
         let closure = closure(&[("nix", "0.31.3")]);
         // A native consumer initially pulled only the host. The iOS owner
         // can prove the script without making any of its libraries eligible.
-        let mut native = ClaimIndex::new(&slices[..1], stow_types::records::Withdrawals::default());
+        let policy = stow_types::records::Withdrawals::default();
+        let mut native = ClaimIndex::new(&slices[..1], &policy);
         let claims = std::slice::from_ref(&claim);
         smol::block_on(native.resolve_scripts(
             claims,
@@ -1845,10 +1859,8 @@ pub mod tests {
         let rows = super::validate_consumed_claims(&task, &closure, claims, &native).unwrap();
         assert_eq!(rows[0].1.bundle_digest, claim.bundle_digest);
         assert_eq!(native.slices.len(), 1);
-        let mut withdrawn = ClaimIndex::new(
-            &slices,
-            stow_types::records::Withdrawals::parse(&claim.bundle_digest).unwrap(),
-        );
+        let policy = stow_types::records::Withdrawals::parse(&claim.bundle_digest).unwrap();
+        let mut withdrawn = ClaimIndex::new(&slices, &policy);
         smol::block_on(withdrawn.resolve_scripts(
             claims,
             compiler,
@@ -1872,7 +1884,8 @@ pub mod tests {
                        claim: &crate::dep_scan::ConsumedArtifact,
                        records: Option<&stow_types::records::BuildRecords>| {
             let claims = std::slice::from_ref(claim);
-            let mut index = ClaimIndex::new(slices, stow_types::records::Withdrawals::default());
+            let policy = stow_types::records::Withdrawals::default();
+            let mut index = ClaimIndex::new(slices, &policy);
             smol::block_on(index.resolve_scripts(
                 claims,
                 compiler,
@@ -1933,7 +1946,7 @@ pub mod tests {
             &task,
             &closure,
             &claims,
-            &ClaimIndex::new(&current, stow_types::records::Withdrawals::default()),
+            &ClaimIndex::new(&current, &stow_types::records::Withdrawals::default()),
         )
         .expect_err("old dependency vouched for by different bundle bytes");
     }
@@ -1955,7 +1968,8 @@ pub mod tests {
             twin_row(),
         ])];
         let closure = closure(&[("serde", "1.0.229"), ("itoa", "1.0.18")]);
-        let index = ClaimIndex::new(&slices, stow_types::records::Withdrawals::default());
+        let policy = stow_types::records::Withdrawals::default();
+        let index = ClaimIndex::new(&slices, &policy);
         let inputs = super::validate_consumed_claims(
             &task,
             &closure,
@@ -1985,7 +1999,7 @@ pub mod tests {
             &task,
             &closure,
             &[claim_for(&unpinned)],
-            &ClaimIndex::new(&slices, stow_types::records::Withdrawals::default()),
+            &ClaimIndex::new(&slices, &stow_types::records::Withdrawals::default()),
         )
         .expect_err("a row of a node the task does not pin cannot vouch");
         assert!(
@@ -2001,7 +2015,7 @@ pub mod tests {
             &task,
             &closure,
             &[claim_for(&own)],
-            &ClaimIndex::new(&slices, stow_types::records::Withdrawals::default()),
+            &ClaimIndex::new(&slices, &stow_types::records::Withdrawals::default()),
         )
         .expect_err("the task's own unit is never served to it");
         assert!(

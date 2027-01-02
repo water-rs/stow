@@ -525,6 +525,7 @@ fn lockfile_packages(
 /// artifact and the signature over it disagree, on the machine whose
 /// output every user installs.
 async fn stage_consumption_store(
+    network: &consume::Prefetch,
     task: &BuildTaskPayload,
     unit_graphs: &[PhaseUnitGraph],
 ) -> stow_types::error::Result<consume::Consumption> {
@@ -534,7 +535,7 @@ async fn stage_consumption_store(
     }
     let provisional = provisional_build_from_env()?;
     let verified = probe_run_toolchain(task).await?;
-    consume::prefetch(task, scripts, provisional, &verified.full_version)
+    consume::prefetch(network, task, scripts, provisional, &verified.full_version)
         .await
         .map_err(|error| error.wrap_err("stage cache consumption"))
 }
@@ -1148,9 +1149,9 @@ trait CompilationMode: Sync {
     fn wrapper<'a>(&self, setup: &'a PhaseSetup<'_>) -> Option<&'a Path>;
 }
 
-struct CachedCompilation;
+struct CachedCompilation<'a>(&'a consume::Prefetch);
 
-impl CompilationMode for CachedCompilation {
+impl CompilationMode for CachedCompilation<'_> {
     async fn workspace(
         &self,
         task: &BuildTaskPayload,
@@ -1175,7 +1176,7 @@ impl CompilationMode for CachedCompilation {
         task: &BuildTaskPayload,
         graphs: &[PhaseUnitGraph],
     ) -> stow_types::error::Result<consume::Consumption> {
-        stage_consumption_store(task, graphs).await
+        stage_consumption_store(self.0, task, graphs).await
     }
 
     fn wrapper<'a>(&self, setup: &'a PhaseSetup<'_>) -> Option<&'a Path> {
@@ -1243,9 +1244,10 @@ enum PhaseStop {
 }
 
 pub async fn build(
+    network: &consume::Prefetch,
     task: &BuildTaskPayload,
 ) -> stow_types::error::Result<Result<Projection<BuiltWorkspace>, Stop>> {
-    compile_task(task, &CachedCompilation).await
+    compile_task(task, &CachedCompilation(network)).await
 }
 
 pub async fn verify_source_failure(
@@ -1813,7 +1815,7 @@ pub async fn run_sandboxed_phase(
         None,
         target_dir,
         collector,
-        &CachedCompilation,
+        &CachedCompilation(&consume::Prefetch::default()),
     )
     .await?
     {
@@ -3886,6 +3888,7 @@ mod tests {
     fn a_task_without_dependencies_consumes_nothing() {
         let cache_dir = TempDir::new().expect("cache dir");
         let consumption = smol::block_on(super::stage_consumption_store(
+            &crate::consume::Prefetch::default(),
             &task_with_features(&[]),
             &[],
         ))

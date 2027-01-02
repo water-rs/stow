@@ -539,11 +539,27 @@ fn macro_files(
     )
 }
 
+/// Authenticate the staged compiler before accepting any claims from this build.
+pub async fn read_for_compiler(
+    dir: &Path,
+    compiler: &str,
+) -> stow_types::error::Result<BuildOutput> {
+    let output = read_build_output(dir).await?;
+    if output.rustc_full_version != compiler {
+        return Err(stow_types::stow_error!(
+            "build output was compiled with `{}` but publish toolchain reports `{}`",
+            output.rustc_full_version,
+            compiler
+        ));
+    }
+    Ok(output)
+}
+
 /// Read a build output directory back. Every planned output path must be a
 /// single `blobs/<sha256>` component pair, the blob's bytes must hash to
 /// both that name and the digest the plan records for it, and every object
 /// member must match the artifact's target machine and Apple platform.
-pub async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOutput> {
+async fn read_build_output(dir: &Path) -> stow_types::error::Result<BuildOutput> {
     let task_json = read_to_string(dir.join(TASK_FILE))
         .await
         .wrap_err_with(|| format!("read {} from {}", TASK_FILE, dir.display()))?;
@@ -930,12 +946,30 @@ mod tests {
         index.header.rustc_version = task.rustc_version.clone();
         index.header.rustc_full_version = Some(TEST_RUSTC_FULL.into());
         let channel = index.header.channel();
-        assert!(crate::marker_supplies_missing_keys(&task, &records, &index, channel).unwrap());
+        assert!(
+            crate::marker_supplies_missing_keys(
+                &task,
+                &records,
+                &index.header,
+                &index.outputs,
+                channel
+            )
+            .unwrap()
+        );
         index
             .outputs
             .local_builds
             .insert(task.task_id.clone(), local.clone());
-        assert!(!crate::marker_supplies_missing_keys(&task, &records, &index, channel).unwrap());
+        assert!(
+            !crate::marker_supplies_missing_keys(
+                &task,
+                &records,
+                &index.header,
+                &index.outputs,
+                channel
+            )
+            .unwrap()
+        );
         let file = evidence.join(&local.file_sha256()[0]);
         std::fs::write(&file, b"forged").unwrap();
         assert!(

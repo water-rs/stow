@@ -189,8 +189,9 @@ async fn build_stage(
     selection: Option<&std::path::Path>,
 ) -> stow_types::error::Result<()> {
     let tasks = load_tasks()?;
+    let network = consume::Prefetch::default();
     if let [task] = tasks.as_slice() {
-        return build_one(task, output_dir).await;
+        return build_one(&network, task, output_dir).await;
     }
     let selection =
         selection.ok_or_else(|| stow_types::stow_error!("missing signed rebuild selection"))?;
@@ -209,7 +210,7 @@ async fn build_stage(
                 .parent()
                 .ok_or_else(|| stow_types::stow_error!("missing staging parent"))?,
         )?;
-        match build_one(task, stage.path()).await {
+        match build_one(&network, task, stage.path()).await {
             Ok(()) => {
                 async_fs::rename(stage.path(), member_path(output_dir, task)).await?;
                 completed.push(&task.task_id);
@@ -229,6 +230,7 @@ async fn build_stage(
 }
 
 async fn build_one(
+    network: &consume::Prefetch,
     task: &BuildTaskPayload,
     output_dir: &std::path::Path,
 ) -> stow_types::error::Result<()> {
@@ -243,7 +245,7 @@ async fn build_one(
     }
     let verified = task::probe_run_toolchain(task).await?;
     async_fs::create_dir_all(output_dir).await?;
-    let built = match task::build(task).await? {
+    let built = match task::build(network, task).await? {
         Ok(task::Projection::Build(built)) => built,
         Ok(task::Projection::Local(crate_types)) => {
             return stage::LinkedOutputs::new(task, verified.full_version, crate_types)
@@ -251,7 +253,7 @@ async fn build_one(
                 .await;
         }
         Err(task::Stop::Dependency(first)) => {
-            let Err(task::Stop::Dependency(second)) = task::build(task).await? else {
+            let Err(task::Stop::Dependency(second)) = task::build(network, task).await? else {
                 return Err(stow_types::stow_error!(
                     "dependency inputs did not reproduce in a fresh build"
                 ));
@@ -364,9 +366,16 @@ async fn records_exist_stage(selection: Option<&std::path::Path>) -> stow_types:
         &stow_oci::WriteBudget::from_env()?,
     );
     let trust = stow_oci::verify::records_trust().await?;
+    let inputs = consume::StageInputs::load().await?;
     let mut checks = futures_util::stream::iter(tasks.iter().map(|task| {
-        let result =
-            published_manifest(task, &session, &trust, &verified.full_version, provisional);
+        let result = published_manifest(
+            task,
+            &session,
+            &trust,
+            &verified.full_version,
+            provisional,
+            &inputs,
+        );
         async move { (task, result.await) }
     }))
     .buffer_unordered(std::thread::available_parallelism()?.get());
@@ -450,6 +459,7 @@ async fn published_manifest(
     trust: &stow_oci::verify::Trust,
     current_full_version: &str,
     current_provisional: bool,
+    inputs: &consume::StageInputs,
 ) -> stow_types::error::Result<Option<PriorBuild>> {
     let Some(published) =
         signed_marker(task.rustc_version.as_str(), &task.task_id, session, trust).await?
@@ -478,6 +488,7 @@ async fn published_manifest(
         current_full_version,
         current_provisional,
         &published,
+        inputs,
     )
     .await?;
     Ok(Some(PriorBuild {
@@ -493,13 +504,13 @@ async fn marker_complete(
     current_full_version: &str,
     current_provisional: bool,
     published: &stow_oci::PulledRecords,
+    inputs: &consume::StageInputs,
 ) -> stow_types::error::Result<bool> {
-    let withdrawals = stow_types::records::Withdrawals::load()?;
     if published
         .records
         .artifacts
         .iter()
-        .any(|a| withdrawals.excludes_record(a))
+        .any(|a| inputs.withdrawals.excludes_record(a))
     {
         tracing::warn!(task_id=%task.task_id,"published marker references withdrawn bytes, rebuilding");
         return Ok(false);
@@ -524,6 +535,7 @@ async fn marker_complete(
         channel,
         current_full_version,
         &published.records,
+        inputs,
     )
     .await
 }
@@ -537,6 +549,7 @@ async fn marker_covers_slice(
     channel: stow_types::index::IndexChannel,
     current_full_version: &str,
     records: &stow_types::records::BuildRecords,
+    inputs: &consume::StageInputs,
 ) -> stow_types::error::Result<bool> {
     let target = task.target.as_str();
     let rustc = task.rustc_version.as_str();
@@ -555,23 +568,61 @@ async fn marker_covers_slice(
         ),
     )
     .await?;
-    let index = stow_types::index::ArtifactIndex::decode(&slice.bytes)
-        .map_err(|error| stow_types::stow_error!("decode index {tag}: {error}"))?;
+    let index = MarkerCoverage::verified(inputs, slice).await?;
     if index.header.rustc_full_version.as_deref() != Some(current_full_version) {
         return Ok(false);
     }
-    marker_supplies_missing_keys(task, records, &index, channel)
+    marker_supplies_missing_keys(task, records, &index.header, &index.outputs, channel)
+}
+
+// A signed rebuild has one target and compiler. Keep only the fields
+// needed by marker checks for the first verified generation. A rotation
+// during this short stage must use the independently verified replacement.
+struct MarkerCoverage {
+    digest: String,
+    header: stow_types::index::ArtifactIndexHeader,
+    outputs: stow_types::index::TaskOutputs,
+}
+
+impl MarkerCoverage {
+    async fn verified(
+        inputs: &consume::StageInputs,
+        slice: stow_oci::PulledIndex,
+    ) -> stow_types::error::Result<std::sync::Arc<Self>> {
+        use std::sync::Arc;
+        let slice = Arc::new(slice);
+        let decode = || {
+            let slice = Arc::clone(&slice);
+            smol::unblock(move || {
+                let digest = &slice.manifest_digest;
+                let index = stow_types::index::ArtifactIndex::decode(&slice.bytes)
+                    .map_err(|error| stow_types::stow_error!("decode index {digest}: {error}"))?;
+                Ok(Arc::new(Self {
+                    digest: digest.clone(),
+                    header: index.header,
+                    outputs: index.outputs,
+                }))
+            })
+        };
+        let first = inputs.marker.get_or_try_init(decode).await?;
+        if first.digest == slice.manifest_digest {
+            Ok(Arc::clone(first))
+        } else {
+            decode().await
+        }
+    }
 }
 
 fn marker_supplies_missing_keys(
     task: &BuildTaskPayload,
     records: &stow_types::records::BuildRecords,
-    index: &stow_types::index::ArtifactIndex,
+    header: &stow_types::index::ArtifactIndexHeader,
+    outputs: &stow_types::index::TaskOutputs,
     channel: stow_types::index::IndexChannel,
 ) -> stow_types::error::Result<bool> {
-    if index.header.target != task.target
-        || index.header.rustc_version != task.rustc_version
-        || index.header.channel() != channel
+    if header.target != task.target
+        || header.rustc_version != task.rustc_version
+        || header.channel() != channel
     {
         return Err(stow_types::stow_error!(
             "index identity mismatch for {}",
@@ -581,16 +632,15 @@ fn marker_supplies_missing_keys(
     // A marker only describes the successful run which produced it.
     // A later verified conflict invalidates its coverage even without a
     // withdrawn script or library key.
-    if index
-        .outputs
+    if outputs
         .local_builds
         .get(&task.task_id)
         .is_some_and(stow_types::eligibility::GeneratedConflict::is_current)
     {
         return Ok(false);
     }
-    let scripts = index.outputs.scripts.get(&task.task_id);
-    Ok(index.outputs.missing.get(&task.task_id).is_none_or(|keys| {
+    let scripts = outputs.scripts.get(&task.task_id);
+    Ok(outputs.missing.get(&task.task_id).is_none_or(|keys| {
         keys.iter().all(|(key, withdrawn)| {
             let script = scripts.is_some_and(|owned| owned.contains_key(key));
             records.artifacts.iter().any(|record| {
@@ -622,19 +672,23 @@ async fn publish_stage(input_dir: &std::path::Path) -> stow_types::error::Result
     )?;
     let session =
         publisher.session(&stow_types::registry::cache_repository(&task.rustc_version))?;
+    let inputs = consume::StageInputs::load().await?;
+    let context = PublishContext {
+        publisher: &publisher,
+        session: &session,
+        trust: &trust,
+        verified: &verified,
+        provisional,
+        inputs: &inputs,
+    };
     let mut publications = futures_util::stream::iter(tasks.iter().map(|task| {
         let dir = if tasks.len() == 1 {
             input_dir.to_owned()
         } else {
             member_path(input_dir, task)
         };
-        let (publisher, session, trust, verified) = (&publisher, &session, &trust, &verified);
-        async move {
-            (
-                task,
-                publish(task, &dir, publisher, session, trust, verified, provisional).await,
-            )
-        }
+        let context = &context;
+        async move { (task, publish(task, &dir, context).await) }
     }))
     .buffer_unordered(std::thread::available_parallelism()?.get());
     let mut failed = Vec::new();
@@ -653,21 +707,41 @@ async fn publish_stage(input_dir: &std::path::Path) -> stow_types::error::Result
     Ok(())
 }
 
+struct PublishContext<'a> {
+    publisher: &'a stow_oci::Publisher,
+    session: &'a stow_oci::RegistrySession,
+    trust: &'a stow_oci::verify::Trust,
+    verified: &'a task::VerifiedToolchain,
+    provisional: bool,
+    inputs: &'a consume::StageInputs,
+}
+
 async fn publish(
     task: &BuildTaskPayload,
     input_dir: &std::path::Path,
-    publisher: &stow_oci::Publisher,
-    session: &stow_oci::RegistrySession,
-    trust: &stow_oci::verify::Trust,
-    verified: &task::VerifiedToolchain,
-    provisional: bool,
+    context: &PublishContext<'_>,
 ) -> stow_types::error::Result<u32> {
+    let PublishContext {
+        publisher,
+        session,
+        trust,
+        verified,
+        provisional,
+        inputs,
+    } = *context;
     // A run whose task's signed records already exist re-tags the
     // proven manifest under its own `records-<…>-<run_id>-<attempt>`
     // tag — the webhook's per-run check still resolves — instead of
     // validating and pushing a second build (stow#877, stow#1627).
-    let prior =
-        published_manifest(task, session, trust, &verified.full_version, provisional).await?;
+    let prior = published_manifest(
+        task,
+        session,
+        trust,
+        &verified.full_version,
+        provisional,
+        inputs,
+    )
+    .await?;
     if let Some(prior) = &prior
         && prior.complete
     {
@@ -689,6 +763,7 @@ async fn publish(
         return Ok(0);
     }
     let publication = validated_build_output(
+        inputs,
         task,
         input_dir,
         &task::cargo_home()?,
@@ -702,29 +777,44 @@ async fn publish(
         },
     )
     .await?;
-    let (output, repairs, mut artifact_records) = match publication {
-        Publication::Outputs(output, repairs, retained) => (output, repairs, retained),
-        Publication::Local(records) => {
-            stow_oci::push_records(
-                publisher,
-                &task.rustc_version,
-                &task.task_id,
-                build_run_from_env()?,
-                &records,
+    push_publication(publication, task, context).await
+}
+
+async fn push_publication(
+    publication: Publication,
+    task: &BuildTaskPayload,
+    context: &PublishContext<'_>,
+) -> stow_types::error::Result<u32> {
+    let PublishContext {
+        publisher,
+        verified,
+        provisional,
+        inputs,
+        ..
+    } = *context;
+    let (body, pushed) = match publication {
+        Publication::Outputs(output, repairs, mut artifacts) => {
+            let uploaded =
+                stow_oci::push_artifacts(&output.plan, &task.rustc_version, publisher).await?;
+            artifacts.extend(stow_types::upload_plan::build_artifact_records(
+                &output.plan,
+                &uploaded.published_by_reference,
+                &measure_glibc_floors(&output.plan)?,
+            )?);
+            repairs.verify(&artifacts, &inputs.withdrawals)?;
+            (
+                stow_types::records::BuildRecords {
+                    local_build: None,
+                    artifacts,
+                    local_programs: output.programs.completed,
+                    rustc_full_version: Some(verified.full_version.clone()),
+                    provisional,
+                },
+                uploaded.newly_pushed,
             )
-            .await?;
-            tracing::info!(task_id=%task.task_id, "signed verified evidence for local compilation");
-            return Ok(0);
         }
+        Publication::Local(records) => (records, 0),
     };
-    let upload_outcome =
-        stow_oci::push_artifacts(&output.plan, &task.rustc_version, publisher).await?;
-    artifact_records.extend(stow_types::upload_plan::build_artifact_records(
-        &output.plan,
-        &upload_outcome.published_by_reference,
-        &measure_glibc_floors(&output.plan)?,
-    )?);
-    repairs.verify(&artifact_records)?;
     // The records artifact is the only record the run writes: signed by
     // this workflow's identity under
     // `records-<rustc>-<task_id hash>-<run_id>-<run_attempt>` — the run
@@ -736,28 +826,25 @@ async fn publish(
         &task.rustc_version,
         &task.task_id,
         build_run_from_env()?,
-        &stow_types::records::BuildRecords {
-            local_build: None,
-            artifacts: artifact_records.clone(),
-            local_programs: output.programs.completed.clone(),
-            rustc_full_version: Some(verified.full_version.clone()),
-            provisional,
-        },
+        &body,
     )
     .await?;
-
+    if body.local_build.is_some() {
+        tracing::info!(task_id=%task.task_id, "signed verified evidence for local compilation");
+        return Ok(pushed);
+    }
     tracing::info!(
         task_id = %task.task_id,
         crate_name = %task.crate_name,
         version = %task.version,
         target = %task.target,
-        artifact_records = artifact_records.len(),
+        artifact_records = body.artifacts.len(),
         records_tag = %records.tag,
         provisional,
         rustc_full_version = %verified.full_version,
         "publish stage completed"
     );
-    Ok(upload_outcome.newly_pushed)
+    Ok(pushed)
 }
 
 enum Publication {
@@ -794,15 +881,16 @@ async fn validated_build_output<
             Output = stow_types::error::Result<Option<stow_types::records::BuildRecords>>,
         >,
 >(
+    stage: &consume::StageInputs,
     task: &BuildTaskPayload,
     input_dir: &std::path::Path,
     cargo_home: &std::path::Path,
     previous: Option<&stow_types::records::BuildRecords>,
     marker: impl Fn(String) -> F,
 ) -> stow_types::error::Result<Publication> {
-    let verified = task::probe_run_toolchain(task).await?;
     let provisional = task::provisional_build_from_env()?;
-    let report = dependency::load(input_dir).await?;
+    let (verified, report) =
+        futures_util::try_join!(task::probe_run_toolchain(task), dependency::load(input_dir),)?;
     let closure = match closure::resolve(
         task,
         cargo_home,
@@ -819,18 +907,18 @@ async fn validated_build_output<
         }
     };
     if let Some(report) = report {
-        let proof =
-            dependency::verify(task, &closure, report, &verified.full_version, provisional).await?;
+        let proof = dependency::verify(
+            stage,
+            task,
+            &closure,
+            report,
+            &verified.full_version,
+            provisional,
+        )
+        .await?;
         return Ok(Publication::local(proof, provisional));
     }
-    let mut output = stage::read_build_output(input_dir).await?;
-    if output.rustc_full_version != verified.full_version {
-        return Err(stow_types::stow_error!(
-            "build output was compiled with `{}` but publish toolchain reports `{}`",
-            output.rustc_full_version,
-            verified.full_version
-        ));
-    }
+    let mut output = stage::read_for_compiler(input_dir, &verified.full_version).await?;
     // Every cache-consumption claim is only as good as the signed index
     // vouching for it — the publisher pulls the slices itself rather than
     // trusting the untrusted job's copy. The publisher's own phase graph
@@ -838,11 +926,17 @@ async fn validated_build_output<
     let previous =
         previous.filter(|prior| marker_matches_build(prior, &verified.full_version, provisional));
     let owner = closure.own_shapes().has_script() || previous.is_some();
-    let (config, index_slices) =
-        claimed_slices(task, &output, owner, provisional, &verified.full_version).await?;
-    let mut evidence =
-        validate::ClaimIndex::new(&index_slices, stow_types::records::Withdrawals::load()?);
-    if let Some(config) = &config {
+    let (config, index_slices) = claimed_slices(
+        stage,
+        task,
+        &output,
+        owner,
+        provisional,
+        &verified.full_version,
+    )
+    .await?;
+    let mut evidence = validate::ClaimIndex::new(&index_slices, &stage.withdrawals);
+    if let Some(config) = config {
         evidence
             .resolve_scripts(
                 &output.consumed,
@@ -870,11 +964,17 @@ async fn validated_build_output<
         &evidence,
         &output.programs,
     )?;
-    let candidates = repair::candidates(task, &output.plan, previous, &index_slices)?;
+    let candidates = repair::candidates(
+        task,
+        &output.plan,
+        previous,
+        &index_slices,
+        &stage.withdrawals,
+    )?;
     let (inputs, siblings) = if let Some(config) = config {
         futures_util::try_join!(
-            consume::verified_rows(&config, task, rows),
-            consume::verified_rows(&config, task, candidates.iter().map(|c| c.row).collect())
+            consume::verified_rows(config, task, rows),
+            consume::verified_rows(config, task, candidates.iter().map(|c| c.row).collect())
         )?
     } else {
         (Vec::new(), Vec::new())
@@ -891,23 +991,23 @@ async fn validated_build_output<
     Ok(Publication::Outputs(output, repairs, retained))
 }
 
-async fn claimed_slices(
+async fn claimed_slices<'a>(
+    stage: &'a consume::StageInputs,
     task: &BuildTaskPayload,
     output: &stage::BuildOutput,
     owner: bool,
     provisional: bool,
     compiler: &str,
 ) -> stow_types::error::Result<(
-    Option<stow_cli::build_consume::ConsumeConfig>,
+    Option<&'a stow_cli::build_consume::ConsumeConfig>,
     Vec<stow_cli::build_consume::IndexSlice>,
 )> {
     if !owner && output.consumed.is_empty() && output.programs.compiled.is_empty() {
         Ok((None, Vec::new()))
     } else {
-        let config = stow_cli::build_consume::ConsumeConfig::load()
-            .map_err(|error| error.wrap_err("load config to verify consumed artifact claims"))?;
+        let config = stage.config().await?;
         let slices = consume::slices_for_task(
-            &config,
+            config,
             task,
             consume::ScriptSlices {
                 host: output
@@ -1130,6 +1230,36 @@ mod task_fixture {
 #[cfg(test)]
 mod tests {
     use super::{task_fixture::encoded_task, task_from_event_file};
+
+    #[tokio::test]
+    async fn marker_checks_only_share_the_same_verified_manifest() {
+        use crate::consume::{StageInputs, test_support::index_slice};
+        use std::sync::Arc;
+        let stage = StageInputs::load().await.unwrap();
+        let pull = |generation| {
+            let mut slice = index_slice(vec![]);
+            Arc::make_mut(&mut slice.index).header.generation = generation;
+            let bytes = stow_shim::encode_index(&slice.index).unwrap();
+            stow_oci::PulledIndex {
+                manifest_digest: stow_types::registry::sha256_digest(&bytes),
+                bytes,
+                previous: None,
+            }
+        };
+        let read = |generation| super::MarkerCoverage::verified(&stage, pull(generation));
+        let (a, b) = tokio::try_join!(read(1), read(1)).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let next = read(2).await.unwrap();
+        assert_eq!(next.header.generation, 2);
+        assert_ne!(next.digest, a.digest);
+        let mut broken = pull(3);
+        broken.bytes.clear();
+        assert!(
+            super::MarkerCoverage::verified(&stage, broken)
+                .await
+                .is_err()
+        );
+    }
 
     fn event_file(contents: &serde_json::Value) -> tempfile::NamedTempFile {
         let file = tempfile::NamedTempFile::new().unwrap();
