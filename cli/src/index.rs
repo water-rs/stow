@@ -859,65 +859,52 @@ pub async fn refresh_slice(
     .await
 }
 
-/// The build prefetch's slice: the registry's current answer and nothing
-/// older. A cached slice may predate the publish the scheduler's
-/// dependency gate counted, so serving it when the registry cannot be
-/// reached would stage nothing for a dependency the gate promised and
-/// compile it instead (stow#817).
-///
-/// # Errors
-///
-/// Returns an error when the registry is unreachable, when the fetched
-/// artifact fails signature or digest verification, or when the cached
-/// bytes cannot be decoded.
-pub async fn confirmed_slice(
-    config: &StowConfig,
-    target: &str,
-    rustc_version: &str,
-) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(
-        config,
-        target,
-        rustc_version,
-        IndexChannel::Live,
-        None,
-        Revalidation::Required,
-        true,
-        None,
-    )
-    .await
+/// Verified decodes owned by one builder stage. Only the decoded rows are
+/// shared. Even a warm lookup must get its own current registry answer.
+#[derive(Debug, Default)]
+pub struct ConfirmedSlices {
+    live: HeldSlices,
+    provisional: HeldSlices,
 }
 
-/// The CI build prefetch's provisional slice for an unshipped pre-release
-/// toolchain from `dev-static.rust-lang.org` (stow#282): pulls from
-/// `provisional-index.<target>.<rustc>`, caches separately from consumer
-/// slices, and requires `header.provisional == true` and
-/// `header.rustc_full_version == Some(expected_rustc_full_version)`.
-///
-/// Never called by end-user CLI commands — consumers only read live slices.
-///
-/// # Errors
-///
-/// Returns an error when the registry is unreachable, the slice fails
-/// verification, or its header is not provisional for
-/// `expected_rustc_full_version`.
-pub async fn confirmed_provisional_slice(
-    config: &StowConfig,
-    target: &str,
-    rustc_version: &str,
-    expected_rustc_full_version: &str,
-) -> Result<IndexSlice, SliceFetchError> {
-    fetch_slice(
-        config,
-        target,
-        rustc_version,
-        IndexChannel::Provisional,
-        Some(expected_rustc_full_version),
-        Revalidation::Required,
-        true,
-        None,
-    )
-    .await
+impl ConfirmedSlices {
+    /// A pre-release lookup always carries its full compiler identity.
+    pub(crate) async fn fetch(
+        &self,
+        config: &StowConfig,
+        target: &str,
+        rustc_version: &str,
+        expected_provisional: Option<&str>,
+    ) -> Result<IndexSlice, SliceFetchError> {
+        let (channel, held) = match expected_provisional {
+            None => (IndexChannel::Live, &self.live),
+            Some(_) => (IndexChannel::Provisional, &self.provisional),
+        };
+        let key = slice_key(config, target, rustc_version);
+        // Coalesce a cold fill. Once the first member has installed a
+        // verified slice, sibling HEAD requests can proceed concurrently.
+        let loader = held.loader(&key);
+        let guard = loader.lock().await;
+        let previous = held.get(&key);
+        if previous.is_some() {
+            drop(guard);
+        }
+        let slice = fetch_slice(
+            config,
+            target,
+            rustc_version,
+            channel,
+            expected_provisional,
+            Revalidation::Required,
+            true,
+            previous.as_ref().map(|entry| &entry.slice),
+        )
+        .await?;
+        if previous.is_none_or(|old| !Arc::ptr_eq(&old.slice.index, &slice.index)) {
+            held.hold(key, slice.clone());
+        }
+        Ok(slice)
+    }
 }
 
 /// How much of the cached slice [`fetch_slice`] may serve without the
@@ -1163,6 +1150,14 @@ async fn confirm_cached(
     if let Some(held) = held_slice
         && held.manifest_digest.as_deref() == Some(remote_digest.as_str())
     {
+        // One provisional tag may serve several pre-release compilers
+        // over time. The caller must match this signed header on every hit.
+        validate_slice_channel(
+            &held.index.header,
+            &remote_digest,
+            channel,
+            expected_rustc_full_version,
+        )?;
         let confirmed = write_slice(dir, {
             let remote_digest = remote_digest.clone();
             move |slice| slice.confirm_held(&remote_digest)
@@ -2730,11 +2725,13 @@ mod tests {
             registry_http: Arc::default(),
             ..config
         };
-        let error = confirmed_slice(&config, TARGET, RUSTC)
+        let error = ConfirmedSlices::default()
+            .fetch(&config, TARGET, RUSTC, None)
             .await
             .expect_err("the build path takes only the registry's answer");
         config.registry_http.assert_only_patient_used();
-        confirmed_provisional_slice(&config, TARGET, RUSTC, "rustc 1.91.1")
+        ConfirmedSlices::default()
+            .fetch(&config, TARGET, RUSTC, Some("rustc 1.91.1"))
             .await
             .expect_err("provisional reads also require confirmation");
         config.registry_http.assert_only_patient_used();
@@ -2840,13 +2837,47 @@ mod tests {
             .expect("a missing package serves the empty index");
         assert_eq!(slice.index.rows.len(), 0);
         assert_eq!(slice.manifest_digest, None);
-        let slice = confirmed_slice(&config, TARGET, RUSTC)
+        let slice = ConfirmedSlices::default()
+            .fetch(&config, TARGET, RUSTC, None)
             .await
             .expect("the build path takes the registry's empty answer");
         assert_eq!(slice.index.rows.len(), 0);
     }
 
-    fn unindexed_registry(cache_dir: &std::path::Path, fill: bool) -> StowConfig {
+    fn unindexed_registry(cache_dir: &Path, fill: bool) -> StowConfig {
+        let mut filled = false;
+        manifest_registry(cache_dir, move |dir, request| {
+            if filled && request.starts_with(b"HEAD ") {
+                return (Some(2), true);
+            }
+            if fill {
+                assert!(!filled && request.starts_with(b"GET "));
+                let (digest, blob) = generation_slice(2);
+                smol::block_on(commit_slice(dir, &digest, blob, 1)).expect("concurrent fill");
+                filled = true;
+            }
+            (None, false)
+        })
+    }
+
+    fn manifest_response(generation: Option<usize>) -> String {
+        let Some(generation) = generation else {
+            let body = r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#;
+            return format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            generation_digest(generation)
+        )
+    }
+
+    fn manifest_registry(
+        cache_dir: &Path,
+        mut answer: impl FnMut(&Path, &[u8]) -> (Option<usize>, bool) + Send + 'static,
+    ) -> StowConfig {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let registry = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = registry.local_addr().expect("local addr");
@@ -2859,7 +2890,6 @@ mod tests {
 
         let dir = slice_dir(&config, TARGET, RUSTC).expect("slice dir");
         std::thread::spawn(move || {
-            let mut filled = false;
             for stream in registry.incoming() {
                 let mut stream = stream.expect("accept");
                 let mut request = Vec::new();
@@ -2876,7 +2906,7 @@ mod tests {
                     .nth(1)
                     .unwrap_or_default()
                     .to_vec();
-                let confirmed = filled && request.starts_with(b"HEAD ");
+                let mut done = false;
                 let response = if path == b"/v2/" {
                     format!(
                         "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{realm}\",service=\"mock\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2887,28 +2917,13 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
-                } else if confirmed {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        generation_digest(2)
-                    )
                 } else {
-                    if fill {
-                        assert!(!filled && request.starts_with(b"GET "));
-                        let (digest, blob) = generation_slice(2);
-                        smol::block_on(commit_slice(&dir, &digest, blob, 1))
-                            .expect("concurrent fill");
-                        filled = true;
-                    }
-                    let body =
-                        r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#;
-                    format!(
-                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
+                    let (generation, last) = answer(&dir, &request);
+                    done = last;
+                    manifest_response(generation)
                 };
                 stream.write_all(response.as_bytes()).expect("respond");
-                if confirmed {
+                if done {
                     break;
                 }
             }
@@ -2916,11 +2931,112 @@ mod tests {
         config
     }
 
+    fn confirmations<const N: usize>(
+        cache_dir: &Path,
+        responses: [Option<usize>; N],
+    ) -> StowConfig {
+        let mut responses = responses.into_iter();
+        manifest_registry(cache_dir, move |_, request| {
+            assert!(request.starts_with(b"HEAD "));
+            (
+                responses.next().expect("unexpected registry request"),
+                responses.len() == 0,
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn rebuild_members_share_decodes_but_each_requires_current_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = confirmations(dir.path(), [Some(1), Some(1), Some(2), None]);
+        let path = slice_dir(&config, TARGET, RUSTC).unwrap();
+        let (digest, blob) = generation_slice(1);
+        commit_slice(&path, &digest, blob, 1).await.unwrap();
+        let held = ConfirmedSlices::default();
+        let fetch = || held.fetch(&config, TARGET, RUSTC, None);
+        let (one, two) = tokio::try_join!(fetch(), fetch()).unwrap();
+        assert!(Arc::ptr_eq(&one.index, &two.index));
+        let (digest, blob) = generation_slice(2);
+        commit_slice(&path, &digest, blob, 1).await.unwrap();
+        let replacement = fetch().await.unwrap();
+        assert_eq!(replacement.index.header.generation, 2);
+        assert!(!Arc::ptr_eq(&one.index, &replacement.index));
+        fetch()
+            .await
+            .expect_err("a held slice cannot mask a deleted tag");
+    }
+
+    #[tokio::test]
+    async fn rebuild_members_recheck_each_provisional_compiler_and_separate_live_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = confirmations(dir.path(), [Some(1), Some(2), Some(2), Some(1)]);
+        let held = ConfirmedSlices::default();
+        let live = slice_dir(&config, TARGET, RUSTC).unwrap();
+        let preview = slice_dir_in(&config, TARGET, RUSTC, IndexChannel::Provisional).unwrap();
+        let (digest, blob) = generation_slice(1);
+        commit_slice(&live, &digest, blob, 1).await.unwrap();
+        let compiler = "rustc 1.91.1 (ed61e7d7e 2025-11-07)";
+        let mut other = test_index(vec![test_row("bbbb")]);
+        other.header.provisional = true;
+        other.header.rustc_full_version = Some(compiler.to_owned());
+        commit_slice(
+            &preview,
+            &generation_digest(2),
+            stow_shim::encode_index(&other).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+        let first = held.fetch(&config, TARGET, RUSTC, None).await.unwrap();
+        let second = held
+            .fetch(&config, TARGET, RUSTC, Some(compiler))
+            .await
+            .unwrap();
+        assert!(second.index.header.provisional);
+        let requested = "rustc 1.91.1 (other)";
+        let error = held
+            .fetch(&config, TARGET, RUSTC, Some(requested))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(compiler) && error.contains(requested),
+            "{error}"
+        );
+        let last = held.fetch(&config, TARGET, RUSTC, None).await.unwrap();
+        assert!(Arc::ptr_eq(&last.index, &first.index));
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_replacement_cannot_authorize_a_held_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut responses = [
+            (b"HEAD ".as_slice(), Some(1)),
+            (b"HEAD ", Some(2)),
+            (b"GET ", None),
+        ]
+        .into_iter();
+        let config = manifest_registry(dir.path(), move |_, request| {
+            let (method, generation) = responses.next().unwrap();
+            assert!(request.starts_with(method));
+            (generation, responses.len() == 0)
+        });
+        let path = slice_dir(&config, TARGET, RUSTC).unwrap();
+        let (digest, blob) = generation_slice(1);
+        commit_slice(&path, &digest, blob, 1).await.unwrap();
+        let held = ConfirmedSlices::default();
+        let first = held.fetch(&config, TARGET, RUSTC, None).await.unwrap();
+        assert_eq!(first.index.header.generation, 1);
+        let error = held.fetch(&config, TARGET, RUSTC, None).await.unwrap_err();
+        assert!(error.to_string().contains("pull manifest"), "{error}");
+    }
+
     #[tokio::test]
     async fn late_missing_manifest_revalidates_a_concurrent_fill() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = unindexed_registry(tempdir.path(), true);
-        let slice = confirmed_slice(&config, TARGET, RUSTC)
+        let slice = ConfirmedSlices::default()
+            .fetch(&config, TARGET, RUSTC, None)
             .await
             .expect("confirm concurrent fill");
         assert_eq!(slice.manifest_digest, Some(generation_digest(2)));
@@ -2933,7 +3049,7 @@ mod tests {
     /// tag has not been published yet answer `404 MANIFEST_UNKNOWN`. Before
     /// any generation is cached locally, that `404` resolves to the empty
     /// index; once a verified pointer is cached, `404` on an existing package
-    /// stays an error on `confirmed_slice` and serves the cached slice on
+    /// stays an error for the builder and serves the cached slice on
     /// `refresh_slice`.
     #[tokio::test]
     async fn an_unindexed_target_on_an_existing_package_serves_empty_only_when_cold() {
@@ -2944,7 +3060,8 @@ mod tests {
             .expect("cold missing tag serves empty index");
         assert_eq!(cold.index.rows.len(), 0);
         assert_eq!(cold.manifest_digest, None);
-        let cold_confirmed = confirmed_slice(&config, TARGET, RUSTC)
+        let cold_confirmed = ConfirmedSlices::default()
+            .fetch(&config, TARGET, RUSTC, None)
             .await
             .expect("cold build prefetch serves empty index");
         assert_eq!(cold_confirmed.index.rows.len(), 0);
@@ -2959,9 +3076,10 @@ mod tests {
             .await
             .expect("warm refresh keeps cached slice on 404");
         assert_eq!(refreshed.manifest_digest.as_deref(), Some("sha256:aaaa"));
-        confirmed_slice(&config, TARGET, RUSTC)
+        ConfirmedSlices::default()
+            .fetch(&config, TARGET, RUSTC, None)
             .await
-            .expect_err("warm confirmed_slice refuses missing tag on existing package");
+            .expect_err("a warm builder refuses a missing tag on an existing package");
     }
 
     fn generation_digest(generation: usize) -> String {

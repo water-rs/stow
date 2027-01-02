@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -149,6 +150,63 @@ pub async fn slices_for_task_with<'s>(
     .await
 }
 
+/// Inputs pinned for a single invocation of the builder. The publisher
+/// always constructs its own, independent of the untrusted build.
+pub struct StageInputs {
+    pub withdrawals: stow_types::records::Withdrawals,
+    pub(super) marker: tokio::sync::OnceCell<Arc<crate::MarkerCoverage>>,
+    config: tokio::sync::OnceCell<ConsumeConfig>,
+}
+
+impl StageInputs {
+    pub async fn load() -> stow_types::error::Result<Self> {
+        Ok(Self {
+            withdrawals: smol::unblock(stow_types::records::Withdrawals::load).await?,
+            config: tokio::sync::OnceCell::new(),
+            marker: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    pub async fn config(&self) -> stow_types::error::Result<&ConsumeConfig> {
+        self.config
+            .get_or_try_init(|| smol::unblock(ConsumeConfig::load))
+            .await
+            .wrap_err("load the cache-consumption config")
+    }
+}
+
+/// The HTTP client and the reactor it uses must have the same lifetime.
+/// The build stage is driven by smol and only its network phase needs Tokio.
+#[derive(Default)]
+pub struct Prefetch {
+    network: tokio::sync::OnceCell<Arc<Network>>,
+}
+
+struct Network {
+    inputs: StageInputs,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Prefetch {
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl AsyncFnOnce(&StageInputs) -> T + Send + 'static,
+    ) -> stow_types::error::Result<T> {
+        let network = self
+            .network
+            .get_or_try_init(|| async {
+                let (inputs, runtime) = futures_util::try_join!(
+                    StageInputs::load(),
+                    smol::unblock(crate::tokio_runtime),
+                )?;
+                stow_types::error::Result::Ok(Arc::new(Network { inputs, runtime }))
+            })
+            .await?;
+        let network = Arc::clone(network);
+        Ok(smol::unblock(move || network.runtime.block_on(work(&network.inputs))).await)
+    }
+}
+
 /// Fetch and stage the published artifacts this task's dependencies can be
 /// served from: every signed-index row published by a node of the task's
 /// pinned dependency subtree, and the build scripts `scripts` names — the
@@ -164,49 +222,19 @@ pub async fn slices_for_task_with<'s>(
 /// [`build_consume::StageFailure`]. A bundle that could not be *fetched*
 /// is logged and skipped: it removes one candidate, never the task.
 pub async fn prefetch(
+    network: &Prefetch,
     task: &BuildTaskPayload,
     scripts: Vec<dep_scan::ConsumablePackage>,
     provisional: bool,
     rustc_full_version: &str,
 ) -> stow_types::error::Result<Consumption> {
-    // Everything past here is the CLI's verified-download chain, and that
-    // chain's HTTP client resolves DNS through a Tokio reactor. The build
-    // stage runs on smol, where calling it panics outright. The network
-    // phase therefore gets a Tokio runtime of its own on a blocking
-    // thread, rather than the whole build stage being moved onto Tokio to
-    // suit one step of it.
     let task = task.clone();
     let rustc_full_version = rustc_full_version.to_owned();
-    on_a_tokio_runtime(move || async move {
-        stage_candidates(&task, &scripts, provisional, &rustc_full_version).await
-    })
-    .await?
-}
-
-/// Run `work` on a Tokio runtime of its own, on a blocking thread.
-///
-/// The build stage's executor is smol, and the verified-download chain's
-/// HTTP client resolves DNS through a Tokio reactor — without one it does
-/// not return an error, it panics. One step needing Tokio is not a reason
-/// to move the whole build stage onto it, so the step brings its own.
-///
-/// # Errors
-///
-/// Returns an error when the runtime cannot be built.
-async fn on_a_tokio_runtime<Work, Fut, T>(work: Work) -> stow_types::error::Result<T>
-where
-    Work: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = T>,
-    T: Send + 'static,
-{
-    smol::unblock(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| stow_types::stow_error!("build tokio runtime: {error}"))?;
-        Ok(runtime.block_on(work()))
-    })
-    .await
+    network
+        .run(async move |inputs| {
+            stage_candidates(inputs, &task, &scripts, provisional, &rustc_full_version).await
+        })
+        .await?
 }
 
 /// The network half of [`prefetch`], on a Tokio runtime.
@@ -217,15 +245,16 @@ where
 /// unreadable slice, no registry session — or when a bundle the signed
 /// index vouches for did not verify.
 async fn stage_candidates(
+    inputs: &StageInputs,
     task: &BuildTaskPayload,
     scripts: &[dep_scan::ConsumablePackage],
     provisional: bool,
     rustc_full_version: &str,
 ) -> stow_types::error::Result<Consumption> {
-    let config = ConsumeConfig::load().wrap_err("load the cache-consumption config")?;
+    let config = inputs.config().await?;
     let owner = canonical_crate_name(task.crate_name.as_str());
     let slices = slices_for_task(
-        &config,
+        config,
         task,
         ScriptSlices {
             host: !scripts.is_empty(),
@@ -257,17 +286,16 @@ async fn stage_candidates(
         &http,
     );
 
-    let withdrawals = stow_types::records::Withdrawals::load()?;
     let candidates = candidates
         .into_iter()
-        .filter(|(_, row)| !withdrawals.excludes_row(row))
+        .filter(|(_, row)| !inputs.withdrawals.excludes_row(row))
         .collect::<Vec<_>>();
     let candidate_count = candidates.len();
 
     let started = Instant::now();
     let store_dir = TempDir::new()?;
     let staged = stage_into(store_dir.path(), candidates, |slice, row, entry| {
-        fetch_and_stage(&config, &session, slice, row, entry)
+        fetch_and_stage(config, &session, slice, row, entry)
     })
     .await?;
 
@@ -1214,16 +1242,21 @@ mod tests {
     /// has to reach the wire from inside a Tokio runtime.
     #[test]
     fn the_network_phase_runs_inside_a_tokio_runtime() {
-        let has_reactor = smol::block_on(async {
-            assert!(
-                tokio::runtime::Handle::try_current().is_err(),
-                "the build stage's own executor must not already be Tokio, or this proves nothing"
-            );
-            super::on_a_tokio_runtime(|| async { tokio::runtime::Handle::try_current().is_ok() })
-                .await
-                .expect("runtime")
+        smol::block_on(async {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let stage = super::Prefetch::default();
+            let inspect = async |inputs: &super::StageInputs| {
+                let initialized = inputs.config.initialized();
+                inputs.config().await.unwrap();
+                (tokio::runtime::Handle::current().id(), initialized)
+            };
+            let (runtime, initialized) = stage.run(inspect).await.unwrap();
+            assert!(!initialized);
+            assert_eq!(stage.run(inspect).await.unwrap(), (runtime, true));
+            let (other, initialized) = super::Prefetch::default().run(inspect).await.unwrap();
+            assert!(!initialized);
+            assert_ne!(runtime, other);
         });
-        assert!(has_reactor, "the network phase ran without a Tokio reactor");
     }
 
     /// #1415: a library row is a candidate only when the node that

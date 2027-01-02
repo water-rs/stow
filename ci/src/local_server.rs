@@ -380,7 +380,7 @@ impl LocalServerState {
         };
         let index = stow_types::index::ArtifactIndex::decode(&bytes)
             .map_err(|error| stow_types::stow_error!("decode mock index {tag}: {error}"))?;
-        crate::marker_supplies_missing_keys(task, &records, &index, channel)
+        crate::marker_supplies_missing_keys(task, &records, &index.header, &index.outputs, channel)
     }
 
     /// Seed the dispatched run's task — `run_task` flips the row
@@ -1876,7 +1876,9 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
             .state
             .previous_records(&dispatched.rustc_version, &dispatched.task_id)
             .await?;
+        let inputs = crate::consume::StageInputs::load().await?;
         let result = crate::validated_build_output(
+            &inputs,
             dispatched,
             &layout.output_dir,
             runner.cargo_home(),
@@ -1914,7 +1916,7 @@ async fn publish_stage(run: &TaskRun, layout: &TaskLayout) -> stow_types::error:
                     stow_types::records::BuildRecords::default()
                 };
                 records.artifacts.extend(retained);
-                repairs.verify(&records.artifacts)?;
+                repairs.verify(&records.artifacts, &inputs.withdrawals)?;
                 records.local_programs = output.programs.completed;
                 records.rustc_full_version = Some(output.rustc_full_version);
                 records.provisional = crate::task::provisional_build_from_env()?;
@@ -2952,8 +2954,14 @@ pub mod tests {
             row.artifact_kind = stow_types::artifact::ArtifactKind::Rlib;
         }
         assert!(
-            !crate::marker_supplies_missing_keys(&task, &impostor, &index, index.header.channel())
-                .unwrap()
+            !crate::marker_supplies_missing_keys(
+                &task,
+                &impostor,
+                &index.header,
+                &index.outputs,
+                index.header.channel()
+            )
+            .unwrap()
         );
     }
 

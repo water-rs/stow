@@ -7,7 +7,7 @@ use std::fs::File;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use stow_cli::build_consume::{BuildScriptMismatch, ConsumeConfig};
+use stow_cli::build_consume::BuildScriptMismatch;
 use stow_types::api::BuildTaskPayload;
 use stow_types::artifact::{ArtifactKind, OutDirFile};
 use stow_types::build_failure::CompilationInputs;
@@ -307,24 +307,25 @@ pub async fn load(dir: &Path) -> Result<Option<Report>> {
 }
 
 pub async fn verify(
+    inputs: &consume::StageInputs,
     task: &BuildTaskPayload,
     closure: &DependencyClosure,
     report: Report,
     compiler: &str,
     provisional: bool,
 ) -> Result<GeneratedConflict> {
-    let config = ConsumeConfig::load()?;
+    let config = inputs.config().await?;
     let slices = consume::slices_for_task(
-        &config,
+        config,
         task,
         consume::ScriptSlices::default(),
         provisional,
         compiler,
     )
     .await?;
-    let evidence = validate::ClaimIndex::new(&slices, stow_types::records::Withdrawals::load()?);
+    let evidence = validate::ClaimIndex::new(&slices, &inputs.withdrawals);
     let candidate = report.row(task, closure, &evidence)?;
-    let verified = consume::verified_rows(&config, task, vec![candidate]).await?;
+    let verified = consume::verified_rows(config, task, vec![candidate]).await?;
     let [input] = verified.as_slice() else {
         return Err(stow_error!("expected one verified dependency"));
     };
@@ -591,7 +592,8 @@ pub mod tests {
         let mut row = itoa_row();
         row.compile_key.clone_from(&report.capture.compile_key);
         let slices = [index_slice(vec![row.clone()])];
-        let claims = validate::ClaimIndex::new(&slices, Withdrawals::default());
+        let policy = Withdrawals::default();
+        let claims = validate::ClaimIndex::new(&slices, &policy);
         let packages = [(row.crate_name.to_string(), row.version.as_semver().clone())].into();
         let closure = DependencyClosure::from_packages(
             packages,

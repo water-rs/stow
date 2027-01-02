@@ -389,7 +389,14 @@ mod tests {
                 let stale = workspace.capture_dir().join("discarded");
                 std::fs::write(&stale, "first attempt").unwrap();
                 let captured = if cached {
-                    capture_phases(&task, &CachedCompilation, &setup, &msvc, &graphs).await
+                    capture_phases(
+                        &task,
+                        &CachedCompilation(&crate::consume::Prefetch::default()),
+                        &setup,
+                        &msvc,
+                        &graphs,
+                    )
+                    .await
                 } else {
                     let mode = CleanCompilation {
                         lockfile: &original.lockfile,
