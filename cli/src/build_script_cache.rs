@@ -6727,11 +6727,9 @@ mod tests {
         std::fs::write(root.join("left/x.h"), b"left").unwrap();
         std::fs::write(root.join("right/y.h"), b"right").unwrap();
         let watch = |_: &Path| Ok(());
-        // Compute the original digest independently. Each sorted directory
-        // precedes its descendants, with siblings visited in stack order.
-        let mut expected = blake3::Hasher::new();
-        expected.update(b"include-dir-v2\0");
-        for name in [
+        // Each sorted directory precedes its descendants, with siblings
+        // visited in stack order.
+        let order = [
             "a.h",
             "b.h",
             "c.h",
@@ -6739,17 +6737,26 @@ mod tests {
             "right",
             "right/y.h",
             "left/x.h",
-        ] {
+        ];
+        // The digest includes directory and file mtimes. Fix them after
+        // creating the children so all three scans see the same inputs.
+        let modified = std::time::UNIX_EPOCH;
+        let times = std::fs::FileTimes::new().set_modified(modified);
+        for name in order.iter().rev() {
+            std::fs::set_times(root.join(name), times).unwrap();
+        }
+        let mut expected = blake3::Hasher::new();
+        expected.update(b"include-dir-v2\0");
+        for name in order {
             let path = root.join(name);
             let entry = std::fs::read_dir(path.parent().unwrap())
                 .unwrap()
                 .map(Result::unwrap)
                 .find(|entry| entry.path() == path)
                 .unwrap();
-            super::HeaderInput::read(&entry, &watch)
-                .unwrap()
-                .append(root, &mut expected)
-                .unwrap();
+            let input = super::HeaderInput::read(&entry, &watch).unwrap();
+            assert_eq!(input.meta.modified().unwrap(), modified, "{name}");
+            input.append(root, &mut expected).unwrap();
         }
         let expected = *expected.finalize().as_bytes();
         // Model a read that cannot complete until the next directory starts.
