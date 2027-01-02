@@ -362,6 +362,58 @@ mod tests {
     }
 
     #[test]
+    fn a_retained_target_can_require_both_invocations_of_the_same_dependency() {
+        let cargo = vec![
+            node("owner", true, &[1, 2]),
+            node("shared", true, &[]),
+            node("shared", false, &[3]),
+            node("leaf", false, &[]),
+        ];
+        let mut stored = cargo.clone();
+        for slot in [2, 3] {
+            stored[slot].explicit_spelling = ExplicitSpelling::KeysApart;
+        }
+        let old = ResolvedTaskGraph::resolve(stored.clone()).unwrap();
+        for pinned in [false, true] {
+            let mut current = cargo.clone();
+            if pinned {
+                current[1].dependencies.push(2);
+                stored[1].dependencies.push(2);
+            }
+            let current = ResolvedTaskGraph::resolve(current).unwrap();
+            let next = crate::script_context::repin(&old, &current).unwrap();
+            assert_eq!(next, ResolvedTaskGraph::resolve(stored.clone()).unwrap());
+            assert_eq!(next.task_id(0), current.task_id(0));
+            assert_eq!(next.adds_script_pins_to(&old), pinned);
+            let mut evidence = ScriptEvidence::default();
+            evidence.observe(&next);
+            assert_eq!(evidence.candidate(&old, 0), pinned);
+        }
+    }
+
+    #[test]
+    fn no_spelling_exception_for_a_host_or_a_different_target_closure() {
+        let nodes = vec![
+            node("owner", false, &[1, 2, 4]),
+            node("outer", true, &[]),
+            node("outer", false, &[3]),
+            node("inner", true, &[]),
+            node("inner", false, &[]),
+        ];
+        for slot in [1, 2] {
+            let mut stored = nodes.clone();
+            stored[slot].explicit_spelling = ExplicitSpelling::KeysApart;
+            let old = ResolvedTaskGraph::resolve(stored).unwrap();
+            let mut current = nodes.clone();
+            current[3].dependencies.push(4);
+            let current = ResolvedTaskGraph::resolve(current).unwrap();
+            assert_ne!(old.task_id(2), current.task_id(2));
+            let err = crate::script_context::repin(&old, &current).unwrap_err();
+            assert!(err.to_string().contains("invocation spelling for outer"));
+        }
+    }
+
+    #[test]
     fn nested_script_pins_validate_against_the_final_subgraphs() {
         let mut nodes = vec![
             node("owner", false, &[1, 2]),
