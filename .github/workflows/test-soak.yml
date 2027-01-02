@@ -26,7 +26,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   plan:
@@ -70,4 +69,5 @@ jobs:
         with:
           shared-key: test-ubuntu-latest
           save-if: false
-      - run: cargo nextest run --workspace --no-fail-fast
+      # Keep the runner's profile out of the Cargo processes spawned by tests.
+      - run: cargo nextest run --config=profile.dev.debug=0 --workspace --no-fail-fast
