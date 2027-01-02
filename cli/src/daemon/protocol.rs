@@ -54,12 +54,12 @@ use super::session::{SessionEnd, SessionFacts, SessionId, os_bytes};
 /// in a way an older peer cannot read. Protocols 2 and 3 were never
 /// released.
 ///
-/// Protocol 12 carries the graph's superset decision with each download.
-pub const PROTOCOL: u16 = 12;
+/// Protocol 13 binds the expansion probe to an emitted compiler output.
+pub const PROTOCOL: u16 = 13;
 
 /// The oldest protocol number this build still reads. A daemon serves
 /// `PROTOCOL_FLOOR..=PROTOCOL`.
-pub const PROTOCOL_FLOOR: u16 = 12;
+pub const PROTOCOL_FLOOR: u16 = 13;
 
 /// The first protocol whose daemons give way to a newer stow when asked.
 ///
@@ -696,6 +696,7 @@ mod tests {
         // Each array replaces a final comma with its closing bracket.
         assert_eq!(cost + 2, serde_json::to_vec(&stdout).unwrap().len() * 2);
         let request = Request::Compiled(Compiled {
+            repeated_expansion: None,
             success: false,
             compile_millis: u64::MAX,
             diagnostics: RustcDiagnostics {

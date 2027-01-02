@@ -18,10 +18,11 @@ use super::session::os_bytes;
 pub enum Request {
     /// One rustc invocation, before anything has run.
     Plan(Plan),
-    /// The result of a sandboxed `rustc --emit=dep-info` probe executed inside
-    /// the wrapper process after [`Answer::DepInfoProbe`]. Answered with
-    /// [`Answer::Served`] or [`Answer::Compile`].
+    /// Compiler evidence for [`Answer::DepInfoProbe`].
     DepInfoProbed(DepInfoProbed),
+    /// The wrapper has reaped the compiler. The daemon can now restore
+    /// a verified hit without racing a write to Cargo's output directory.
+    CompilerStopped,
     /// The result of a compile the session asked for. Answered with
     /// [`Answer::Received`] before the session's bookkeeping, which the
     /// facade never waits for (stow#1431).
@@ -408,13 +409,33 @@ pub struct Plan {
     pub env: InvocationEnv,
 }
 
+/// The two outputs of the same verified invocation needed for a lookup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Expansion {
+    /// Dep-info file name within Cargo's output directory.
+    pub dep_info: String,
+    /// The compiler's evidence for this expansion.
+    pub output: ExpansionOutput,
+}
+
+/// Which artifact bears the compiler's crate hash.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ExpansionOutput {
+    /// Rust metadata emitted alongside dep-info, before code generation.
+    Metadata(String),
+    /// A link-only Rust archive, including its embedded metadata.
+    Archive(String),
+    /// The embedded Rust metadata of a link-only dynamic library.
+    Dynamic(String),
+}
+
 /// The wrapper reporting the result of a sandboxed `rustc --emit=dep-info`
 /// probe requested by [`Answer::DepInfoProbe`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DepInfoProbed {
     /// Digest of the compiler output requested alongside dep-info.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mir_digest: Option<[u8; 32]>,
+    pub expansion_sha256: Option<[u8; 32]>,
     /// Raw UTF-8 contents of the `.d` dep-info file written by the
     /// sandboxed `rustc --emit=dep-info` probe, or `None` when the probe
     /// failed or could not run.
@@ -423,6 +444,21 @@ pub struct DepInfoProbed {
     /// Concise failure description when `dep_info` is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl DepInfoProbed {
+    /// A successful reply has exactly the evidence the daemon requested.
+    /// A missing digest must never downgrade a macro probe to file-only reuse.
+    pub(crate) fn checked(self, expects_expansion: bool) -> Self {
+        if self.error.is_none() && self.expansion_sha256.is_some() != expects_expansion {
+            return Self {
+                dep_info: None,
+                expansion_sha256: None,
+                error: Some("unexpected macro expansion evidence in dep-info reply".into()),
+            };
+        }
+        self
+    }
 }
 
 /// Captured compiler diagnostics (`stdout` and `stderr`) from a successful
@@ -456,6 +492,10 @@ impl RustcDiagnostics {
 pub struct Compiled {
     /// Whether rustc exited successfully.
     pub success: bool,
+    /// Independent observation for a new expansion-sensitive entry. The
+    /// daemon requires both this and the digest of the stored output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_expansion: Option<[u8; 32]>,
     /// How long rustc ran, in milliseconds: the compile time a later local
     /// hit on this unit saves.
     pub compile_millis: u64,
@@ -934,23 +974,28 @@ pub enum Answer {
     /// the answer and then sends [`Compiled`] on the same connection,
     /// which holds the compile until it does.
     Compile(CompileCommand),
-    /// Direct-mode dep-info snapshots could not settle this unit. The wrapper
-    /// runs `rustc --emit=dep-info` inside its own process and confinement
-    /// sandbox using `executable` and `args`, writing its temporary `.d` file
-    /// inside `temp_dir`, and replies with [`Request::DepInfoProbed`] on the
-    /// same connection.
+    /// A verified cache entry is ready. Wait for [`Request::CompilerStopped`]
+    /// before installing it over the compiler's output files.
+    StopCompiler,
+    /// Let the compiler continue after lookup. If requested, verify that a
+    /// successful result repeats in private before reporting it for storage.
+    ContinueCompiler {
+        /// Run an independent expansion before submitting the report.
+        verify_expansion: bool,
+    },
+    /// Obtain dep-info inside the sandbox. For expansion, start the actual
+    /// compiler and send the evidence as soon as its metadata is available.
     DepInfoProbe {
         /// The rustc executable to run, OS-encoded like the argv.
         executable: Vec<u8>,
-        /// Base probe arguments (including `--cap-lints=allow` and the input
-        /// `.rs` path, without `--emit=dep-info=...`), OS-encoded.
+        /// Expansion probes use the verified compiler arguments. A source-only
+        /// probe uses the reduced dep-info arguments. Both are OS-encoded.
+        expansion: Option<Expansion>,
+        /// Compiler arguments for this probe.
         args: Vec<Vec<u8>>,
-        /// Writable directory inside the build's target/build roots where the
-        /// temporary `.d` file is created, OS-encoded.
+        /// Checked output directory, OS-encoded.
         temp_dir: Vec<u8>,
     },
-    /// Run the same sandboxed probe once more before a local cache write.
-    RepeatExpansion,
     /// The report arrived and the unit's rustc is recorded as exited; the
     /// session's bookkeeping runs after this answer and the facade
     /// exits with the compile's own status without waiting for it
@@ -1134,6 +1179,22 @@ mod tests {
     }
 
     #[test]
+    fn probe_replies_must_match_the_requested_evidence() {
+        for requires in [false, true] {
+            let reply = super::DepInfoProbed {
+                dep_info: Some("lib.rmeta: lib.rs".into()),
+                expansion_sha256: requires.then_some([3; 32]),
+                error: None,
+            };
+            assert_eq!(reply.clone().checked(requires), reply);
+            let rejected = reply.checked(!requires);
+            assert!(rejected.error.is_some());
+            assert!(rejected.dep_info.is_none());
+            assert!(rejected.expansion_sha256.is_none());
+        }
+    }
+
+    #[test]
     fn missing_vars_snapshot_fails_closed_for_env_deps_and_platform_env() {
         let omitted: super::InvocationEnv = serde_json::from_str(
             r#"{"primary_package":false,"cargo_bin_name":false,"manifest_dir":null,"out_dir":null,"cwd":null}"#,
@@ -1179,6 +1240,10 @@ mod tests {
     #[test]
     fn dep_info_probe_and_probed_round_trip() {
         let probe = Answer::DepInfoProbe {
+            expansion: Some(super::Expansion {
+                dep_info: "demo.d".into(),
+                output: super::ExpansionOutput::Metadata("libdemo.rmeta".into()),
+            }),
             executable: crate::daemon::session::os_bytes::encode(std::ffi::OsStr::new(
                 "/usr/bin/rustc",
             )),
@@ -1194,14 +1259,14 @@ mod tests {
         assert_eq!(round_trip(&probe), probe);
 
         let ok_probed = Request::DepInfoProbed(DepInfoProbed {
-            mir_digest: None,
+            expansion_sha256: Some([1; 32]),
             dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
             error: None,
         });
         assert_eq!(round_trip(&ok_probed), ok_probed);
 
         let err_probed = Request::DepInfoProbed(DepInfoProbed {
-            mir_digest: None,
+            expansion_sha256: None,
             dep_info: None,
             error: Some("probe exited with status 1".to_owned()),
         });

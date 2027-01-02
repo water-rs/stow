@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use stow_types::rustc::ParsedRustcArgs;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
 use super::invocation::{Refusal, RefusalPolicy, VerifiedInvocation};
@@ -69,16 +71,6 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
 
-    /// The expansion used by a pending local cache write.
-    fn expansion_to_verify(_pending: &Self::Pending) -> Option<[u8; 32]> {
-        None
-    }
-
-    /// Keep the real compile but discard its cache write.
-    fn discard_expansion(pending: &mut Self::Pending) {
-        *pending = Self::Pending::default();
-    }
-
     /// The toolchain this build compiles with, resolved by the driver
     /// before cargo started: the only source of every rustc fact the
     /// session uses, and what a request's executable is checked against.
@@ -128,7 +120,7 @@ pub trait Handler: Send + Sync + 'static {
     fn before_compile_receipt(
         self: &Arc<Self>,
         _pending: &mut Self::Pending,
-        _success: bool,
+        _report: &Compiled,
     ) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
     }
@@ -169,8 +161,9 @@ pub trait Handler: Send + Sync + 'static {
 pub struct DepInfoProbeDecision {
     /// The rustc executable the wrapper should invoke for the probe.
     pub executable: PathBuf,
-    /// Base probe arguments (including `--cap-lints=allow` and input `.rs`
-    /// path, without `--emit=dep-info=...`).
+    /// The output the probe must supply, if macros can affect this unit.
+    pub expansion: Option<crate::daemon::wrapper::Expansion>,
+    /// Reduced arguments for a sources-only probe.
     pub args: Vec<OsString>,
     /// Writable directory inside the build's target/build roots where the
     /// wrapper creates the temporary `.d` file.
@@ -486,21 +479,42 @@ impl Drop for Completion {
 pub struct Flight<P>(FlightKind<P>);
 
 struct PendingRustcProbe {
+    expects_expansion: bool,
     invocation: VerifiedInvocation,
     env: InvocationEnv,
     command: CompileCommand,
     recordable_paths: Option<Vec<String>>,
 }
 
-struct PendingExpansion<P> {
-    pending: P,
-    expected: [u8; 32],
+/// One compile owns its output directory entries. Only a verified hit
+/// asks the wrapper to relinquish those files. A miss drops this sender.
+#[derive(Debug)]
+pub struct CompilerWriter(Option<oneshot::Sender<oneshot::Sender<()>>>);
+
+impl CompilerWriter {
+    fn channel() -> (Self, oneshot::Receiver<oneshot::Sender<()>>) {
+        let (request, ready) = oneshot::channel();
+        (Self(Some(request)), ready)
+    }
+
+    pub(crate) async fn acquire(&mut self) -> Option<()> {
+        let (release, stopped) = oneshot::channel();
+        self.0.take()?.send(release).ok()?;
+        stopped.await.ok()
+    }
+}
+
+/// The connection owns this single suspended lookup. Dropping it cancels
+/// the work and drops the permit, so a disconnect never releases a write.
+struct PendingRestore<P> {
+    lookup: JoinSet<Decision<P>>,
+    release: oneshot::Sender<()>,
     command: CompileCommand,
     recordable_paths: Option<Vec<String>>,
 }
 
 enum FlightKind<P> {
-    VerifyExpansion(Box<PendingExpansion<P>>),
+    Restoring(Box<PendingRestore<P>>),
     /// An in-flight rustc compile awaiting [`Request::Compiled`].
     Rustc {
         pending: P,
@@ -666,6 +680,9 @@ pub async fn answer_request<H: Handler>(
         Request::DepInfoProbed(probed) => Reply::answer(
             Box::pin(answer_dep_info_probed(handler, in_flight, flight, probed)).await,
         ),
+        Request::CompilerStopped => {
+            Reply::answer(answer_compiler_stopped(handler, in_flight, flight).await)
+        }
         Request::Compiled(report) => accept_report(handler, flight, &report).await,
         Request::CcPolicy => Reply::answer(Answer::CcPolicy {
             enabled: handler
@@ -1116,10 +1133,11 @@ async fn answer_plan<H: Handler>(
         Ok(args) => args,
         Err(message) => return Answer::Failed { message },
     };
-    let mut invocation = match VerifiedInvocation::verify(
+    let mut invocation = match VerifiedInvocation::verify_plan(
         handler.toolchain(),
         handler.output_roots(),
         executable.clone(),
+        original,
         args,
         &plan.env,
     )
@@ -1159,7 +1177,7 @@ async fn answer_plan<H: Handler>(
             crate::inject::debug_files::linux_unpacked(parsed, host)
                 && !crate::inject::debug_files::projectable(parsed, host)
         }) {
-            invocation.keep_local_paths(original);
+            invocation.keep_local_paths();
         }
         parsed.and_then(|parsed| recordable_output_paths(&parsed, host))
     };
@@ -1186,17 +1204,31 @@ fn settle_probe_decision<P>(
     command: CompileCommand,
     recordable_paths: Option<Vec<String>>,
 ) -> Answer {
+    // Forward the actual verified command for expansion, including remaps,
+    // workspace driver and closure search paths. Changing an emit kind or
+    // codegen option would change the crate hash we compare after compilation.
+    let (executable, args) = if probe.expansion.is_some() {
+        (command.executable.clone(), command.args.clone())
+    } else {
+        (
+            super::os_bytes::encode(probe.executable.as_os_str()),
+            probe
+                .args
+                .iter()
+                .map(|arg| super::os_bytes::encode(arg))
+                .collect(),
+        )
+    };
+    let expects_expansion = probe.expansion.is_some();
     let answer = Answer::DepInfoProbe {
-        executable: super::os_bytes::encode(probe.executable.as_os_str()),
-        args: probe
-            .args
-            .iter()
-            .map(|arg| super::os_bytes::encode(arg))
-            .collect(),
+        executable,
+        args,
+        expansion: probe.expansion,
         temp_dir: super::os_bytes::encode(probe.temp_dir.as_os_str()),
     };
     *flight = Some(Flight(FlightKind::RustcProbe(Box::new(
         PendingRustcProbe {
+            expects_expansion,
             invocation: probe.invocation,
             env: probe.env,
             command,
@@ -1234,68 +1266,135 @@ async fn answer_dep_info_probed<H: Handler>(
     flight: &mut Option<Flight<H::Pending>>,
     probed: DepInfoProbed,
 ) -> Answer {
-    let pending = match flight.take() {
-        Some(Flight(FlightKind::RustcProbe(pending))) => pending,
-        Some(Flight(FlightKind::VerifyExpansion(check))) => {
-            let PendingExpansion {
-                mut pending,
-                expected,
-                command,
-                recordable_paths,
-            } = *check;
-            if probed.error.is_some()
-                || probed.dep_info.is_none()
-                || probed.mir_digest != Some(expected)
-            {
-                H::discard_expansion(&mut pending);
-            }
-            return settle_compile_decision(
-                handler,
-                in_flight,
-                flight,
-                pending,
-                command,
-                recordable_paths,
-            );
-        }
-        _ => {
-            return Answer::Failed {
-                message: "the connection has no rustc plan awaiting a dep-info probe".to_owned(),
-            };
-        }
+    let Some(Flight(FlightKind::RustcProbe(pending))) = flight.take() else {
+        return Answer::Failed {
+            message: "the connection has no rustc plan awaiting a dep-info probe".to_owned(),
+        };
     };
     let PendingRustcProbe {
-        invocation,
+        expects_expansion,
+        mut invocation,
         env,
         command,
         recordable_paths,
     } = *pending;
-    match handler
-        .plan_after_dep_info_probe(invocation, env, probed)
-        .await
-    {
-        Decision::Served(output) => Answer::Served(output),
-        Decision::Compile(pending) => {
-            if let Some(expected) = H::expansion_to_verify(&pending) {
-                *flight = Some(Flight(FlightKind::VerifyExpansion(Box::new(
-                    PendingExpansion {
-                        pending,
-                        expected,
-                        command,
-                        recordable_paths,
-                    },
-                ))));
-                return Answer::RepeatExpansion;
+    let probed = probed.checked(expects_expansion);
+    let supplied = probed.error.is_none() && probed.expansion_sha256.is_some();
+    let decision = if expects_expansion {
+        let (writer, ready) = CompilerWriter::channel();
+        invocation.lookup.tally.writer = Some(writer);
+        let session = Arc::clone(handler);
+        let mut lookup = JoinSet::new();
+        lookup.spawn(
+            async move {
+                session
+                    .plan_after_dep_info_probe(invocation, env, probed)
+                    .await
             }
-            settle_compile_decision(
-                handler,
-                in_flight,
-                flight,
-                pending,
-                command,
-                recordable_paths,
-            )
+            .in_current_span(),
+        );
+        let result = tokio::select! {
+            result = lookup.join_next() => result,
+            request = ready => match request {
+                Ok(release) => {
+                    *flight = Some(Flight(FlightKind::Restoring(Box::new(PendingRestore {
+                        lookup, release, command, recordable_paths,
+                    }))));
+                    return Answer::StopCompiler;
+                }
+                Err(_) => lookup.join_next().await,
+            },
+        };
+        match completed_lookup(result) {
+            Ok(Decision::Served(_)) => {
+                return Answer::Failed {
+                    message: "restore did not acquire the compiler's outputs".to_owned(),
+                };
+            }
+            Ok(decision) => decision,
+            Err(message) => return Answer::Failed { message },
         }
+    } else {
+        handler
+            .plan_after_dep_info_probe(invocation, env, probed)
+            .await
+    };
+    let answer = finish_probe(
+        handler,
+        in_flight,
+        flight,
+        command,
+        recordable_paths,
+        decision,
+    );
+    match answer {
+        Answer::Compile(command) if expects_expansion => Answer::ContinueCompiler {
+            verify_expansion: supplied && command.capture_diagnostics,
+        },
+        other => other,
+    }
+}
+
+fn completed_lookup<P>(
+    result: Option<Result<Decision<P>, tokio::task::JoinError>>,
+) -> Result<Decision<P>, String> {
+    result
+        .expect("one lookup per expansion")
+        .map_err(|error| format!("expansion lookup did not complete: {error}"))
+}
+
+async fn answer_compiler_stopped<H: Handler>(
+    handler: &Arc<H>,
+    in_flight: &InFlightUnits,
+    flight: &mut Option<Flight<H::Pending>>,
+) -> Answer {
+    let Some(Flight(FlightKind::Restoring(restore))) = flight.take() else {
+        return Answer::Failed {
+            message: "no restore awaits a stopped compiler".to_owned(),
+        };
+    };
+    let PendingRestore {
+        mut lookup,
+        release,
+        command,
+        recordable_paths,
+    } = *restore;
+    if release.send(()).is_err() {
+        return Answer::Failed {
+            message: "the compiler's pending restore ended".to_owned(),
+        };
+    }
+    match completed_lookup(lookup.join_next().await) {
+        Ok(decision) => finish_probe(
+            handler,
+            in_flight,
+            flight,
+            command,
+            recordable_paths,
+            decision,
+        ),
+        Err(message) => Answer::Failed { message },
+    }
+}
+
+fn finish_probe<H: Handler>(
+    handler: &Arc<H>,
+    in_flight: &InFlightUnits,
+    flight: &mut Option<Flight<H::Pending>>,
+    command: CompileCommand,
+    recordable_paths: Option<Vec<String>>,
+    decision: Decision<H::Pending>,
+) -> Answer {
+    match decision {
+        Decision::Served(output) => Answer::Served(output),
+        Decision::Compile(pending) => settle_compile_decision(
+            handler,
+            in_flight,
+            flight,
+            pending,
+            command,
+            recordable_paths,
+        ),
         Decision::NeedDepInfoProbe(_) => Answer::Failed {
             message: "the session requested a second dep-info probe for the same invocation"
                 .to_owned(),
@@ -1403,10 +1502,7 @@ async fn accept_report<H: Handler>(
     else {
         return Reply::failed("the connection has no compile awaiting a report");
     };
-    if let Err(error) = handler
-        .before_compile_receipt(&mut pending, report.success)
-        .await
-    {
+    if let Err(error) = handler.before_compile_receipt(&mut pending, report).await {
         return Reply::failed(error);
     }
     if let Some(completion) = &completion {
@@ -1424,5 +1520,44 @@ async fn accept_report<H: Handler>(
                 diagnostics_truncated: report.diagnostics_truncated,
             },
         }),
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::CompilerWriter;
+
+    #[tokio::test]
+    async fn a_restore_requires_the_wrappers_acknowledgment() {
+        for stopped in [true, false] {
+            let (mut writer, mut ready) = CompilerWriter::channel();
+            {
+                let mut acquiring = std::pin::pin!(writer.acquire());
+                assert!(futures_util::poll!(&mut acquiring).is_pending());
+                let release = ready.try_recv().unwrap();
+                assert!(futures_util::poll!(&mut acquiring).is_pending());
+                if stopped {
+                    release.send(()).unwrap();
+                } else {
+                    drop(release);
+                }
+                assert_eq!(acquiring.await, stopped.then_some(()));
+            }
+            // A later candidate cannot turn a disconnect into permission.
+            assert!(writer.acquire().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_lookup_never_acquires_the_output_paths() {
+        let (mut writer, ready) = CompilerWriter::channel();
+        drop(ready);
+        assert!(writer.acquire().await.is_none());
+        let (writer, mut ready) = CompilerWriter::channel();
+        drop(writer);
+        assert_eq!(
+            ready.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Closed
+        );
     }
 }

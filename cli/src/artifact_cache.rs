@@ -4042,24 +4042,45 @@ fn staticlib_output_spec(
 /// Bind the compile's outputs before downstream units can consume them.
 pub async fn hash_local_build_outputs(
     mut outputs: Vec<LocalBuildOutput>,
-) -> stow_types::error::Result<Vec<LocalBuildOutput>> {
+    witness: Option<crate::daemon::wrapper::ExpansionOutput>,
+) -> stow_types::error::Result<(Vec<LocalBuildOutput>, Option<[u8; 32]>)> {
     tokio::task::spawn_blocking(move || {
-        hash_local_build_outputs_sync(&mut outputs)?;
-        Ok(outputs)
+        let digest = hash_outputs(&mut outputs, witness.as_ref())?;
+        Ok((outputs, digest))
     })
     .await
     .wrap_err("join local build output hashing task")?
 }
 
-/// The blocking half of [`hash_local_build_outputs`] — tests call it
-/// directly off the runtime.
+#[cfg(test)]
 pub fn hash_local_build_outputs_sync(
     outputs: &mut [LocalBuildOutput],
 ) -> stow_types::error::Result<()> {
+    hash_outputs(outputs, None).map(drop)
+}
+
+// Use the very bytes hashed for storage, without reopening a file that
+// another compiler invocation could have replaced in the meantime.
+fn hash_outputs(
+    outputs: &mut [LocalBuildOutput],
+    witness: Option<&crate::daemon::wrapper::ExpansionOutput>,
+) -> stow_types::error::Result<Option<[u8; 32]>> {
+    let mut digest = None;
     for output in outputs {
         let bytes = std::fs::read(&output.source)
             .wrap_err_with(|| format!("read staged cache file {}", output.source.display()))?;
-        output.sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let file_hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+        output.sha256 = hex::encode(file_hash);
+        if let Some(witness) = witness
+            && output.source.file_name() == Some(std::ffi::OsStr::new(witness.name()))
+            && !bytes.is_empty()
+        {
+            use crate::daemon::wrapper::ExpansionOutput;
+            digest = match witness {
+                ExpansionOutput::Metadata(_) | ExpansionOutput::Archive(_) => Some(file_hash),
+                ExpansionOutput::Dynamic(_) => witness.digest(&bytes),
+            };
+        }
         output.min_glibc = if is_linked_image_media_type(output.media_type) {
             stow_types::glibc::min_glibc_of_elf_bytes(&bytes).wrap_err_with(|| {
                 format!(
@@ -4071,7 +4092,7 @@ pub fn hash_local_build_outputs_sync(
             None
         };
     }
-    Ok(())
+    Ok(digest)
 }
 
 /// Stage a locally-built entry under a temp name in the process's staging

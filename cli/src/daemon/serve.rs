@@ -3357,6 +3357,7 @@ mod tests {
         send(
             &mut wrapper,
             &WrapperRequest::Compiled(crate::daemon::wrapper::Compiled {
+                repeated_expansion: None,
                 success: true,
                 compile_millis: 1,
                 diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),

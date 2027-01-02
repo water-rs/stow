@@ -670,8 +670,14 @@ fn run_rustc_capturing_output(
     });
 
     let status = child.wait().wrap_err("wait for rustc")?;
-    let (stdout, stdout_truncated) = stdout_res.wrap_err("capture rustc stdout")?;
-    let (stderr, stderr_truncated) = stderr_res.wrap_err("capture rustc stderr")?;
+    let (diagnostics, truncated) = compiler_diagnostics(stdout_res?, stderr_res?);
+    Ok((status, diagnostics, truncated))
+}
+
+fn compiler_diagnostics(
+    (stdout, stdout_truncated): (Vec<u8>, bool),
+    (stderr, stderr_truncated): (Vec<u8>, bool),
+) -> (RustcDiagnostics, bool) {
     let truncated = stdout_truncated
         || stderr_truncated
         || !daemon::protocol::rustc_output_fits(&stdout, &stderr);
@@ -680,7 +686,7 @@ fn run_rustc_capturing_output(
     } else {
         RustcDiagnostics { stdout, stderr }
     };
-    Ok((status, diagnostics, truncated))
+    (diagnostics, truncated)
 }
 
 /// Whether this unit has to be compiled locally because one of the
@@ -714,6 +720,7 @@ fn must_build_locally(
 /// thin-client wrapper inside Cargo's confinement boundary (`stow#1927`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DepInfoProbeRequest {
+    pub(crate) expansion: Option<daemon::wrapper::Expansion>,
     pub(crate) executable: PathBuf,
     pub(crate) args: Vec<OsString>,
     pub(crate) temp_dir: PathBuf,
@@ -1943,25 +1950,42 @@ fn run_decided(
             executable,
             args,
             temp_dir,
+            expansion,
         } => {
-            let probe =
-                || match dep_info::run_dep_info_probe_in_wrapper(&executable, &args, &temp_dir) {
-                    Ok((dep_info, mir_digest)) => daemon::wrapper::DepInfoProbed {
-                        mir_digest,
-                        dep_info: Some(dep_info),
-                        error: None,
-                    },
-                    Err(error) => daemon::wrapper::DepInfoProbed {
-                        mir_digest: None,
-                        dep_info: None,
-                        error: Some(error),
-                    },
-                };
+            if let Some(expansion) = expansion {
+                return dep_info::run_expanding_compiler(
+                    connection,
+                    &executable,
+                    &args,
+                    &temp_dir,
+                    &expansion,
+                );
+            }
+            let result = dep_info::run_dep_info_probe_in_wrapper(&executable, &args, &temp_dir);
+            let probe = match result {
+                Ok((dep_info, expansion_sha256)) => daemon::wrapper::DepInfoProbed {
+                    expansion_sha256,
+                    dep_info: Some(dep_info),
+                    error: None,
+                },
+                Err(error) => daemon::wrapper::DepInfoProbed {
+                    expansion_sha256: None,
+                    dep_info: None,
+                    error: Some(error),
+                },
+            };
             connection
                 .dep_info_probed(probe)
                 .map_err(|error| stow_types::stow_error!("{error}"))?
         }
     };
+    execute_decision(connection, decision)
+}
+
+fn execute_decision(
+    connection: &mut impl daemon::client::Conversation,
+    decision: daemon::client::Decision,
+) -> stow_types::error::Result<std::process::ExitStatus> {
     tracing::debug!(
         served = matches!(decision, daemon::client::Decision::Served(_)),
         "the build's session answered this invocation"
@@ -1994,6 +2018,7 @@ fn run_decided(
             compile_time,
             diagnostics,
             diagnostics_truncated,
+            None,
         )
         .map_err(|error| stow_types::stow_error!("{error}"))?;
     Ok(status)
@@ -2159,7 +2184,17 @@ async fn decide_prepared_unit(
                 crate_name = %parsed.crate_name,
                 "serving local lookups only for this invocation"
             );
-            decide_local_only(parsed, driver, class, prep, env_cache, ctx, invocation_env).await
+            decide_local_only(
+                parsed,
+                driver,
+                class,
+                prep,
+                env_cache,
+                ctx,
+                invocation_env,
+                std::mem::take(&mut lookup.tally),
+            )
+            .await
         }
         UnitPreparation::Public(env) => {
             decide_public_unit(parsed, driver, env, ctx, invocation_env, lookup).await
@@ -4241,7 +4276,7 @@ fn hash_discovered_dep_info_into_fingerprint(
             hasher.update(b"discovered-dep-info-v2\0");
             hash_len_str(hasher, &discovered.source_digest);
             if let dep_info::InputEvidence::Expanded(digest) = &discovered.evidence {
-                hasher.update(b"expanded-mir-and-metadata\0");
+                hasher.update(b"expanded-rustc-output-sha256-v1\0");
                 hasher.update(digest);
             }
             hash_opt_str(hasher, discovered.out_dir_digest.as_deref());
@@ -4671,6 +4706,7 @@ fn build_dep_info_probe_request(
     toolchain: &toolchain::BuildToolchain,
     parsed: &rustc_args::ParsedRustcArgs,
     cwd: Option<&Path>,
+    expansion: Option<daemon::wrapper::ExpansionOutput>,
 ) -> Result<DepInfoProbeRequest, String> {
     let raw_out_dir = parsed.out_dir.as_ref().ok_or_else(|| {
         format!(
@@ -4683,8 +4719,29 @@ fn build_dep_info_probe_request(
     } else {
         raw_out_dir.clone()
     };
-    let args = dep_info::build_dep_info_probe_base_args(parsed)?;
+    let args = if expansion.is_some() {
+        Vec::new()
+    } else {
+        dep_info::build_dep_info_probe_base_args(parsed)?
+    };
+    let expansion = expansion
+        .map(|output| {
+            let path = parsed
+                .output_dep_info_path()
+                .ok_or("missing compiler dep-info path")?;
+            let name = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .filter(|_| path.parent() == Some(raw_out_dir.as_path()))
+                .ok_or("invalid compiler dep-info path")?;
+            Ok::<_, String>(daemon::wrapper::Expansion {
+                output,
+                dep_info: name.to_owned(),
+            })
+        })
+        .transpose()?;
     Ok(DepInfoProbeRequest {
+        expansion,
         executable: toolchain.rustc().to_path_buf(),
         args,
         temp_dir,
@@ -4708,7 +4765,7 @@ async fn discover_local_unit_inputs_direct_or_probe(
 ) -> Result<LocalInputDiscovery, String> {
     if let Some(probed) = probed_dep_info {
         return match probed {
-            ProbedDepInfo::Content(dep_info_content, mir_digest) => {
+            ProbedDepInfo::Content(dep_info_content, expansion_sha256) => {
                 dep_info::finalize_probed_unit_inputs(
                     dep_info_content,
                     parsed,
@@ -4719,7 +4776,7 @@ async fn discover_local_unit_inputs_direct_or_probe(
                 )
                 .await
                 .map(|mut discovered| {
-                    if let Some(digest) = mir_digest {
+                    if let Some(digest) = expansion_sha256 {
                         discovered.evidence = dep_info::InputEvidence::Expanded(digest);
                     }
                     LocalInputDiscovery::Discovered(discovered)
@@ -4759,7 +4816,7 @@ async fn discover_local_unit_inputs_direct_or_probe(
             | dep_info::DirectSnapshotLookup::NeedProbe => {}
         }
     }
-    build_dep_info_probe_request(toolchain, parsed, cwd)
+    build_dep_info_probe_request(toolchain, parsed, cwd, None)
         .map(Box::new)
         .map(LocalInputDiscovery::NeedProbe)
 }
@@ -4785,17 +4842,23 @@ async fn ensure_local_discovered_inputs(
     probed_dep_info: &mut Option<ProbedDepInfo>,
 ) -> Result<Option<LocalInputDiscovery>, String> {
     if let Some(existing) = existing {
+        if requires_expansion && !matches!(existing.evidence, dep_info::InputEvidence::Expanded(_))
+        {
+            return Err("dependency instances now require macro expansion evidence".into());
+        }
         return Ok(Some(LocalInputDiscovery::Discovered(existing)));
     }
     if requires_expansion {
         match probed_dep_info.as_ref() {
             None => {
-                let mut request = build_dep_info_probe_request(
+                let output = dep_info::expansion_output(parsed, toolchain.host_target())
+                    .ok_or("no compiler output can attest the expansion")?;
+                let request = build_dep_info_probe_request(
                     toolchain,
                     parsed,
                     invocation_env.cwd()?.as_deref(),
+                    Some(output),
                 )?;
-                dep_info::request_expansion(&mut request.args, parsed);
                 return Ok(Some(LocalInputDiscovery::NeedProbe(Box::new(request))));
             }
             Some(ProbedDepInfo::Content(_, None)) => {
@@ -4804,10 +4867,7 @@ async fn ensure_local_discovered_inputs(
             Some(_) => {}
         }
     }
-    let needs_probe = requires_expansion
-        || (parsed.input_path.is_some()
-            && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. })));
-    if !needs_probe {
+    if !requires_expansion && !tracks_local_dep_info(parsed, source) {
         return Ok(None);
     }
     let manifest_dir = invocation_env.manifest_dir()?;
@@ -4830,6 +4890,11 @@ async fn ensure_local_discovered_inputs(
     .map(Some)
 }
 
+const fn tracks_local_dep_info(parsed: &rustc_args::ParsedRustcArgs, source: &UnitSource) -> bool {
+    parsed.input_path.is_some()
+        && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. }))
+}
+
 /// Post-compile variant of [`ensure_local_discovered_inputs`] that reads the
 /// `.d` file the real `rustc` compile already wrote instead of spawning a
 /// second `rustc` process after the wrapper has exited (`stow#1880`).
@@ -4845,10 +4910,7 @@ async fn ensure_post_compile_discovered_inputs(
     if existing.is_some() {
         return Ok(existing);
     }
-    let needs_dep_info = requires_expansion
-        || (parsed.input_path.is_some()
-            && (parsed.build_script_out_dir.is_some() || matches!(source, UnitSource::Git { .. })));
-    if !needs_dep_info {
+    if !requires_expansion && !tracks_local_dep_info(parsed, source) {
         return Ok(None);
     }
     let Some(dep_info_path) = parsed.output_dep_info_path() else {
@@ -5967,6 +6029,8 @@ struct RustcLookup {
 /// (stow#696).
 #[derive(Debug, Default)]
 struct LookupTally {
+    /// A running compiler owns the output paths until its wrapper acknowledges.
+    writer: Option<daemon::session::handler::CompilerWriter>,
     /// The stages that should have worked and did not, in order: an entry
     /// that could not be read, verified or materialized, or a fetch that
     /// failed. Each carries why, for the build summary.
@@ -5974,6 +6038,14 @@ struct LookupTally {
 }
 
 impl LookupTally {
+    async fn acquire_outputs(&mut self) -> Option<()> {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.acquire().await?;
+            self.writer = None;
+        }
+        Some(())
+    }
+
     /// Note a failed stage and why.
     fn fail(
         &mut self,
@@ -6139,7 +6211,7 @@ fn local_only_lookup_tiers(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn decide_local_only(
     parsed: &rustc_args::ParsedRustcArgs,
     driver: toolchain::InvocationDriver,
@@ -6148,6 +6220,7 @@ async fn decide_local_only(
     env_cache: &WrapperEnvCache,
     ctx: &BuildContext,
     invocation_env: &daemon::wrapper::InvocationEnv,
+    mut tally: LookupTally,
 ) -> Outcome {
     let UnitClass::Keyed { source, .. } = class else {
         unreachable!("decide_local_only only runs for a keyed unit");
@@ -6187,7 +6260,6 @@ async fn decide_local_only(
             rustc_version: prep.env_base.rustc_version(),
             c_metadata: identity.c_metadata.as_str(),
         };
-        let mut tally = LookupTally::default();
         let tiers = local_only_lookup_tiers(&prep.env_base.config, source, is_clippy);
         let mut served = if tiers.is_empty() {
             None
@@ -7366,6 +7438,7 @@ async fn materialize_local_cached_bundle(
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
+    tally.acquire_outputs().await?;
     match inject::write_artifacts_with_tracked_files_gated(
         parsed,
         &cached_bundle,
@@ -8993,6 +9066,7 @@ async fn materialize_semantic_cached_bundle(
     cached_bundle: artifact_cache::CachedArtifactBundle,
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
+    tally.acquire_outputs().await?;
     let written = match inject::write_artifacts_with_tracked_files_gated(
         parsed,
         &cached_bundle,
@@ -9215,6 +9289,7 @@ async fn materialize_downloaded_bundle(
     tally: &mut LookupTally,
 ) -> Option<ServedOutput> {
     let config = &env.env_base.config;
+    tally.acquire_outputs().await?;
     match inject::write_artifacts_with_tracked_files_gated(
         parsed,
         &cached_bundle,
@@ -9706,6 +9781,7 @@ async fn detect_and_classify_local_build(
 fn bind_expansion(
     pre: Option<&dep_info::DiscoveredInputs>,
     post: Option<&mut dep_info::DiscoveredInputs>,
+    actual: Option<[u8; 32]>,
 ) -> bool {
     let (Some(pre), Some(post)) = (pre, post) else {
         return false;
@@ -9713,7 +9789,8 @@ fn bind_expansion(
     let dep_info::InputEvidence::Expanded(digest) = pre.evidence else {
         return false;
     };
-    if pre.source_digest != post.source_digest
+    if Some(digest) != actual
+        || pre.source_digest != post.source_digest
         || pre.out_dir_digest != post.out_dir_digest
         || pre.env_deps != post.env_deps
     {
@@ -9812,16 +9889,20 @@ async fn resolve_local_build_artifact(
     else {
         return Ok(LocalBuildResolution::NotAnArtifactUnit);
     };
-    let requires_expansion = (matches!(source, UnitSource::Path { .. })
-        && !effective_parsed.extern_crates.is_empty())
-        || env_cache
-            .macro_free
-            .requires_expansion(&dependencies.externs);
+    // Cargo can pipeline this unit before an extern has finished recording.
+    // Always check a requested witness, even if the completed closure now
+    // proves that no procedural macro could have run.
+    let requires_expansion = env_cache
+        .macro_free
+        .requires_expansion(&dependencies.externs);
+    let check_expansion = requires_expansion
+        || pre_discovered
+            .is_some_and(|d| matches!(d.evidence, dep_info::InputEvidence::Expanded(_)));
     let mut discovered = match ensure_post_compile_discovered_inputs(
         effective_parsed,
         &source,
         discovered,
-        requires_expansion,
+        check_expansion,
         base.toolchain.vv(),
         env_cache.toolchain_file_hashes(),
         invocation_env,
@@ -9838,22 +9919,16 @@ async fn resolve_local_build_artifact(
             return Ok(LocalBuildResolution::NotAnArtifactUnit);
         }
     };
-    if requires_expansion && !bind_expansion(pre_discovered, discovered.as_mut()) {
-        tracing::debug!(crate_name = %effective_parsed.crate_name, "unverified macro expansion after compile");
-        return Ok(LocalBuildResolution::NotAnArtifactUnit);
-    }
-    let Some(local_fingerprint) = compute_local_fingerprint_or_warn(
-        driver,
-        &base.toolchain,
-        env_cache.toolchain_file_hashes(),
-        effective_parsed,
-        invocation_env,
-        discovered.as_ref(),
-        "failed to compute local rustc fingerprint after compile; not storing locally built unit",
-    )
-    .await
-    else {
-        return Ok(LocalBuildResolution::NotAnArtifactUnit);
+    let witness = if check_expansion {
+        if !matches!(
+            pre_discovered.map(|pre| &pre.evidence),
+            Some(dep_info::InputEvidence::Expanded(_))
+        ) {
+            return Ok(LocalBuildResolution::NotAnArtifactUnit);
+        }
+        dep_info::expansion_output(effective_parsed, base.host_target())
+    } else {
+        None
     };
     let is_clippy = matches!(driver, toolchain::InvocationDriver::ClippyDriver(_));
     let is_apple_dylib = raw_target.contains("-apple-")
@@ -9919,8 +9994,37 @@ async fn resolve_local_build_artifact(
             }
             None => scan_features_json,
         };
-    let (outputs, min_glibc, bucket_eligible) =
-        finalize_local_build_outputs(base, effective_parsed, &identity, is_clippy).await?;
+    let (outputs, min_glibc, bucket_eligible, observed) =
+        finalize_local_build_outputs(base, effective_parsed, &identity, is_clippy, witness).await?;
+    if check_expansion && !bind_expansion(pre_discovered, discovered.as_mut(), observed) {
+        tracing::debug!(crate_name = %effective_parsed.crate_name, "macro expansion did not repeat, skipping local cache");
+        return Ok(LocalBuildResolution::NotAnArtifactUnit);
+    }
+    if check_expansion && !requires_expansion {
+        // Match a later lookup of these now known macro-free instances.
+        if matches!(source, UnitSource::Path { .. })
+            || tracks_local_dep_info(effective_parsed, &source)
+        {
+            if let Some(inputs) = &mut discovered {
+                inputs.evidence = dep_info::InputEvidence::DepInfoOnly;
+            }
+        } else {
+            discovered = None;
+        }
+    }
+    let Some(local_fingerprint) = compute_local_fingerprint_or_warn(
+        driver,
+        &base.toolchain,
+        env_cache.toolchain_file_hashes(),
+        effective_parsed,
+        invocation_env,
+        discovered.as_ref(),
+        "failed to compute local rustc fingerprint after compile; not storing locally built unit",
+    )
+    .await
+    else {
+        return Ok(LocalBuildResolution::NotAnArtifactUnit);
+    };
     Ok(LocalBuildResolution::Resolved(Box::new(
         artifact_cache::LocalBuildArtifact {
             compile_millis: 0,
@@ -9949,21 +10053,23 @@ async fn finalize_local_build_outputs(
     parsed: &rustc_args::ParsedRustcArgs,
     identity: &stow_types::public_cache::StableUnitIdentity,
     is_clippy: bool,
+    witness: Option<daemon::wrapper::ExpansionOutput>,
 ) -> stow_types::error::Result<(
     Vec<artifact_cache::LocalBuildOutput>,
     Option<stow_types::glibc::GlibcVersion>,
     bool,
+    Option<[u8; 32]>,
 )> {
     let stable_parsed =
         inject::parsed_with_stable_identity(parsed, &identity.c_metadata, &identity.extra_filename);
     let specs =
         artifact_cache::local_build_output_specs(parsed, &stable_parsed, base.host_target())?;
-    let outputs = artifact_cache::hash_local_build_outputs(specs).await?;
+    let (outputs, observed) = artifact_cache::hash_local_build_outputs(specs, witness).await?;
     let min_glibc = artifact_cache::min_glibc_of_outputs(&outputs);
     let bucket_eligible = !is_clippy
         && parsed.has_complete_bucket_remaps(base.toolchain.rustup_home().is_some())
         && !parsed.has_unresolved_native_target_cpu();
-    Ok((outputs, min_glibc, bucket_eligible))
+    Ok((outputs, min_glibc, bucket_eligible, observed))
 }
 
 fn parsed_with_invocation_out_dir(
@@ -10425,7 +10531,6 @@ async fn detect_unit_source_with_mode(
         ));
     }
 
-    let pre_compile = matches!(mode, DepInfoDiscoveryMode::PreCompileProbe(_));
     let discovery = match mode {
         DepInfoDiscoveryMode::PostCompileNoProbe => {
             return Ok(PreCompileSource::Resolved(
@@ -10462,15 +10567,32 @@ async fn detect_unit_source_with_mode(
                 .await
             {
                 let cache_target = resolved_target.cache_target;
-                // Ordinary rlibs can re-export arbitrary procedural macros.
-                // File dependencies alone miss directory entries and metadata
-                // embedded as constants. Probe even on the first path build so
-                // the stored key and the lookup always have the same evidence.
-                if !parsed.extern_crates.is_empty() && probed_dep_info.is_none() {
-                    let mut request =
-                        build_dep_info_probe_request(&env_base.toolchain, parsed, cwd)
-                            .map_err(stow_types::error::Error::msg)?;
-                    dep_info::request_expansion(&mut request.args, parsed);
+                // A path source needs dep-info before it has a stable identity.
+                // Apply the same instance checks as for git and registry units.
+                // Recheck after the probe, since externs can change in flight.
+                if probed_dep_info.is_none()
+                    && !parsed.extern_crates.is_empty()
+                    && match resolve_dependency_c_metadata_json(&env_base.config, parsed).await? {
+                        DependencyCMetadataResolution::Resolved(deps) => {
+                            env_cache.macro_free.requires_expansion(&deps.externs)
+                        }
+                        DependencyCMetadataResolution::Unrecorded(_) => true,
+                    }
+                {
+                    let Some(output) = dep_info::expansion_output(parsed, env_base.host_target())
+                    else {
+                        return Ok(PreCompileSource::Resolved(
+                            Err(UncachedReason::PathSource),
+                            None,
+                        ));
+                    };
+                    let request = build_dep_info_probe_request(
+                        &env_base.toolchain,
+                        parsed,
+                        cwd,
+                        Some(output),
+                    )
+                    .map_err(stow_types::error::Error::msg)?;
                     return Ok(PreCompileSource::NeedProbe(Box::new(request)));
                 }
                 match discover_local_unit_inputs_direct_or_probe(
@@ -10515,15 +10637,6 @@ async fn detect_unit_source_with_mode(
 
     match discovery {
         Ok(discovered) => {
-            if pre_compile
-                && !parsed.extern_crates.is_empty()
-                && !matches!(discovered.evidence, dep_info::InputEvidence::Expanded(_))
-            {
-                return Ok(PreCompileSource::Resolved(
-                    Err(UncachedReason::PathSource),
-                    None,
-                ));
-            }
             let source_digest = discovered.source_digest.clone();
             Ok(PreCompileSource::Resolved(
                 Ok(UnitSource::Path { source_digest }),
@@ -10770,12 +10883,12 @@ pub(crate) use commands::detect_wrapper_commands;
 /// `--json=…artifacts…` — the field order in this struct is the byte
 /// order of the line, and a rename of `$message_type` fails the build
 /// rather than the consumer (stow#633).
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
-struct RustcArtifactNotification {
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RustcArtifactNotification<'a> {
     #[serde(rename = "$message_type")]
-    message_type: &'static str,
+    message_type: &'a str,
     artifact: PathBuf,
-    emit: &'static str,
+    emit: &'a str,
 }
 
 /// Whether a public GHCR bundle (`provenance == Remote`, which carries no
@@ -11308,6 +11421,110 @@ mod tests {
             source,
             Err(stow_types::rustc::UncachedReason::GitIdentityFailed)
         );
+    }
+
+    fn expansion_inputs() -> super::dep_info::DiscoveredInputs {
+        super::dep_info::DiscoveredInputs {
+            source_digest: "abc".into(),
+            out_dir_digest: None,
+            tracked_files: vec![],
+            env_deps: vec![],
+            evidence: super::dep_info::InputEvidence::DepInfoOnly,
+        }
+    }
+
+    #[test]
+    fn expansion_binding_needs_the_actual_output_and_unchanged_inputs() {
+        use super::dep_info::InputEvidence;
+        let hash = [7; 32];
+        let mut probe = expansion_inputs();
+        let mut compiled = probe.clone();
+        assert!(!super::bind_expansion(
+            Some(&probe),
+            Some(&mut compiled),
+            Some(hash)
+        ));
+        probe.evidence = InputEvidence::Expanded(hash);
+        for actual in [None, Some([8; 32])] {
+            assert!(!super::bind_expansion(
+                Some(&probe),
+                Some(&mut compiled),
+                actual
+            ));
+            assert_eq!(compiled.evidence, InputEvidence::DepInfoOnly);
+        }
+        let mut source = compiled.clone();
+        source.source_digest.push('d');
+        let mut out = compiled.clone();
+        out.out_dir_digest = Some("out".into());
+        let mut env = compiled.clone();
+        env.env_deps.push(stow_types::rustc::EnvDep {
+            name: "MODE".into(),
+            value: None,
+        });
+        for mut changed in [source, out, env] {
+            assert!(!super::bind_expansion(
+                Some(&probe),
+                Some(&mut changed),
+                Some(hash)
+            ));
+            assert_eq!(changed.evidence, InputEvidence::DepInfoOnly);
+        }
+        assert!(super::bind_expansion(
+            Some(&probe),
+            Some(&mut compiled),
+            Some(hash)
+        ));
+        assert_eq!(compiled, probe);
+    }
+
+    #[test]
+    fn expansion_changes_only_macro_keys_in_local_and_bucket_storage() {
+        use super::artifact_cache::LocalEntryKey;
+        use super::dep_info::InputEvidence;
+        use super::state_db::CacheTier;
+        let keys = |hash: blake3::Hash| {
+            let key = LocalEntryKey::fingerprinted("metadata", hash.to_hex().as_str());
+            let bucket = |tier| {
+                super::bucket_cache::rust_object_key(
+                    "",
+                    tier,
+                    "1.99.0",
+                    "aarch64-apple-darwin",
+                    key.as_str(),
+                )
+            };
+            let objects = [bucket(CacheTier::Local), bucket(CacheTier::LocalCratesIo)];
+            (key, objects)
+        };
+        let fingerprint = |inputs: &super::dep_info::DiscoveredInputs| {
+            let mut hash = blake3::Hasher::new();
+            super::hash_discovered_dep_info_into_fingerprint(&mut hash, Some(inputs));
+            keys(hash.finalize())
+        };
+        // Reproduce the old fingerprint contribution for identical source,
+        // no OUT_DIR and no tracked environment variables.
+        let prior = |digest: Option<[u8; 32]>| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"discovered-dep-info-v2\0");
+            super::hash_len_str(&mut hash, "abc");
+            if let Some(value) = digest {
+                hash.update(b"expanded-mir-and-metadata\0");
+                hash.update(&value);
+            }
+            super::hash_opt_str(&mut hash, None);
+            hash.update(&0_u64.to_le_bytes());
+            keys(hash.finalize())
+        };
+        let mut inputs = expansion_inputs();
+        assert_eq!(fingerprint(&inputs), prior(None));
+        inputs.evidence = InputEvidence::Expanded([3; 32]);
+        let (key, objects) = fingerprint(&inputs);
+        let (old, previous) = prior(Some([3; 32]));
+        assert_ne!(key, old);
+        assert!(objects.iter().zip(previous).all(|(a, b)| *a != b));
+        inputs.evidence = InputEvidence::Expanded([4; 32]);
+        assert_ne!(key, fingerprint(&inputs).0);
     }
 
     #[test]
@@ -13551,28 +13768,21 @@ mod tests {
                     crate::daemon::wrapper::InvocationEnv::for_tests(),
                 );
                 let mut answer = self.ask(Request::Plan(plan)).await;
-                if let Answer::DepInfoProbe {
-                    args: ref probe_args,
-                    ..
-                } = answer
-                {
-                    // An in-flight dependency cannot yet certify a macro-free closure.
-                    let emit = crate::daemon::session::os_bytes::encode(OsStr::new("--emit=mir=-"));
-                    let mir_digest = probe_args.contains(&emit).then_some([1; 32]);
-                    let probe = || {
-                        Request::DepInfoProbed(DepInfoProbed {
+                if let Answer::DepInfoProbe { ref expansion, .. } = answer {
+                    use sha2::Digest as _;
+                    let expansion_sha256 = expansion
+                        .as_ref()
+                        .map(|_| sha2::Sha256::digest(b"rmeta-bytes").into());
+                    answer = self
+                        .ask(Request::DepInfoProbed(DepInfoProbed {
                             dep_info: Some(fixture_dep_info(args)),
-                            mir_digest,
+                            expansion_sha256,
                             error: None,
-                        })
-                    };
-                    answer = self.ask(probe()).await;
-                    if matches!(answer, Answer::RepeatExpansion) {
-                        answer = self.ask(probe()).await;
-                    }
+                        }))
+                        .await;
                 }
                 assert!(
-                    matches!(answer, Answer::Compile(_)),
+                    matches!(answer, Answer::Compile(_) | Answer::ContinueCompiler { .. }),
                     "a fixture miss is told to compile: {answer:?}"
                 );
             }
@@ -13583,6 +13793,7 @@ mod tests {
             async fn compiled(&mut self, success: bool) {
                 let answer = self
                     .ask(Request::Compiled(Compiled {
+                        repeated_expansion: None,
                         success,
                         compile_millis: 0,
                         diagnostics: crate::daemon::wrapper::RustcDiagnostics::default(),
@@ -14921,6 +15132,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn expansion_needs_dependency_info_and_a_restorable_compiler_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = |extra: &[&str]| {
+            let parsed =
+                demo_registry_parsed(dir.path(), "demo", "1.0.0", "0123456789abcdef", extra);
+            super::dep_info::expansion_output(&parsed, "x86_64-unknown-linux-gnu")
+        };
+        assert_eq!(output(&[]), None);
+        assert_eq!(output(&["--emit=dep-info", "-Cincremental=cache"]), None);
+        assert_eq!(output(&["--emit=dep-info", "--emit=metadata=custom"]), None);
+        assert_eq!(
+            output(&["--emit=dep-info"]),
+            Some(crate::daemon::wrapper::ExpansionOutput::Metadata(
+                "libdemo-0123456789abcdef.rmeta".into()
+            ))
+        );
+    }
+
     struct ProbeLookup {
         config: crate::config::StowConfig,
         cache: super::WrapperEnvCache,
@@ -14945,8 +15175,10 @@ mod tests {
             let out = dir.path().join("deps");
             std::fs::create_dir_all(&out).unwrap();
             let metadata = "0123456789abcdef";
-            let parsed = demo_registry_parsed(&out, "demo", "1.0.0", metadata, &[]);
-            let bundle = demo_bundle_for(&parsed, metadata);
+            let parsed =
+                demo_registry_parsed(&out, "demo", "1.0.0", metadata, &["--emit=dep-info"]);
+            let mut bundle = demo_bundle_for(&parsed, metadata);
+            bundle.manifest.config.emit = parsed.emit.iter().cloned().collect();
             let mut index =
                 index_for_test_bundle(&bundle, stow_types::public_cache::UnitSide::Target);
             index.rows[0].compile_millis = 50;
@@ -15145,6 +15377,10 @@ mod tests {
                 dir.path()
                     .join("deps/libdemo-0123456789abcdef.rmeta")
                     .is_file(),
+                arrived
+            );
+            assert_eq!(
+                fixture.parsed.output_dep_info_path().unwrap().is_file(),
                 arrived
             );
             assert_eq!(edge.requests(), [] as [std::string::String; 0]);

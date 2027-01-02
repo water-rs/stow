@@ -967,6 +967,7 @@ impl<O: Origin> Session<O> {
             Outcome::NeedDepInfoProbe(probe) => {
                 Decision::NeedDepInfoProbe(Box::new(DepInfoProbeDecision {
                     executable: probe.executable,
+                    expansion: probe.expansion,
                     args: probe.args,
                     temp_dir: probe.temp_dir,
                     invocation,
@@ -1008,27 +1009,21 @@ impl<O: Origin> Handler for Session<O> {
         pending.capture_diagnostics
     }
 
-    fn expansion_to_verify(pending: &Self::Pending) -> Option<[u8; 32]> {
-        match pending.discovered.as_ref()?.evidence {
-            crate::dep_info::InputEvidence::Expanded(digest) if pending.capture_diagnostics => {
-                Some(digest)
-            }
-            _ => None,
-        }
-    }
-
-    fn discard_expansion(pending: &mut Self::Pending) {
-        tracing::debug!(crate_name = ?pending.parsed.as_ref().map(|p| &p.crate_name), "macro expansion did not repeat, skipping local cache");
-        pending.capture_diagnostics = false;
-        pending.discovered = None;
-    }
-
     async fn before_compile_receipt(
         self: &Arc<Self>,
         pending: &mut Self::Pending,
-        success: bool,
+        report: &crate::daemon::wrapper::Compiled,
     ) -> std::result::Result<(), String> {
-        if success && let Some(parsed) = pending.parsed.as_ref() {
+        if report.success
+            && let Some(parsed) = pending.parsed.as_ref()
+        {
+            if let Some(inputs) = pending.discovered.as_ref()
+                && let crate::dep_info::InputEvidence::Expanded(actual) = inputs.evidence
+                && report.repeated_expansion != Some(actual)
+            {
+                tracing::debug!(crate_name=%parsed.crate_name, "macro expansion did not repeat, skipping local cache");
+                pending.discovered = None;
+            }
             self.wrap_build_script_if_eligible(parsed, &pending.env)
                 .await;
             // Cargo may start the final link as soon as the wrapper exits.
@@ -1087,7 +1082,9 @@ impl<O: Origin> Handler for Session<O> {
         probed: DepInfoProbed,
     ) -> Decision<Self::Pending> {
         let probed_dep_info = match (probed.dep_info, probed.error) {
-            (Some(content), None) => crate::ProbedDepInfo::Content(content, probed.mir_digest),
+            (Some(content), None) => {
+                crate::ProbedDepInfo::Content(content, probed.expansion_sha256)
+            }
             (_, Some(error)) => crate::ProbedDepInfo::Failed(error),
             (None, None) => crate::ProbedDepInfo::Failed(
                 "wrapper dep-info probe returned neither content nor error".to_owned(),
@@ -2861,6 +2858,7 @@ mod tests {
             &in_flight,
             &mut cold_flight,
             Request::Compiled(Compiled {
+                repeated_expansion: None,
                 success: true,
                 compile_millis: 10,
                 diagnostics: RustcDiagnostics::default(),
@@ -2895,6 +2893,7 @@ mod tests {
         let Answer::DepInfoProbe {
             executable,
             args: probe_args,
+            expansion: None,
             temp_dir,
         } = probe_answer
         else {
@@ -2920,7 +2919,7 @@ mod tests {
             &in_flight,
             &mut hit_flight,
             Request::DepInfoProbed(DepInfoProbed {
-                mir_digest: dep_info_content.1,
+                expansion_sha256: dep_info_content.1,
                 dep_info: Some(dep_info_content.0),
                 error: None,
             }),
@@ -2960,7 +2959,7 @@ mod tests {
             &in_flight,
             &mut err_flight,
             Request::DepInfoProbed(DepInfoProbed {
-                mir_digest: None,
+                expansion_sha256: None,
                 dep_info: None,
                 error: Some("sandbox denied probe".to_owned()),
             }),
@@ -2976,6 +2975,7 @@ mod tests {
             &in_flight,
             &mut err_flight,
             Request::Compiled(Compiled {
+                repeated_expansion: None,
                 success: false,
                 compile_millis: 1,
                 diagnostics: RustcDiagnostics::default(),
@@ -2989,7 +2989,7 @@ mod tests {
         // 4. Unexpected DepInfoProbed without an in-flight probe is refused, and never opens a session.
         let mut idle_flight = None;
         let unexpected = Request::DepInfoProbed(DepInfoProbed {
-            mir_digest: None,
+            expansion_sha256: None,
             dep_info: Some("demo.d: src/lib.rs\n".to_owned()),
             error: None,
         });
@@ -3070,6 +3070,7 @@ mod tests {
         let Answer::DepInfoProbe {
             executable,
             args: probe_args,
+            expansion: None,
             temp_dir,
         } = probe_answer
         else {
@@ -3096,7 +3097,7 @@ mod tests {
             &in_flight,
             &mut flight,
             Request::DepInfoProbed(DepInfoProbed {
-                mir_digest: dep_info_content.1,
+                expansion_sha256: dep_info_content.1,
                 dep_info: Some(dep_info_content.0),
                 error: None,
             }),

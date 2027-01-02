@@ -2375,6 +2375,68 @@ fn git_dependency_out_dir_codegen_changes_invalidate_local_cache() {
 }
 
 #[test]
+fn expansion_must_match_the_library_that_was_actually_compiled() {
+    let scenario = Scenario::new();
+    let project = scenario.project_dir("layout");
+    let library = project.join("probe");
+    std::fs::create_dir_all(library.join("src")).unwrap();
+    std::fs::write(
+        library.join("Cargo.toml"),
+        include_str!("fixtures/manifest-proc-macro/Cargo.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        library.join("src/lib.rs"),
+        include_str!("fixtures/cache-inputs/expansion.rs"),
+    )
+    .unwrap();
+    write_project(
+        &project,
+        scenario.cargo_home.path(),
+        "layout",
+        r#"manifest-probe = { path = "probe" }"#,
+        "",
+    );
+    std::fs::write(
+        project.join("src/lib.rs"),
+        include_str!("fixtures/cache-inputs/layout.rs"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        r#"fn main() { println!("{}", layout::record_size()); }"#,
+    )
+    .unwrap();
+
+    let build = |mode: &str, expected: &str, hit: bool| {
+        let (output, target) = scenario.build(
+            &project,
+            &["build", "--offline"],
+            &[("CARGO_INCREMENTAL", "0"), ("EXPANSION_LAYOUT", mode)],
+        );
+        let log = stderr_of(&output);
+        assert_eq!(run_built_bin(&target, "debug", "layout"), expected);
+        assert_eq!(logged(&log, SERVED_LOCALLY, "layout"), hit, "{log}");
+    };
+    // Warm a key which a redirected probe would match. The command
+    // Cargo actually ran must see the normal layout on cold and warm builds.
+    build("packed", "5", false);
+    build("changing", "8", false);
+    build("changing", "8", false);
+    build("natural", "8", false);
+    build("natural", "8", true);
+    build("changing", "8", true);
+    build("packed", "5", true);
+    let (failed, _) = scenario.run_unchecked(
+        &project,
+        &["build", "--offline"],
+        &[("CARGO_INCREMENTAL", "0"), ("EXPANSION_LAYOUT", "invalid")],
+    );
+    assert!(!failed.status.success());
+    assert!(stderr_of(&failed).contains("invalid layout"));
+}
+
+#[test]
 fn local_expansion_evidence_separates_runtime_and_compile_time_randomness() {
     let scenario = Scenario::new();
     let project = scenario.project_dir("randomness");

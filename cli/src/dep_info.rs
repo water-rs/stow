@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
 use std::process::Stdio;
 
 use stow_types::rustc::{EnvDep, ParsedRustcArgs, parse_tracked_env_deps};
 
-use crate::daemon::wrapper::InvocationEnv;
+use crate::daemon::wrapper::{ExpansionOutput, InvocationEnv};
 use crate::toolchain::ToolchainFileHashCache;
 
 /// Filename storing a direct-mode input snapshot alongside a local cache entry
@@ -345,32 +346,56 @@ pub fn build_dep_info_probe_base_args(parsed: &ParsedRustcArgs) -> Result<Vec<Os
     Ok(args)
 }
 
-pub fn request_expansion(args: &mut Vec<OsString>, parsed: &ParsedRustcArgs) {
-    // Keep the same virtual source locations in expansion metadata
-    // across checkouts. The default remap scope leaves dep-info
-    // on disk paths. Explicit scopes are keyed by the invocation.
-    if !parsed
-        .extra_codegen
-        .iter()
-        .any(|arg| arg.starts_with("--remap-path-scope="))
-    {
-        args.extend(
-            parsed
-                .virtual_path_remaps
-                .iter()
-                .map(|(from, to)| OsString::from(format!("--remap-path-prefix={from}={to}"))),
-        );
+/// Only request evidence the real command will produce. An empty metadata
+/// placeholder (e.g. for a bin) cannot establish the crate's expansion.
+pub fn expansion_output(parsed: &ParsedRustcArgs, host: &str) -> Option<ExpansionOutput> {
+    if !parsed.is_restorable_artifact() || !parsed.emit.contains("dep-info") {
+        return None;
     }
-    // rustc also runs LLVM for MIR output. The probe discards that code.
-    // Keep opt-level intact for Rust cfgs, MIR and metadata.
-    if parsed
-        .opt_level
-        .as_deref()
-        .is_some_and(|level| level != "0")
+    let name = |path: PathBuf| {
+        let base = path.file_name()?.to_str()?;
+        (path.parent()? == parsed.out_dir.as_deref()?).then(|| base.to_owned())
+    };
+    if parsed.emit.contains("metadata")
+        && (parsed.produces_rlib() || parsed.produces_dynamic_library())
     {
-        args.push(OsString::from("-Cno-prepopulate-passes"));
+        return Some(ExpansionOutput::Metadata(name(
+            parsed.output_rmeta_path()?,
+        )?));
     }
-    args.push(OsString::from("--emit=mir=-"));
+    if !parsed.emits_link() {
+        return None;
+    }
+    if let Some(path) = parsed.output_rlib_path() {
+        return Some(ExpansionOutput::Archive(name(path)?));
+    }
+    Some(ExpansionOutput::Dynamic(name(
+        parsed.output_dynamic_library_path(host).ok()??,
+    )?))
+}
+
+impl ExpansionOutput {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Metadata(name) | Self::Archive(name) | Self::Dynamic(name) => name,
+        }
+    }
+
+    // Mach-O install names include the build directory. The .rustc section
+    // bears the compiler's crate hash without that linker path.
+    pub(crate) fn digest(&self, bytes: &[u8]) -> Option<[u8; 32]> {
+        use object::{Object as _, ObjectSection as _};
+        use sha2::Digest as _;
+        let bytes = match self {
+            Self::Metadata(_) | Self::Archive(_) => bytes,
+            Self::Dynamic(_) => object::File::parse(bytes)
+                .ok()?
+                .section_by_name(".rustc")?
+                .data()
+                .ok()?,
+        };
+        (!bytes.is_empty()).then(|| sha2::Sha256::digest(bytes).into())
+    }
 }
 
 /// Construct the argv for a `rustc --emit=dep-info=<dep_info_out>` discovery
@@ -410,63 +435,15 @@ pub fn run_dep_info_probe_in_wrapper(
     let mut emit_arg = OsString::from("--emit=dep-info=");
     emit_arg.push(temp_path.as_os_str());
 
-    // Keep potentially large compiler output off the control socket and
-    // out of memory. Only the daemon requests MIR, via --emit=mir=-.
-    let mir = base_args
-        .iter()
-        .any(|arg| arg == "--emit=mir=-")
-        .then(|| tempfile::tempfile_in(temp_dir))
-        .transpose()
-        .map_err(|error| format!("open MIR probe output: {error}"))?;
-    let stdout = mir
-        .as_ref()
-        .map(std::fs::File::try_clone)
-        .transpose()
-        .map_err(|error| format!("redirect MIR probe output: {error}"))?
-        .map_or_else(Stdio::null, Stdio::from);
-    // MIR text omits layout attributes. Ask the same expansion for the
-    // crate metadata too, so both digests describe one macro execution.
-    let metadata = mir
-        .as_ref()
-        .map(|_| {
-            tempfile::Builder::new()
-                .prefix(".stow-expansion-")
-                .suffix(".rmeta")
-                .tempfile_in(temp_dir)
-        })
-        .transpose()
-        .map_err(|error| format!("create metadata probe: {error}"))?;
-    let mut command = std::process::Command::new(rustc);
-    if let Some(file) = &metadata {
-        let mut arg = OsString::from("--emit=metadata=");
-        arg.push(file.path());
-        command.arg(arg);
-    }
-    let child = command
-        .arg(&emit_arg)
-        .args(base_args)
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("spawn rustc dep-info probe `{}`: {error}", rustc.display()))?;
-    let output = child.wait_with_output().map_err(|error| {
-        format!(
-            "wait on rustc dep-info probe `{}`: {error}",
-            rustc.display()
-        )
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let snippet: String = stderr.chars().take(240).collect();
-        return Err(format!(
-            "rustc dep-info probe failed with status {}: {}",
-            output.status,
-            snippet.trim()
-        ));
-    }
+    let mut args = Vec::with_capacity(base_args.len() + 1);
+    args.push(emit_arg);
+    args.extend_from_slice(base_args);
+    expansion::run_source_probe(rustc, &args)?;
+    read_probe(&temp_path).map(|content| (content, None))
+}
 
-    let file = std::fs::File::open(&temp_path).map_err(|error| {
+fn read_probe(temp_path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(temp_path).map_err(|error| {
         format!(
             "open rustc dep-info probe output {}: {error}",
             temp_path.display()
@@ -494,11 +471,7 @@ pub fn run_dep_info_probe_in_wrapper(
             temp_path.display()
         )
     })?;
-    let digest = mir
-        .zip(metadata)
-        .map(|(file, metadata)| expansion_digest(file, metadata.path()))
-        .transpose()?;
-    Ok((content, digest))
+    Ok(content)
 }
 
 fn temporary_dep_info(temp_dir: &Path) -> Result<tempfile::TempPath, String> {
@@ -520,26 +493,8 @@ fn temporary_dep_info(temp_dir: &Path) -> Result<tempfile::TempPath, String> {
         })?
         .into_temp_path())
 }
-fn expansion_digest(mut file: std::fs::File, metadata: &Path) -> Result<[u8; 32], String> {
-    use std::io::Seek as _;
-    let mut hash = blake3::Hasher::new();
-    file.rewind()
-        .and_then(|()| hash.update_reader(file))
-        .map_err(|error| format!("hash MIR probe output: {error}"))?;
-    if hash.count() == 0 {
-        return Err("rustc emitted no MIR".to_owned());
-    }
-    let mir_len = hash.count();
-    hash.update(&mir_len.to_le_bytes());
-    let start = hash.count();
-    let input = std::fs::File::open(metadata).map_err(|e| format!("open metadata probe: {e}"))?;
-    hash.update_reader(input)
-        .map_err(|e| format!("hash metadata probe: {e}"))?;
-    if hash.count() == start {
-        return Err("rustc emitted no crate metadata".to_owned());
-    }
-    Ok(*hash.finalize().as_bytes())
-}
+mod expansion;
+pub use expansion::run_expanding_compiler;
 
 /// Locate the build-script stdout file beside `out_dir` under either Cargo
 /// layout: `<unit>/output` for `Layout::Shared` (`build/<pkg>-<hash>/out`) and
@@ -2671,31 +2626,39 @@ mod tests {
 
     #[test]
     fn optimized_expansion_preserves_layout_and_constant_evidence() {
-        let (rustc, _) = test_rustc_and_vv();
+        let (rustc, host) = test_rustc_and_vv();
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("lib.rs");
         let probe = |level: &str, source: &str| {
             std::fs::write(&src, source).unwrap();
-            let parsed = ParsedRustcArgs::parse(&args(&[
+            let argv = args(&[
                 "--crate-name",
                 "expanded",
                 "--crate-type",
                 "lib",
                 "-C",
                 &format!("opt-level={level}"),
+                "-Cmetadata=abc",
+                "--out-dir",
+                root.path().to_str().unwrap(),
+                "--emit=dep-info,metadata,link",
+                "--error-format=json",
+                "--json=artifacts",
                 src.to_str().unwrap(),
-            ]))
-            .unwrap();
-            let mut argv = build_dep_info_probe_base_args(&parsed).unwrap();
-            let skip = OsString::from("-Cno-prepopulate-passes");
-            assert!(!argv.contains(&skip));
-            super::request_expansion(&mut argv, &parsed);
-            assert_eq!(argv.contains(&skip), level != "0");
-            assert!(argv.contains(&OsString::from(format!("opt-level={level}"))));
-            run_dep_info_probe_in_wrapper(&rustc, &argv, root.path())
-                .unwrap()
-                .1
-                .unwrap()
+            ]);
+            let parsed = ParsedRustcArgs::parse(&argv).unwrap();
+            let request = super::expansion_output(&parsed, &host).unwrap();
+            let expected = parsed.output_rmeta_path().unwrap();
+            let out = std::process::Command::new(&rustc)
+                .args(&argv)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let actual = std::fs::read(&expected).unwrap();
+            let digest = request.digest(&actual);
+            std::fs::remove_file(parsed.output_rlib_path().unwrap()).unwrap();
+            std::fs::remove_file(parsed.output_dep_info_path().unwrap()).unwrap();
+            digest.unwrap()
         };
         let source = "#[repr(align(8))] pub struct Item; pub const N: u8 = 1;";
         let first = probe("3", source);

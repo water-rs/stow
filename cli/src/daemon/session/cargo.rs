@@ -255,6 +255,7 @@ impl Opener {
             | Request::CcCompiled(_)
             | Request::Compiled(_)
             | Request::DepInfoProbed(_)
+            | Request::CompilerStopped
             | Request::Describe(_) => {
                 Err("a wrapper's first request must ask for a decision, not report one".to_owned())
             }
